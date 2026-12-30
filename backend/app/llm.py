@@ -180,6 +180,11 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         # OpenAI 兼容（OpenAI / Qwen / MiMo / 其他）
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
                                 "max_tokens": max_tokens}
+        # 小米 MiMo v2.6 默认开启深度思考，思考 token 计入 max_tokens 输出额度，
+        # 长文创作/审查时容易被思考耗尽额度而返回空内容（finish_reason=length）。
+        # 默认关闭思考以稳定输出；如模型配置显式设置 enable_thinking=true 则保留思考。
+        if model.lower().startswith("mimo-") and not cfg.get("enable_thinking"):
+            body["thinking"] = {"type": "disabled"}
         if json_mode and supports_json:
             body["response_format"] = {"type": "json_object"}
         if tools:

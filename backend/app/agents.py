@@ -547,7 +547,10 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         '"severity":"critical|major|minor","evidence":"必须引用原文句子","location":"段落/位置","suggestion":"具体修改建议"}],'
         '"summary":str}',
         "必须逐条对照上下文中的人物当前状态、时间线、已发生事实、本章计划进行检查，发现矛盾必须指出并引用原文证据；"
-        "不得只给笼统评分。没有问题时 issues 为空数组。")
+        "不得只给笼统评分。没有问题时 issues 为空数组。"
+        "严重程度校准：只有导致剧情无法成立、核心设定/人物状态被推翻的致命硬伤才标 critical；"
+        "数值细节、表述瑕疵、节奏或伏笔优化建议标 major 或 minor，不要标 critical。"
+        "总分>=85 且无致命硬伤即视为达到可发布标准，轻微可优化问题不应影响是否通过。")
     user = (context_as_prompt(ctx) + f"\n【待审章节】《{title}》\n{text[:9000]}\n"
             f"请审查以上章节（第 {round_no} 轮审稿），严格输出 JSON。")
     res = await call_json(db, task_type="quality_review", agent="quality_reviewer", system=system, user=user,

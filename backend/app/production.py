@@ -500,7 +500,11 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     q = q_res
                     issues = (q.get("_prev_issues") if q.get("_reused")
                               else checks.merge_issues(det_issues, q["issues"]))
-                    hard_fail = any(i.get("severity") in ("critical", "major") for i in issues)
+                    # 通过规则收敛：质量分达到阈值，且没有 critical（任意来源）或确定性硬伤（critical/major）。
+                    # LLM 审查给出的 major 作为返工/优化建议：低分时仍触发返工；分数已达标时不因吹毛求疵的
+                    # 新 major 无限否决，避免审查模型每轮移动球门导致永远无法通过。
+                    det_hard = any(i.get("severity") in ("critical", "major") for i in det_issues)
+                    hard_fail = det_hard or any(i.get("severity") == "critical" for i in issues)
                     q_passed = (q["llm_total"] >= pass_score) and not hard_fail
                     review_doc = {
                         "_id": _det_id("rev_", task_id, round_no, ver_no),
@@ -535,7 +539,11 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                             o_issues.append({"type": "跨项目相似", "severity": "major",
                                              "evidence": f"与其他项目章节 8-gram 重合度 {s_['score']}",
                                              "suggestion": "核实是否为过度借鉴并改写"})
-                    o_hard = any(i.get("severity") in ("critical", "major") for i in o_issues) or o.get("risk_level") == "高"
+                    # 原创性硬性否决：高风险、critical，或系统确定性查出的重复/相似；LLM 的普通 major 建议
+                    # 保留在报告中但不无限阻断（真正高风险或 critical 仍按原规则拦截）。
+                    o_det_hard = any(i.get("type") in ("项目内重复", "项目内章节相似", "跨项目相似") for i in o_issues)
+                    o_hard = (o.get("risk_level") == "高" or o_det_hard
+                              or any(i.get("severity") == "critical" for i in o_issues))
                     o_passed = (internal_sim["max_score"] < float(settings.get("originality_internal_threshold", 0.55))
                                 and cross_sim["max_score"] < float(settings.get("originality_cross_threshold", 0.55))
                                 and not o_hard)
