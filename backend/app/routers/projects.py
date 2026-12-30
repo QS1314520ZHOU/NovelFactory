@@ -197,6 +197,21 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
             updates["auto_continue_pending"] = {
                 "chapter_number": int(latest_ch["chapter_number"]),
                 "parent_task_id": None, "marked_at": now()}
+        # 历史暂停/残留锁的 PENDING 待写任务会挡住自动续写：开启时一并恢复。
+        paused_res = await db.col("agent_tasks").update_many(
+            {"project_id": project_id, "task_type": "write_chapter",
+             "status": "PENDING",
+             "$or": [{"paused": True}, {"cancel_requested": True},
+                      {"locked_by": {"$ne": None}},
+                      {"execution_token": {"$ne": None}},
+                      {"lease_expires_at": {"$ne": None}}]},
+            {"$set": {"paused": False, "cancel_requested": False,
+                      "locked_by": None, "execution_token": None,
+                      "lease_expires_at": None, "updated_at": now()}})
+        if paused_res.modified_count:
+            await db.log("auto_continue",
+                         f"开启自动续写：已恢复 {paused_res.modified_count} 个被暂停/残留锁阻塞的待写任务",
+                         project_id=project_id)
     elif updates.get("auto_continue") is False and p.get("auto_continue"):
         updates["auto_continue_stop_reason"] = "已手动关闭自动续写"
     if "name" in updates and updates["name"] != p["name"]:

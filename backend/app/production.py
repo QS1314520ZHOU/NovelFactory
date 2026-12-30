@@ -273,6 +273,23 @@ async def _maybe_auto_continue_inner(db: Database, project_id: str,
         "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING",
                            "APPROVED", "ARCHIVED"]}})
     if active:
+        # 已有待写任务若被暂停/带取消标记/残留旧锁，worker 永远不会领取，
+        # 自动续写会静默卡死。开启续写或续排到该章时自动恢复它。
+        if active.get("status") == "PENDING" and (
+                active.get("paused") or active.get("cancel_requested")
+                or active.get("locked_by") or active.get("execution_token")
+                or active.get("lease_expires_at")):
+            await db.col("agent_tasks").update_one(
+                {"_id": active["_id"], "status": "PENDING"},
+                {"$set": {"paused": False, "cancel_requested": False,
+                          "locked_by": None, "execution_token": None,
+                          "lease_expires_at": None, "updated_at": now()}})
+            await db.col("task_logs").insert_one({
+                "_id": new_id("tlog_"), "task_id": active["_id"],
+                "project_id": project_id, "from_status": "PENDING",
+                "to_status": "PENDING",
+                "reason": "自动续写恢复被暂停/阻塞的待写任务", "created_at": now()})
+            active = await db.col("agent_tasks").find_one({"_id": active["_id"]})
         return active
     # 原子预留一个名额（防并发触发超上限）；预留带章号标记，崩溃后重试
     # 同一章不重复计数（reserve 与 enqueue 之间崩溃可恢复）。
@@ -474,6 +491,10 @@ AUTO_CONTINUE_MAX_LIMIT = 1000
 
 
 DIMENSION_FLOORS = {"plot_advance": 65, "coherence": 65}
+# 低分达标自动润色：质量分达到通过线但低于 88（三路全过、无硬伤）时，
+# 不提高通过线，而是额外润色一轮再择优；润色不占用返工轮次，最多 1 次。
+# 润色稿必须三路全过且质量分严格高于原稿才替换，否则保留原稿。
+QUALITY_POLISH_BELOW = 88.0
 # Qin 2026-12-30 定版：高分（>=quality_pass_score）无 critical 时，
 # LLM major/minor 数量一律不阻断通过（降 minor 留痕），只有确定性
 # major/critical 与单维度下限护栏阻断。此前第二阶段「有证据 major>=2
@@ -1273,8 +1294,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
             # ---------- 4. 审查 / 返工循环 ----------
             while checkpoint.get("stage") in ("review", "revising"):
                 await check_point()
-                # ---- 返工 ----
+                # ---- 返工 / 低分达标自动润色 ----
                 if checkpoint.get("stage") == "revising":
+                    _is_polish = bool(checkpoint.get("soft_polish_pending"))
                     rnd = int(checkpoint.get("rework_count", 0)) + 1
                     ver_no = int(checkpoint.get("current_version_number", 1)) + 1
                     _existing_ver = await db.col("chapter_versions").find_one(
@@ -1295,13 +1317,15 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                 sort=[("version_number", -1)])
                             ver_no = max(ver_no, int(_lv.get("version_number") or 0) + 1)
                         draft = await reviser_agent(db, ctx, checkpoint["current_content"],
-                                                    checkpoint.get("pending_issues", []), rnd, task_id)
+                                                    checkpoint.get("pending_issues", []), rnd, task_id,
+                                                    polish=_is_polish)
+                        _ver_extra = {"round": rnd, "polish": _is_polish,
+                                      "changes": draft.get("changes", []),
+                                      "addressed_issues": checkpoint.get("pending_issues", [])}
                         ver = await _add_version(
                             db, chapter_id, project_id, chapter_number, ver_no,
                             draft["title"], draft["content"], "revision", task_id,
-                            {"round": rnd, "changes": draft.get("changes", []),
-                             "addressed_issues": checkpoint.get("pending_issues", [])},
-                            fencing=_expect())
+                            _ver_extra, fencing=_expect())
                         if ver.get("content") != draft["content"]:
                             _lv = await db.col("chapter_versions").find_one(
                                 {"chapter_id": chapter_id},
@@ -1310,9 +1334,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                             ver = await _add_version(
                                 db, chapter_id, project_id, chapter_number, ver_no,
                                 draft["title"], draft["content"], "revision", task_id,
-                                {"round": rnd, "changes": draft.get("changes", []),
-                                 "addressed_issues": checkpoint.get("pending_issues", [])},
-                                fencing=_expect())
+                                _ver_extra, fencing=_expect())
                     draft = {**draft, "title": ver.get("title", draft["title"]),
                              "content": ver.get("content", draft["content"])}
                     # 返工逐条关闭验证 + 无效返工相似度：旧问题 evidence/错别字
@@ -1345,9 +1367,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                     "evidence_verified": True,
                                     "suggestion": f"上一轮问题（{_it.get('type')}）原文仍在修订稿中，请逐条关闭：{_it.get('suggestion', '')}"})
                     checkpoint["revision_det_issues"] = _rev_det[:10]
+                    if _is_polish:
+                        checkpoint.pop("soft_polish_pending", None)
+                        checkpoint["soft_polish_review"] = True
                     checkpoint.update({"current_title": draft["title"], "current_content": draft["content"],
                                        "current_version_id": ver["_id"], "current_version_number": ver_no,
-                                       "rework_count": rnd, "pending_issues": [], "stage": "review"})
+                                       "rework_count": (int(checkpoint.get("rework_count", 0))
+                                                        if _is_polish else rnd),
+                                       "pending_issues": [], "stage": "review"})
                     _hist = checkpoint.setdefault("version_history", [])
                     if ver["_id"] not in _hist:
                         _hist.append(ver["_id"])
@@ -1356,9 +1383,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "word_count": count_cjk_words(draft["content"]), "current_version_id": ver["_id"],
                         "version_count": ver_no, "status": "RUNNING", "updated_at": now()}})
                     await save()
-                    await db.transition_task(await _refresh_task(db, task_id), "RUNNING",
-                                             f"第{rnd}轮返工完成，重新进入审查",
-                                             extra_set={"rework_count": rnd}, expect=_expect())
+                    if _is_polish:
+                        await db.transition_task(await _refresh_task(db, task_id), "RUNNING",
+                                                 f"低分达标自动润色完成（v{ver_no}），重新进入审查",
+                                                 expect=_expect())
+                    else:
+                        await db.transition_task(await _refresh_task(db, task_id), "RUNNING",
+                                                 f"第{rnd}轮返工完成，重新进入审查",
+                                                 extra_set={"rework_count": rnd}, expect=_expect())
                     continue
 
                 # ---- 本轮审查 ----
@@ -1693,8 +1725,76 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     "violations": violations, "round": round_no})
                 checkpoint["review_candidates"] = _cands
 
+                # 低分达标自动润色复审：只有三路全过且分数严格高于原稿才采用润色稿，
+                # 否则回退原稿继续归档（原稿已达标，不因润色变差而返工/降级）。
+                _polish_review = bool(checkpoint.pop("soft_polish_review", False))
+                _polish_revert = None
+                if _polish_review:
+                    _base_ver = int(checkpoint.get("soft_polish_base_version") or 0)
+                    _base = next((c for c in _cands
+                                  if c.get("version_number") == _base_ver), None)
+                    _base_total = float((_base or {}).get("total") or 0)
+                    _cur_total = float(q.get("llm_total") or 0)
+                    if (q_passed and o_passed and c_passed and _base is not None
+                            and _cur_total > _base_total):
+                        checkpoint["soft_polish_result"] = {
+                            "adopted": True, "base_version": _base_ver,
+                            "base_total": _base_total, "chosen_version": ver_no,
+                            "chosen_total": _cur_total}
+                        await db.log(
+                            "polish",
+                            f"第{chapter_number}章低分达标自动润色生效："
+                            f"v{_base_ver}（{_base_total} 分）→ v{ver_no}（{_cur_total} 分）",
+                            project_id=project_id, task_id=task_id)
+                    elif _base is not None:
+                        _polish_revert = _base
+                    else:
+                        checkpoint["soft_polish_result"] = {
+                            "adopted": bool(q_passed and o_passed and c_passed),
+                            "base_version": _base_ver, "chosen_version": ver_no,
+                            "chosen_total": _cur_total,
+                            "note": "未找到原稿候选，按当前稿处理"}
+
                 auto_selected = None
-                if not (q_passed and o_passed and c_passed):
+                if _polish_revert is not None:
+                    best = _polish_revert
+                    _bver = await db.col("chapter_versions").find_one(
+                        {"chapter_id": chapter_id,
+                         "version_number": best["version_number"]})
+                    if _bver:
+                        text = _bver.get("content") or text
+                        title = _bver.get("title") or title
+                        checkpoint["current_version_id"] = _bver["_id"]
+                    ver_no = int(best["version_number"])
+                    title = best.get("title") or title
+                    issues = best.get("issues") or issues
+                    o_issues = best.get("originality_issues") or o_issues
+                    violations = best.get("violations") or violations
+                    review_doc = {"_id": best["review_id"]}
+                    orig_doc = {"_id": best["originality_id"]}
+                    comp_doc = {"_id": best["compliance_id"]}
+                    q = {**q, "scores": best.get("scores") or q["scores"],
+                         "llm_total": best.get("total")}
+                    checkpoint["current_content"] = text
+                    checkpoint["current_title"] = title
+                    checkpoint["current_version_number"] = ver_no
+                    checkpoint["soft_polish_result"] = {
+                        "adopted": False, "base_version": best["version_number"],
+                        "base_total": best.get("total"),
+                        "chosen_version": ver_no, "chosen_total": best.get("total"),
+                        "reason": "润色稿未通过或分数未提高，保留原稿"}
+                    await db.col("chapters").update_one(
+                        {"_id": chapter_id},
+                        {"$set": {"title": title, "content": text,
+                                  "current_version_id": checkpoint.get("current_version_id"),
+                                  "version_count": ver_no, "updated_at": now()}})
+                    await db.log(
+                        "polish",
+                        f"第{chapter_number}章低分达标润色未超过原稿，"
+                        f"保留原稿 v{ver_no}（{best.get('total')} 分）",
+                        project_id=project_id, task_id=task_id)
+                    q_passed = o_passed = c_passed = True
+                elif not (q_passed and o_passed and c_passed):
                     rework_done = int(checkpoint.get("rework_count", 0))
                     if rework_done < max_rework:
                         # 含合规/critical/低分：返工期内针对问题返工，不隔离不停
@@ -1762,6 +1862,40 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                  + (f"；风险：{'；'.join(_risk)}" if _risk else ""),
                                  project_id=project_id, task_id=task_id)
                     q_passed = o_passed = c_passed = True
+
+                # 低分达标自动润色：85 分照样通过，但低于 88 分追加 1 轮润色再择优
+                # （不提高通过线、不占返工轮次、不因润色失败降级原稿）。
+                if (q_passed and o_passed and c_passed and auto_selected is None
+                        and not checkpoint.get("soft_polish_used")
+                        and float(q.get("llm_total") or 0) < QUALITY_POLISH_BELOW):
+                    _pdims = sorted(
+                        ((k, float(v)) for k, v in (q.get("scores") or {}).items()
+                         if isinstance(v, (int, float)) and not isinstance(v, bool)),
+                        key=lambda kv: kv[1])[:2]
+                    _polish_issues = [i for i in (issues or []) if isinstance(i, dict)][:12]
+                    _polish_issues.append({
+                        "type": "润色提升", "severity": "minor",
+                        "evidence": (f"本轮质量分 {q.get('llm_total')}，"
+                                     f"低于自动润色线 {QUALITY_POLISH_BELOW:g}"),
+                        "location": "全章",
+                        "suggestion": ("在不改变剧情事实、人物设定、伏笔、时间线与章节结构的前提下"
+                                       "做一轮润色：优化语言节奏与场景细节、增强阅读吸引力、"
+                                       "落实上述审稿建议"
+                                       + ("；优先提升低分维度："
+                                          + "、".join(f"{k}({v:g})" for k, v in _pdims)
+                                          if _pdims else "")),
+                        "evidence_verified": True, "source": "soft_polish"})
+                    checkpoint["soft_polish_used"] = True
+                    checkpoint["soft_polish_pending"] = True
+                    checkpoint["soft_polish_base_version"] = ver_no
+                    checkpoint["soft_polish_base_total"] = q.get("llm_total")
+                    checkpoint.update({"stage": "revising", "pending_issues": _polish_issues})
+                    await save()
+                    await transition(
+                        "REVISING",
+                        f"第{round_no}轮审查通过但质量 {q['llm_total']} 分低于 "
+                        f"{QUALITY_POLISH_BELOW:g}，不阻断，自动追加 1 轮润色后择优")
+                    continue
 
                 if q_passed and o_passed and c_passed:
                     # 达标不带病归档：错别字先轻量校对修正（唯一定位才自动改，

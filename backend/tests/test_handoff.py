@@ -8,11 +8,11 @@ from app import config
 from app.agents import _strip_overlap, parse_plain_chapter
 from app.checks import check_opening_completeness, quality_heuristics
 from app.llm import _do_request, call_llm, thinking_body
-from app.production import (evaluate_originality, evaluate_quality,
+from app.production import (enqueue_task, evaluate_originality, evaluate_quality,
                             maybe_auto_continue, process_auto_continue_pending,
                             stop_auto_continue)
 from helpers import create_project, data, planned_project, produce_and_wait, run_worker
-from mock_llm import STATE
+from mock_llm import STATE, clean_content
 
 DIMS = ["plot_advance", "character", "language", "scene_detail", "readability", "coherence"]
 
@@ -276,6 +276,69 @@ async def test_quality_major_passes_and_is_kept(api):
     assert rev["downgraded_major_count"] == 1
 
 
+def _polished_content(chapter: int = 1) -> str:
+    paras = clean_content(chapter).split("\n\n")
+    paras[0] = ("天光从旧书铺的门缝里斜斜照进来，苏晚把那张泛黄的地图重新铺平，"
+                "指尖在墨迹边缘停了许久，才低声说："
+                "“这条暗渠的走向，和祠堂后墙的砖缝对得上。”")
+    paras[1] += "屋外的脚步声由远及近，又在门槛前停住，像是有人正贴着门板听里面的动静。"
+    return "\n\n".join(paras)
+
+
+@pytest.mark.anyio
+async def test_quality_below_88_auto_polish_and_select_better(api):
+    """85 分照样通过；85~88 之间自动追加 1 轮润色，润色稿更高分且三路全过则采用。"""
+    p = await planned_project(api, "低分达标自动润色选优")
+    STATE.quality_queue = [
+        {"scores": _scores(86), "issues": [], "summary": "达标，语言节奏可提升"},
+        {"scores": _scores(90), "issues": [], "summary": "润色后语言与细节更佳"},
+    ]
+    STATE.revise_queue = [_polished_content(1)]
+    await produce_and_wait(api, p["id"], chapter_number=1)
+    db = api["db"]
+    ch = await db.col("chapters").find_one({"project_id": p["id"], "chapter_number": 1})
+    assert ch["status"] == "PUBLISH_PENDING"
+    assert ch["version_count"] == 2
+    task = await db.col("agent_tasks").find_one({
+        "project_id": p["id"], "task_type": "write_chapter",
+        "payload.chapter_number": 1})
+    cp = task.get("checkpoint") or {}
+    assert cp["soft_polish_result"]["adopted"] is True
+    assert cp["soft_polish_result"]["chosen_version"] == 2
+    assert cp["current_version_number"] == 2
+    assert cp["last_total"] == 90
+    assert task["result"]["total_score"] == 90
+    final_rev = await db.col("reviews").find_one({"_id": cp["quality_review_id"]})
+    assert final_rev["total"] == 90 and final_rev["passed"] is True
+    assert any(x["marker"] == "polish_chapter" for x in STATE.prompts)
+
+
+@pytest.mark.anyio
+async def test_quality_below_88_polish_worse_keeps_original(api):
+    """润色稿未通过或分数没有严格提高时，保留原达标稿，不继续返工也不降级。"""
+    p = await planned_project(api, "低分达标润色未胜出")
+    STATE.quality_queue = [
+        {"scores": _scores(86), "issues": [], "summary": "达标"},
+        {"scores": _scores(80), "issues": [], "summary": "润色后反而变差"},
+    ]
+    STATE.revise_queue = [_polished_content(1)]
+    await produce_and_wait(api, p["id"], chapter_number=1)
+    db = api["db"]
+    ch = await db.col("chapters").find_one({"project_id": p["id"], "chapter_number": 1})
+    assert ch["status"] == "PUBLISH_PENDING"
+    task = await db.col("agent_tasks").find_one({
+        "project_id": p["id"], "task_type": "write_chapter",
+        "payload.chapter_number": 1})
+    cp = task.get("checkpoint") or {}
+    assert cp["soft_polish_result"]["adopted"] is False
+    assert cp["current_version_number"] == 1
+    assert cp["last_total"] == 86
+    assert task["result"]["total_score"] == 86
+    final_rev = await db.col("reviews").find_one({"_id": cp["quality_review_id"]})
+    assert final_rev["total"] == 86 and final_rev["passed"] is True
+    assert ch["content"] == clean_content(1)
+
+
 # ---------- 4. 自动续写 ----------
 @pytest.mark.anyio
 async def test_auto_continue_flow_and_cap(api):
@@ -328,6 +391,44 @@ async def test_auto_continue_enable_kickstarts_next_chapter(api):
     proj = await db.col("projects").find_one({"_id": p["id"]})
     assert proj["auto_continue_count"] == 1
     assert proj.get("auto_continue_pending") is None
+
+
+@pytest.mark.anyio
+async def test_auto_continue_enable_recovers_paused_pending_task(api):
+    """已存在的 PENDING 任务若 paused=True/带残留锁，开启续写必须恢复它，否则永远不领取。"""
+    client, base, db = api["client"], api["api"], api["db"]
+    p = await create_project(api, "开启续写恢复暂停任务", target_chapters=10)
+    await db.col("chapters").insert_one({
+        "_id": "chap_auto_paused_1", "project_id": p["id"], "chapter_number": 1,
+        "status": "PUBLISH_PENDING", "content": "正文"})
+    stale, created = await enqueue_task(
+        db, p["id"], "write_chapter", {"chapter_number": 2},
+        idempotency_key="auto-write:2")
+    assert created
+    await db.col("agent_tasks").update_one(
+        {"_id": stale["_id"]},
+        {"$set": {"paused": True, "locked_by": "dead-worker",
+                  "execution_token": "exec_old", "attempts": 1}})
+    r = await client.put(base + f"/projects/{p['id']}", json={
+        "auto_continue": True, "auto_continue_max_chapters": 5})
+    assert r.status_code == 200
+    task = await db.col("agent_tasks").find_one({"_id": stale["_id"]})
+    assert task["status"] == "PENDING" and task["paused"] is False
+    assert task.get("locked_by") is None and task.get("execution_token") is None
+    await process_auto_continue_pending(db)
+    proj = await db.col("projects").find_one({"_id": p["id"]})
+    assert proj.get("auto_continue_pending") is None
+    task = await db.col("agent_tasks").find_one({"_id": stale["_id"]})
+    assert task["status"] == "PENDING" and task["paused"] is False
+    assert await db.col("agent_tasks").count_documents(
+        {"project_id": p["id"], "task_type": "write_chapter",
+         "payload.chapter_number": 2}) == 1, "恢复旧任务而非重复排新任务"
+    # 直接走 maybe_auto_continue 也能恢复被暂停的下一章任务
+    await db.col("agent_tasks").update_one(
+        {"_id": stale["_id"]}, {"$set": {"paused": True}})
+    resumed = await maybe_auto_continue(db, p["id"], 1)
+    assert resumed and resumed["_id"] == stale["_id"]
+    assert resumed["paused"] is False
 
 
 @pytest.mark.anyio

@@ -576,15 +576,23 @@ async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str |
 
 
 async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict], round_no: int,
-                        task_id: str | None) -> dict:
+                        task_id: str | None, polish: bool = False) -> dict:
     settings = await db.get_settings()
     rework_min = int(settings.get("rework_word_count_min", 1200) or 1200)
     word_max = int(settings.get("word_count_max", 6000) or 6000)
-    system = (f"【任务:revise_chapter】你是中文网络小说生产系统 Novel Factory 的主笔 Agent（返工阶段），"
-              "根据审稿意见逐条修复问题并输出完整修订正文。所有内容必须原创。"
-              + PLAIN_TEXT_RULES + _writer_rules(rework_min, word_max)
-              + f" 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点；"
-                f"修订后正文不得少于 {rework_min} 字（rework_word_count_min）。")
+    if polish:
+        system = (f"【任务:polish_chapter】你是中文网络小说生产系统 Novel Factory 的主笔 Agent（润色提升阶段），"
+                  "在不改变剧情事实、人物设定、伏笔、时间线与章节结构的前提下，根据审稿建议润色语言、"
+                  "场景细节、节奏与阅读吸引力，输出完整润色正文。所有内容必须原创。"
+                  + PLAIN_TEXT_RULES + _writer_rules(rework_min, word_max)
+                  + f" 尽量落实审稿建议中的提升点，但不得新增或删改关键设定与已发生事实；"
+                    f"润色后正文不得少于 {rework_min} 字（rework_word_count_min）。")
+    else:
+        system = (f"【任务:revise_chapter】你是中文网络小说生产系统 Novel Factory 的主笔 Agent（返工阶段），"
+                  "根据审稿意见逐条修复问题并输出完整修订正文。所有内容必须原创。"
+                  + PLAIN_TEXT_RULES + _writer_rules(rework_min, word_max)
+                  + f" 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点；"
+                    f"修订后正文不得少于 {rework_min} 字（rework_word_count_min）。")
     # 草稿过长时保留开头+结尾（中段省略并标注）：只给尾部会让模型从截断处
     # 续写，产出首句残缺的修订稿（如少字成「班了。」）。
     if len(draft) > 9000:
@@ -600,22 +608,31 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
                 **({"original": it.get("original"), "replacement": it.get("replacement")}
                    if it.get("original") else {})}
                for i, it in enumerate(issues or []) if isinstance(it, dict)]
-    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
-            f"【审稿意见（第{round_no}轮返工，共 {len(compact)} 条，须逐条关闭）】\n"
-            + safe_json_dumps(compact, ensure_ascii=False)
-            + "\n请逐条解决以上每一条审稿意见（尤其 critical/major 与错别字），"
-              "修订稿中不得再出现意见 evidence 指出的原文问题；"
-              "输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
+    if polish:
+        user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
+                f"【审稿建议（低分达标自动润色，共 {len(compact)} 条，请尽量落实）】\n"
+                + safe_json_dumps(compact, ensure_ascii=False)
+                + "\n请在保留原剧情、人物设定、已发生事实与伏笔的前提下润色提升上述方面，"
+                  "不要新增或删改关键设定；"
+                  "输出润色后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
+    else:
+        user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
+                f"【审稿意见（第{round_no}轮返工，共 {len(compact)} 条，须逐条关闭）】\n"
+                + safe_json_dumps(compact, ensure_ascii=False)
+                + "\n请逐条解决以上每一条审稿意见（尤其 critical/major 与错别字），"
+                  "修订稿中不得再出现意见 evidence 指出的原文问题；"
+                  "输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
     fallback = (ctx.get("chapter_plan") or {}).get("title") or f"第{ctx['chapter_number']}章"
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_revise", system=system, user=user, ctx=ctx, task_id=task_id,
         temperature=0.85, word_min=rework_min, word_max=word_max, fallback_title=fallback)
     if not content:
-        raise LLMJsonError("返工 Agent 返回了空正文")
+        raise LLMJsonError("返工 Agent 返回了空正文" if not polish else "润色 Agent 返回了空正文")
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
-                        input_summary=f"第{ctx['chapter_number']}章第{round_no}轮返工", output={
-                            "title": title, "word_count": count_cjk_words(content),
-                            "changes": []}, llm=res, extra={"stage": "revision", "round": round_no})
+                        input_summary=(f"第{ctx['chapter_number']}章低分达标自动润色"
+                                       if polish else f"第{ctx['chapter_number']}章第{round_no}轮返工"),
+                        output={"title": title, "word_count": count_cjk_words(content), "changes": []},
+                        llm=res, extra={"stage": "polish" if polish else "revision", "round": round_no})
     return {"title": title, "content": content, "changes": [], "llm": res}
 
 
