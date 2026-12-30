@@ -175,9 +175,14 @@
 
             <el-tab-pane label="审稿意见" name="reviews">
               <div v-if="(detail.reviews || []).length">
-                <div v-for="r in detail.reviews" :key="r._id" class="nf-card">
+                <div v-for="(r, ri) in sortedReviews" :key="r._id" class="nf-card">
                   <div class="nf-card-title">
-                    <span>轮次 {{ r.round ?? '—' }} · 版本 v{{ r.version_number ?? '—' }}</span>
+                    <span>
+                      <el-tag size="small" :type="ri === 0 ? 'success' : 'info'" style="margin-right: 6px">
+                        {{ ri === 0 ? '最新' : '历史' }}
+                      </el-tag>
+                      轮次 {{ r.round ?? '—' }} · 版本 v{{ r.version_number ?? '—' }}
+                    </span>
                     <span>
                       <StatusTag :value="r.passed" />
                       <span style="margin-left: 8px">总分 {{ r.total ?? '—' }}</span>
@@ -249,7 +254,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { get } from '../api'
 import { retryFailedChapter } from '../retry'
 import { ElMessage } from 'element-plus'
@@ -295,6 +300,11 @@ const toVersion = ref(0)
 const compareLoading = ref(false)
 const compare = ref<any>(null)
 const retrying = ref('')
+
+// 审稿意见按时间倒序：返工/润色后的最新审查排最前，避免旧轮次分数被当成当前分
+const sortedReviews = computed<any[]>(() =>
+  [...(detail.value?.reviews || [])].sort((a, b) =>
+    String(b.created_at || '').localeCompare(String(a.created_at || ''))))
 
 async function retryChapter(row: any) {
   if (retrying.value) return
