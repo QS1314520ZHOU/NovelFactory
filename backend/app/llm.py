@@ -257,6 +257,11 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         tb = thinking_body(cfg, model)
         if tb is not None:
             body["thinking"] = tb
+        # reasoning_effort 可选：vLLM 类网关（如 Adaption）用 "none" 关闭思考，
+        # 否则思考 token 会占满 max_tokens 导致正文为空（finish_reason=length）
+        effort = cfg.get("reasoning_effort")
+        if effort:
+            body["reasoning_effort"] = effort
         if json_mode and supports_json:
             body["response_format"] = {"type": "json_object"}
         if tools:
@@ -265,12 +270,13 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         headers["Authorization"] = f"Bearer {api_key}"
         url = base + "/chat/completions"
         r = await client.post(url, json=body, headers=headers)
-        if r.status_code == 400 and "thinking" in body:
-            # 网关不支持 thinking 参数：去掉该参数在同一模型重试一次（不消耗整条
+        _optional_params = [k for k in ("thinking", "reasoning_effort") if k in body]
+        if r.status_code == 400 and _optional_params:
+            # 网关不支持可选思考参数：去掉该参数在同一模型重试一次（不消耗整条
             # 主备链、不无限重试）；仍失败则按普通 400 交给上层切备用模型。
-            logger.warning("model %s rejected thinking param (HTTP 400), retrying once without it",
-                           model)
-            body = {k: v for k, v in body.items() if k != "thinking"}
+            logger.warning("model %s rejected optional params %s (HTTP 400), retrying once without them",
+                           model, _optional_params)
+            body = {k: v for k, v in body.items() if k not in ("thinking", "reasoning_effort")}
             r = await client.post(url, json=body, headers=headers)
         if r.status_code >= 400:
             ra = r.headers.get("retry-after")

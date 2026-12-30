@@ -213,6 +213,8 @@ class ModelIn(BaseModel):
     role: str = "primary"                        # primary | backup
     # 思考模式：auto=mimo-* 默认关/其他不发；disabled=显式关；enabled=显式开
     thinking_mode: Literal["auto", "disabled", "enabled"] = "auto"
+    # 推理强度（OpenAI 兼容 reasoning_effort）：空=不发；none 关闭思考（vLLM 类网关如 Adaption）
+    reasoning_effort: Literal["", "none", "low", "medium", "high"] = ""
 
 
 class ModelUpdate(BaseModel):
@@ -233,6 +235,7 @@ class ModelUpdate(BaseModel):
     priority: int | None = None
     role: str | None = None
     thinking_mode: Literal["auto", "disabled", "enabled"] | None = None
+    reasoning_effort: Literal["", "none", "low", "medium", "high"] | None = None
 
 
 class AssignIn(BaseModel):
