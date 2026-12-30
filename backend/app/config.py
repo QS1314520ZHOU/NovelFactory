@@ -64,6 +64,10 @@ DEFAULT_SETTINGS: dict = {
     "auto_publish_enabled": False,     # 没有平台正式授权时强制为 False
     "publish_mode": "manual_export",
     "backup_interval_minutes": 360,
+    # 主动市场研究：默认开启，周期采集预置公开榜单并生成报告/选题候选（不自动采用）
+    "market_auto_enabled": True,
+    "market_auto_interval_hours": 24,
+    "market_focus_keywords": [],
     "worker_enabled": True,
     "model_assignments": {},           # {"writer": model_id, ...}
     "default_model_id": "",            # 默认模型（model_configs._id）

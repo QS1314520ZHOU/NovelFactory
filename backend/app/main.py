@@ -15,6 +15,7 @@ from pymongo.errors import DuplicateKeyError
 
 from . import config
 from .db import Database, backup_database
+from .market_auto import ensure_preset_sources
 from .routers import chapters, market, operations, projects, publishing, story, system, tasks, topics
 from .utils import iso, now
 from .worker import Worker
@@ -44,6 +45,7 @@ async def _backup_loop(db: Database) -> None:
 async def lifespan(app: FastAPI):
     db = Database(config.MONGODB_URI, config.DB_NAME)
     await db.init_indexes()
+    await ensure_preset_sources(db)
     app.state.db = db
     worker = Worker(db)
     app.state.worker = worker

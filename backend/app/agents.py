@@ -46,7 +46,8 @@ async def log_agent_run(db: Database, *, project_id: str | None, task_id: str | 
 
 # ============ 市场研究 ============
 async def market_report_agent(db: Database, *, entries: list[dict], task_id: str | None = None,
-                              project_id: str | None = None) -> dict:
+                              project_id: str | None = None,
+                              focus_keywords: list[str] | None = None) -> dict:
     system = S("market_report", "市场研究 Agent，负责分析合法采集的番茄小说公开市场数据",
         '{"title":str,"period":str,"summary":str,'
         '"hot_genres":[{"genre":str,"heat":0-100,"trend":"上升|平稳|下降","evidence":str}],'
@@ -56,7 +57,9 @@ async def market_report_agent(db: Database, *, entries: list[dict], task_id: str
         '"topic_suggestions":[{"genre":str,"direction":str,"reason":str}],'
         '"confidence":0-1}',
         "只能依据输入数据下结论，数据不足时明确说明置信度低，不得编造数据。")
-    user = "以下为市场数据条目（JSON）：\n" + safe_json_dumps(entries[:80], ensure_ascii=False)[:9000]
+    focus = "、".join(focus_keywords or []) or "无"
+    user = (f"关注题材关键词：{focus}。请优先分析命中关注题材的榜单证据，但不得忽略反证或编造数据。\n"
+            "以下为市场数据条目（JSON）：\n" + safe_json_dumps(entries[:80], ensure_ascii=False)[:9000])
     res = await call_json(db, task_type="market_report", agent="market_researcher", system=system,
                           user=user, project_id=project_id, task_id=task_id, temperature=0.4, max_tokens=3000)
     await log_agent_run(db, project_id=project_id, task_id=task_id, agent="market_researcher", status="success",
@@ -89,7 +92,10 @@ def score_topic(scores: dict) -> float:
 
 
 async def topic_agent(db: Database, *, project_id: str | None, market_report: dict | None,
-                      task_id: str | None, round_no: int = 1, avoid_titles: list[str] | None = None) -> dict:
+                      task_id: str | None, round_no: int = 1, avoid_titles: list[str] | None = None,
+                      source: str = "人工选题", market_report_id: str | None = None,
+                      evidence: dict | None = None,
+                      candidate_status: str | None = None) -> dict:
     system = S("topic_candidates", "选题 Agent，根据市场报告提出原创长篇小说方向并量化评分",
         TOPIC_SCHEMA,
         "要求：每轮必须给出恰好 10 个候选方向；评分维度中 competition 越高表示竞争越小、越有蓝海空间；"
@@ -117,20 +123,23 @@ async def topic_agent(db: Database, *, project_id: str | None, market_report: di
                 float(scores.get(k, 0) or 0) if not isinstance(scores.get(k), bool) else 0.0)
                 for k in TOPIC_WEIGHTS},
             "total_score": score_topic(scores), "rationale": c.get("rationale", ""),
+            "source": source, "market_report_id": market_report_id,
+            "evidence": evidence or {},
             "status": "candidate", "created_at": now(), "updated_at": now(),
         }
         scored.append(item)
     scored.sort(key=lambda x: x["total_score"], reverse=True)
     for rank, item in enumerate(scored, start=1):
         item["ranking"] = rank
-        item["status"] = "shortlisted" if rank <= 3 else "rejected"
+        item["status"] = candidate_status or ("shortlisted" if rank <= 3 else "rejected")
     if not scored:
         raise LLMJsonError("选题 Agent 返回了空的候选列表")
     await db.col("topic_candidates").insert_many(scored)
     await log_agent_run(db, project_id=project_id, task_id=task_id, agent="topic_selector", status="success",
                         input_summary=f"第{round_no}轮生成{len(scored)}个候选题材", output={"batch_id": batch_id,
                         "top3": [s["title"] for s in scored[:3]]}, llm=res)
-    return {"batch_id": batch_id, "candidates": scored, "shortlisted": scored[:3]}
+    shortlisted = scored[:3] if not candidate_status else []
+    return {"batch_id": batch_id, "candidates": scored, "shortlisted": shortlisted}
 
 
 async def adopt_topic(db: Database, candidate_id: str, project_id: str | None = None) -> dict:

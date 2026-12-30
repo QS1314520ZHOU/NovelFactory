@@ -37,6 +37,8 @@ SETTING_LABELS_CN = {
     "initial_plan_chapters": "初始策划章节数", "worker_enabled": "启用后台任务",
     "model_assignments": "任务模型分配", "default_model_id": "默认模型",
     "auto_publish_enabled": "自动发布开关", "publish_mode": "发布模式",
+    "market_auto_enabled": "主动市场研究", "market_auto_interval_hours": "市场研究间隔（小时）",
+    "market_focus_keywords": "市场关注题材",
 }
 
 

@@ -2,17 +2,164 @@
   <div>
     <PageHeader
       title="市场研究"
-      description="公开来源管理、CSV 数据导入导出、合规公开页面采集、题材趋势与竞争分析、市场报告"
+      description="主动采集公开榜单、分析题材趋势并生成选题候选；手工导入仅作补充"
     >
       <template #actions>
-        <el-button type="primary" @click="importVisible = true">导入 CSV</el-button>
+        <el-button type="primary" :loading="autoRunning" @click="runAuto">立即研究</el-button>
+        <el-button @click="importVisible = true">手工导入</el-button>
         <el-button @click="doExport" :loading="exporting">导出 CSV</el-button>
-        <el-button @click="collectVisible = true">合规采集公开页面</el-button>
+        <el-button @click="collectVisible = true">单页采集</el-button>
         <el-button :loading="loading" @click="loadTab">刷新</el-button>
       </template>
     </PageHeader>
 
     <el-tabs v-model="tab" @tab-change="loadTab">
+      <el-tab-pane label="自动研究" name="overview">
+        <div class="nf-metrics" style="margin-bottom: 16px">
+          <div class="nf-metric">
+            <div class="nf-metric-label">自动研究</div>
+            <div class="nf-metric-value">{{ autoStatus?.enabled ? '已开启' : '已关闭' }}</div>
+            <div class="nf-metric-sub">每 {{ autoStatus?.interval_hours ?? 24 }} 小时主动采集公开榜单</div>
+          </div>
+          <div class="nf-metric">
+            <div class="nf-metric-label">上次运行</div>
+            <div class="nf-metric-value" style="font-size: 16px">{{ fmtTime(autoStatus?.last_run_at) }}</div>
+            <div class="nf-metric-sub">
+              {{ autoStatus?.latest_run ? `${labelOf(STATUS_LABELS, autoStatus.latest_run.status)} · 新增 ${autoStatus.latest_run.inserted ?? 0} 条` : '尚未运行，启动后将自动研究' }}
+            </div>
+          </div>
+          <div class="nf-metric">
+            <div class="nf-metric-label">下次运行</div>
+            <div class="nf-metric-value" style="font-size: 16px">{{ autoStatus?.enabled ? fmtTime(autoStatus?.next_run_at) : '已关闭' }}</div>
+            <div class="nf-metric-sub">{{ autoStatus?.running ? '正在采集与分析，请稍后刷新' : '也可点击右上角立即研究' }}</div>
+          </div>
+          <div class="nf-metric">
+            <div class="nf-metric-label">启用来源</div>
+            <div class="nf-metric-value">{{ enabledSourceCount }} / {{ (autoStatus?.sources || []).length }}</div>
+            <div class="nf-metric-sub">官方榜单与第三方公开快照</div>
+          </div>
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">
+            <span>自动研究设置</span>
+            <el-button size="small" type="primary" :loading="autoSaving" @click="saveAutoSettings">保存设置</el-button>
+          </div>
+          <el-form label-width="150px">
+            <el-form-item label="主动自动研究">
+              <el-switch v-model="autoForm.enabled" />
+              <span class="text-muted" style="margin-left: 8px">关闭后不再周期采集，仍可手动立即研究</span>
+            </el-form-item>
+            <el-form-item label="研究间隔（小时）">
+              <el-input-number v-model="autoForm.interval_hours" :min="1" :max="720" />
+            </el-form-item>
+            <el-form-item label="关注题材">
+              <el-input v-model="autoForm.focus_keywords_text" placeholder="如：都市、玄幻、悬疑（逗号分隔，可留空）" style="max-width: 520px" />
+              <div class="text-muted">命中关注题材的榜单条目会优先进入报告分析。</div>
+            </el-form-item>
+          </el-form>
+          <div class="text-muted">{{ autoStatus?.compliance_note }}</div>
+          <el-alert v-if="autoStatus?.latest_run?.error" type="warning" :closable="false" style="margin-top: 12px"
+                    :title="autoStatus.latest_run.error" />
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">来源健康</div>
+          <el-table :data="autoStatus?.sources || []" size="small" v-loading="loading">
+            <el-table-column label="来源" min-width="210" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div>{{ row.name }} <el-tag v-if="row.is_preset" size="small" type="info">预置</el-tag></div>
+                <div class="text-muted">{{ row.ranking_name || row.url || '手工来源' }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="类型" width="120">
+              <template #default="{ row }">{{ labelOf(SOURCE_KIND_LABELS, row.source_kind || 'manual') }}</template>
+            </el-table-column>
+            <el-table-column label="健康" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.health_status === '正常' ? 'success' : row.health_status === '异常' ? 'danger' : 'info'">
+                  {{ labelOf(SOURCE_HEALTH_LABELS, row.health_status || '未采集') }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="最近成功" width="165">
+              <template #default="{ row }">{{ fmtTime(row.last_success_at || row.last_collected_at) }}</template>
+            </el-table-column>
+            <el-table-column label="最近条目" width="90">
+              <template #default="{ row }">{{ row.last_entry_count ?? 0 }}</template>
+            </el-table-column>
+            <el-table-column label="最近错误" min-width="190" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.last_error || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="启用" width="90">
+              <template #default="{ row }">
+                <el-switch :model-value="row.enabled !== false" @change="toggleSource(row, $event)" />
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <div class="nf-grid-2">
+          <div class="nf-card">
+            <div class="nf-card-title">
+              <span>最新趋势</span>
+              <el-button size="small" text type="primary" @click="tab = 'analysis'; loadAnalysis()">查看分析</el-button>
+            </div>
+            <el-table :data="(analysis?.genres || []).slice(0, 8)" size="small">
+              <el-table-column label="题材" prop="genre" min-width="110" />
+              <el-table-column label="条目" prop="entries" width="70" />
+              <el-table-column label="趋势" width="90">
+                <template #default="{ row }">{{ labelOf(TREND_LABELS, row.trend) }}</template>
+              </el-table-column>
+              <el-table-column label="热度" prop="heat" width="80" />
+            </el-table>
+            <EmptyHint v-if="!loading && !(analysis?.genres || []).length" text="暂无趋势数据，点击立即研究主动采集公开榜单" />
+            <div v-if="(autoStatus?.rank_movements || []).length" class="text-muted" style="margin-top: 10px">
+              排名变化：
+              <span v-for="m in autoStatus.rank_movements.slice(0, 5)" :key="m.id">
+                《{{ m.title }}》{{ m.rank_delta > 0 ? `上升${m.rank_delta}` : m.rank_delta < 0 ? `下降${-m.rank_delta}` : '持平' }}；
+              </span>
+            </div>
+          </div>
+
+          <div class="nf-card">
+            <div class="nf-card-title">
+              <span>最新市场报告</span>
+              <el-button v-if="autoStatus?.latest_report" size="small" text type="primary"
+                         @click="openReport(autoStatus.latest_report.id)">查看报告</el-button>
+            </div>
+            <template v-if="autoStatus?.latest_report">
+              <div style="font-weight: 600">{{ autoStatus.latest_report.title }}</div>
+              <div class="text-muted">{{ fmtTime(autoStatus.latest_report.created_at) }} · 置信度 {{ autoStatus.latest_report.confidence ?? '未知' }}</div>
+              <div class="nf-prose" style="max-height: 180px; margin-top: 8px">{{ autoStatus.latest_report.summary || '暂无摘要' }}</div>
+            </template>
+            <EmptyHint v-else text="暂无报告，自动研究完成后生成" />
+          </div>
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">
+            <span>市场研究选题候选（未自动采用）</span>
+            <router-link to="/topics"><el-button size="small" text type="primary">去选题池处理</el-button></router-link>
+          </div>
+          <el-table :data="autoStatus?.candidates || []" size="small">
+            <el-table-column label="方向" prop="title" min-width="220" show-overflow-tooltip />
+            <el-table-column label="题材" prop="genre" width="120" />
+            <el-table-column label="总分" prop="total_score" width="80" />
+            <el-table-column label="状态" width="90">
+              <template #default="{ row }">{{ labelOf(STATUS_LABELS, row.status) }}</template>
+            </el-table-column>
+            <el-table-column label="依据榜单" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">{{ (row.evidence?.rankings || []).join('、') || '市场报告' }}</template>
+            </el-table-column>
+            <el-table-column label="生成时间" width="165">
+              <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!loading && !(autoStatus?.candidates || []).length" text="暂无自动选题候选" />
+        </div>
+      </el-tab-pane>
+
       <el-tab-pane label="数据条目" name="entries">
         <div class="nf-card">
           <div class="toolbar">
@@ -58,7 +205,7 @@
               <template #default="{ row }">{{ fmtTime(row.collected_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !entries.length" text="暂无市场数据，可导入 CSV 或合规采集公开页面" />
+          <EmptyHint v-if="!loading && !entries.length" text="暂无市场数据，点击立即研究主动采集公开榜单" />
           <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="loadEntries" />
         </div>
       </el-tab-pane>
@@ -77,12 +224,22 @@
             <el-table-column label="访问方式" width="120">
               <template #default="{ row }">{{ labelOf(ACCESS_TYPE_LABELS, row.access_type) }}</template>
             </el-table-column>
+            <el-table-column label="类型" width="120">
+              <template #default="{ row }">{{ labelOf(SOURCE_KIND_LABELS, row.source_kind || 'manual') }}</template>
+            </el-table-column>
             <el-table-column label="可信度" width="90">
               <template #default="{ row }">{{ row.trust_level }}</template>
             </el-table-column>
+            <el-table-column label="健康" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.health_status === '正常' ? 'success' : row.health_status === '异常' ? 'danger' : 'info'">
+                  {{ labelOf(SOURCE_HEALTH_LABELS, row.health_status || '未采集') }}
+                </el-tag>
+              </template>
+            </el-table-column>
             <el-table-column label="启用" width="80">
               <template #default="{ row }">
-                <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
+                <el-switch :model-value="row.enabled !== false" @change="toggleSource(row, $event)" />
               </template>
             </el-table-column>
             <el-table-column label="最近采集" width="165">
@@ -106,7 +263,7 @@
 
       <el-tab-pane label="分析" name="analysis">
         <div class="nf-card" v-if="analysis && analysis.has_data === false">
-          <EmptyHint :text="analysis.message || '暂无市场数据，请先导入 CSV 或合规采集公开页面'" />
+          <EmptyHint :text="analysis.message || '暂无市场数据，点击立即研究主动采集公开榜单'" />
         </div>
         <template v-else-if="analysis">
           <div class="nf-metrics" style="margin-bottom: 16px">
@@ -380,15 +537,21 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { fmtNum, fmtTime, itemsOf } from '../format'
-import { labelOf, ACCESS_TYPE_LABELS, TREND_LABELS } from '../labels'
+import { labelOf, ACCESS_TYPE_LABELS, SOURCE_HEALTH_LABELS, SOURCE_KIND_LABELS, STATUS_LABELS, TREND_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import EChart from '../components/EChart.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 
-const tab = ref('entries')
+const tab = ref('overview')
 const loading = ref(false)
+const autoStatus = ref<any>(null)
+const autoRunning = ref(false)
+const autoSaving = ref(false)
+const autoForm = reactive({ enabled: true, interval_hours: 24, focus_keywords_text: '' })
+const enabledSourceCount = computed(() =>
+  (autoStatus.value?.sources || []).filter((s: any) => s.enabled !== false && s.access_type === 'public_web').length)
 
 // ---- 数据条目 ----
 const entries = ref<any[]>([])
@@ -513,8 +676,72 @@ async function loadReports() {
   }
 }
 
+async function loadOverview() {
+  loading.value = true
+  try {
+    const [status, analysisData]: any[] = await Promise.all([
+      get('/api/market/auto/status'),
+      get('/api/market/analysis'),
+    ])
+    autoStatus.value = status
+    analysis.value = analysisData
+    autoForm.enabled = status?.enabled !== false
+    autoForm.interval_hours = status?.interval_hours ?? 24
+    autoForm.focus_keywords_text = (status?.focus_keywords || []).join('、')
+    sources.value = status?.sources || []
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+async function runAuto() {
+  autoRunning.value = true
+  try {
+    const result: any = await post('/api/market/auto/run', {})
+    const run = result?.run || {}
+    if (result?.already_running) ElMessage.info('主动市场研究正在运行')
+    else ElMessage.success(`研究完成：新增 ${run.inserted ?? 0} 条，选题候选 ${(run.topic_candidate_ids || []).length} 个`)
+    await loadOverview()
+  } catch (e) {
+    await loadOverview()
+  } finally {
+    autoRunning.value = false
+  }
+}
+
+async function saveAutoSettings() {
+  autoSaving.value = true
+  try {
+    await put('/api/settings', { values: {
+      market_auto_enabled: autoForm.enabled,
+      market_auto_interval_hours: autoForm.interval_hours,
+      market_focus_keywords: autoForm.focus_keywords_text.split(/[,，;；\s]+/).map((x) => x.trim()).filter(Boolean),
+    } })
+    ElMessage.success('自动研究设置已保存')
+    await loadOverview()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    autoSaving.value = false
+  }
+}
+
+async function toggleSource(row: any, enabled: any) {
+  try {
+    await put(`/api/market/sources/${row._id}`, { name: row.name, enabled: !!enabled })
+    ElMessage.success(enabled ? '来源已启用' : '来源已停用')
+    await loadOverview()
+    if (tab.value === 'sources') await loadSources()
+  } catch (e) {
+    await loadOverview()
+  }
+}
+
 function loadTab() {
-  if (tab.value === 'entries') loadEntries()
+  if (tab.value === 'overview') loadOverview()
+  else if (tab.value === 'entries') loadEntries()
   else if (tab.value === 'sources') loadSources()
   else if (tab.value === 'analysis') loadAnalysis()
   else if (tab.value === 'reports') loadReports()
@@ -550,6 +777,11 @@ async function saveSource() {
       trust_level: sourceForm.trust_level || '中',
       notes: sourceForm.notes || '',
       enabled: sourceForm.enabled !== false,
+      ranking_name: sourceForm.ranking_name || '',
+      genre: sourceForm.genre || '',
+      category: sourceForm.category || '榜单',
+      credibility: sourceForm.credibility ?? 0.5,
+      source_kind: sourceForm.source_kind || 'manual',
     }
     if (sourceForm._id) await put(`/api/market/sources/${sourceForm._id}`, body)
     else await post('/api/market/sources', body)
@@ -674,7 +906,7 @@ async function removeReport(row: any) {
   }
 }
 
-onMounted(loadEntries)
+onMounted(loadOverview)
 </script>
 
 <style scoped>

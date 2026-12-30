@@ -1,20 +1,20 @@
-"""模块A 市场研究：公开来源管理、手工 CSV 导入导出、合规公开页面采集、历史对比、趋势/竞争分析、市场报告。"""
+"""模块A 市场研究：主动自动研究、公开来源管理、手工 CSV 导入导出、合规公开页面采集、趋势分析与市场报告。"""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 from datetime import timedelta
 from urllib.parse import urlparse
-from urllib.robotparser import RobotFileParser
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..agents import market_report_agent
 from ..db import Database, DuplicateKeyError
-from ..netguard import normalize_url_path, sanitize_url_for_log, validate_public_url
+from ..market_auto import (MarketFetchError, ensure_preset_sources,
+                           fetch_public_html, market_auto_status,
+                           run_market_research)
+from ..netguard import sanitize_url_for_log
 from ..deps import get_db, ok
 from ..utils import (new_id, now, page_args, paged, parse_csv_text, parse_dt, serialize, to_csv_text)
 
@@ -32,6 +32,11 @@ class SourceIn(BaseModel):
     trust_level: str = "中"
     notes: str = ""
     enabled: bool = True
+    ranking_name: str = ""
+    genre: str = ""
+    category: str = "榜单"
+    credibility: float = Field(default=0.5, ge=0, le=1, allow_inf_nan=False)
+    source_kind: str = "manual"          # official | third_party | manual
 
 
 class ImportIn(BaseModel):
@@ -59,16 +64,20 @@ class ReportIn(BaseModel):
 # ---------------- 来源 ----------------
 @router.get("/sources")
 async def list_sources(db: Database = Depends(get_db)):
+    await ensure_preset_sources(db)
     items = [serialize(s) async for s in db.col("market_sources").find({}).sort("created_at", -1)]
     return ok({"items": items, "total": len(items)})
 
 
 @router.post("/sources")
 async def create_source(payload: SourceIn, db: Database = Depends(get_db)):
+    await ensure_preset_sources(db)
     if await db.col("market_sources").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="来源名称已存在")
-    doc = {"_id": new_id("msrc_"), **payload.model_dump(), "last_collected_at": None,
-           "created_at": now(), "updated_at": now()}
+    doc = {"_id": new_id("msrc_"), **payload.model_dump(), "is_preset": False,
+           "health_status": "未采集", "last_collected_at": None,
+           "last_attempt_at": None, "last_success_at": None, "last_error": "",
+           "last_entry_count": 0, "created_at": now(), "updated_at": now()}
     await db.col("market_sources").insert_one(doc)
     return ok(serialize(doc), "来源已创建")
 
@@ -78,7 +87,10 @@ async def update_source(source_id: str, payload: SourceIn, db: Database = Depend
     src = await db.col("market_sources").find_one({"_id": source_id})
     if not src:
         raise HTTPException(status_code=404, detail="来源不存在")
-    res = await db.col("market_sources").update_one({"_id": source_id}, {"$set": {**payload.model_dump(), "updated_at": now()}})
+    # exclude_unset：前端只切换启停时不覆盖预置来源的榜单名/可信度等字段
+    values = payload.model_dump(exclude_unset=True)
+    res = await db.col("market_sources").update_one(
+        {"_id": source_id}, {"$set": {**values, "updated_at": now()}})
     if res.matched_count == 0:
         raise HTTPException(status_code=404, detail="来源不存在")
     return ok(serialize(await db.col("market_sources").find_one({"_id": source_id})), "来源已更新")
@@ -90,6 +102,26 @@ async def delete_source(source_id: str, db: Database = Depends(get_db)):
     if res.deleted_count == 0:
         raise HTTPException(status_code=404, detail="来源不存在")
     return ok(None, "来源已删除")
+
+
+# ---------------- 主动自动研究 ----------------
+@router.get("/auto/status")
+async def auto_status(db: Database = Depends(get_db)):
+    return ok(await market_auto_status(db))
+
+
+@router.post("/auto/run")
+async def auto_run(db: Database = Depends(get_db)):
+    result = await run_market_research(
+        db, trigger="manual", force_generate=True)
+    if result.get("already_running"):
+        return ok(result, "主动市场研究正在运行，请稍后刷新")
+    run = result.get("run") or {}
+    if run.get("status") == "failed":
+        raise HTTPException(
+            status_code=502,
+            detail=f"主动市场研究未取得可用数据：{run.get('error') or '全部来源采集失败'}")
+    return ok(result, "主动市场研究已完成")
 
 
 # ---------------- 数据条目 ----------------
@@ -201,104 +233,23 @@ async def export_entries(genre: str = "", source: str = "", db: Database = Depen
     return ok({"csv_text": csv_text, "rows": len(rows), "filename": "market_entries.csv"})
 
 
-MAX_COLLECT_BYTES = 2 * 1024 * 1024
-MAX_ROBOTS_BYTES = 512 * 1024
-
-
-async def _safe_fetch(url: str, *, max_bytes: int, timeout: float = 20,
-                      pre_hop_check=None) -> tuple[int, str, str]:
-    """SSRF 安全抓取：逐跳校验重定向目标、流式读取并限制响应大小。
-
-    返回 (status_code, text, final_url)。违规/超限抛 ValueError。
-    """
-    from urllib.parse import urljoin
-    current = url
-    # 总时限：防慢速滴流响应长期占用请求
-    async with asyncio.timeout(timeout * 3):
-      async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
-         for _hop in range(6):
-             await validate_public_url(current)
-             if pre_hop_check is not None:
-                 await pre_hop_check(current)  # 每跳（含重定向目标）先查 robots
-             async with client.stream("GET", current, headers={"User-Agent": USER_AGENT}) as r:
-                 if r.status_code in (301, 302, 303, 307, 308):
-                     location = r.headers.get("location")
-                     if not location:
-                         return r.status_code, "", current
-                     current = urljoin(current, location)
-                     continue
-                 chunks: list[bytes] = []
-                 size = 0
-                 async for chunk in r.aiter_bytes():
-                     size += len(chunk)
-                     if size > max_bytes:
-                         raise ValueError(f"响应超过大小上限 {max_bytes} 字节，停止采集")
-                     chunks.append(chunk)
-                 encoding = r.encoding or "utf-8"
-                 try:
-                     text = b"".join(chunks).decode(encoding, errors="replace")
-                 except LookupError:
-                     text = b"".join(chunks).decode("utf-8", errors="replace")
-                 return r.status_code, text, current
-         raise ValueError("重定向次数过多")
-
-
 @router.post("/collect")
 async def collect_public_page(payload: CollectIn, db: Database = Depends(get_db)):
-    """只采集 robots.txt 允许的公开页面；不登录、不绕过验证码、不采集个人信息。
-
-    SSRF 防护：目标与每跳重定向都必须是公网地址，响应大小受限。
-    本地联调可用 NF_MARKET_COLLECT_ALLOW_HOSTS=host:port 精确放行。
-    """
+    """手工指定单页的次级采集入口；与自动研究共用 robots/SSRF 合规抓取。"""
     parsed = urlparse(payload.url)
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(status_code=400, detail="仅支持 http/https 公开页面")
     try:
-        await validate_public_url(payload.url)
-    except ValueError as e:
-        await db.log("market_collect", f"拒绝采集 {sanitize_url_for_log(payload.url)}：{e}", level="WARNING")
-        raise HTTPException(status_code=403, detail=f"无法合规采集：{e}。请使用手工 CSV 导入。")
-    # robots 逐跳检查：初始 URL 与每个重定向目标在抓取前先查其 origin 的
-    # robots.txt（点段规范化后 can_fetch，防 /a/../private 绕过）
-    robots_cache: dict[str, RobotFileParser | None] = {}
-    robots_note = "robots.txt 允许"
-
-    async def _robots_check(url: str) -> None:
-        origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
-        if origin not in robots_cache:
-            status, robots_text, _ = await _safe_fetch(
-                f"{origin}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, timeout=15)
-            if status != 200:
-                robots_cache[origin] = None
-            else:
-                rp = RobotFileParser()
-                rp.parse(robots_text.splitlines())
-                robots_cache[origin] = rp
-        rp = robots_cache[origin]
-        if rp is None:
-            raise ValueError("robots.txt 不可用，保守起见不采集")
-        if not rp.can_fetch(USER_AGENT, normalize_url_path(url)):
-            raise ValueError("robots.txt 禁止采集该路径")
-
-    try:
-        status, html, _final = await _safe_fetch(
-            payload.url, max_bytes=MAX_COLLECT_BYTES, timeout=20,
-            pre_hop_check=_robots_check)
-        if status != 200:
-            raise ValueError(f"HTTP {status}（非 200 响应不采集）")
-        if not html.strip():
-            raise ValueError("页面正文为空，不采集")
-    except ValueError as e:
-        msg = str(e)
-        if "robots" in msg:
-            await db.log("market_collect",
-                         f"拒绝采集 {sanitize_url_for_log(payload.url)}：{msg}",
-                         level="WARNING")
-            raise HTTPException(status_code=403,
-                                detail=f"无法合规采集：{msg}。请使用手工 CSV 导入。")
-        raise HTTPException(status_code=502, detail=f"公开页面获取失败：{msg[:120]}")
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"公开页面获取失败：{str(e)[:120]}")
+        html, final_url = await fetch_public_html(payload.url)
+    except MarketFetchError as e:
+        await db.log("market_collect",
+                     f"拒绝/失败采集 {sanitize_url_for_log(payload.url)}：{e}",
+                     level="WARNING")
+        if e.kind in ("robots", "blocked", "invalid"):
+            raise HTTPException(
+                status_code=403,
+                detail=f"无法合规采集：{e}。可等待自动研究其他来源，或使用手工 CSV 导入。")
+        raise HTTPException(status_code=502, detail=f"公开页面获取失败：{str(e)[:160]}")
     m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.S | re.I)
     title = re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else parsed.netloc
     text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
@@ -306,31 +257,56 @@ async def collect_public_page(payload: CollectIn, db: Database = Depends(get_db)
     text = re.sub(r"\s+", " ", text).strip()[:3000]
     if not text:
         raise HTTPException(status_code=502, detail="公开页面获取失败：页面正文为空，不采集")
-    source_id = None
     src = await db.col("market_sources").find_one({"name": payload.source_name})
     if not src:
-        src_doc = {"_id": new_id("msrc_"), "name": payload.source_name, "url": f"{parsed.scheme}://{parsed.netloc}",
-                   "access_type": "public_web", "trust_level": "中", "notes": "公开页面采集自动创建", "enabled": True,
-                   "last_collected_at": now(), "created_at": now(), "updated_at": now()}
-        await db.col("market_sources").insert_one(src_doc)
-        src = src_doc
+        src = {
+            "_id": new_id("msrc_"), "name": payload.source_name,
+            "url": f"{parsed.scheme}://{parsed.netloc}",
+            "access_type": "public_web", "trust_level": "中",
+            "notes": "公开页面采集自动创建", "enabled": True,
+            "ranking_name": "", "genre": payload.genre, "category": "公开页面",
+            "credibility": payload.credibility, "source_kind": "manual",
+            "is_preset": False, "health_status": "正常",
+            "last_collected_at": now(), "last_attempt_at": now(),
+            "last_success_at": now(), "last_error": "", "last_entry_count": 1,
+            "created_at": now(), "updated_at": now(),
+        }
+        await db.col("market_sources").insert_one(src)
     source_id = src["_id"]
     collected = now().replace(microsecond=0)
-    dedupe = hashlib.sha1(f"{source_id}|{payload.url}|{collected.strftime('%Y-%m-%d %H:%M')}".encode()).hexdigest()
+    dedupe = hashlib.sha1(
+        f"{source_id}|{payload.url}|{collected.strftime('%Y-%m-%d %H:%M')}".encode()
+    ).hexdigest()
     doc = {
-        "_id": new_id("mentry_"), "batch_id": new_id("mkt_"), "source_id": source_id, "source_name": src["name"],
-        "collected_at": collected, "category": "公开页面", "genre": payload.genre, "title": title, "author": "",
-        "public_info": {"url": sanitize_url_for_log(payload.url), "robots": robots_note, "excerpt": text[:1500]},
-        "rank": None, "ranking_name": "", "reader_feedback": "", "credibility": payload.credibility,
-        "source_url": sanitize_url_for_log(payload.url), "tags": ["公开页面"], "dedupe_key": dedupe, "imported_at": now(), "created_at": now(),
+        "_id": new_id("mentry_"), "batch_id": new_id("mkt_"),
+        "source_id": source_id, "source_name": src["name"],
+        "source_kind": src.get("source_kind") or "manual",
+        "collected_at": collected, "snapshot_date": collected.date().isoformat(),
+        "category": "公开页面", "genre": payload.genre, "title": title,
+        "author": "",
+        "public_info": {"url": sanitize_url_for_log(final_url),
+                        "robots": "robots.txt 允许", "excerpt": text[:1500]},
+        "rank": None, "previous_rank": None, "rank_delta": None,
+        "ranking_name": "", "reader_feedback": "",
+        "credibility": payload.credibility,
+        "source_url": sanitize_url_for_log(final_url), "tags": ["公开页面"],
+        "focus_keywords": [], "dedupe_key": dedupe,
+        "imported_at": now(), "created_at": now(),
     }
     try:
         await db.col("market_entries").insert_one(doc)
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="该公开页面在短时间内已采集过")
-    await db.col("market_sources").update_one({"_id": source_id}, {"$set": {"last_collected_at": now(), "updated_at": now()}})
-    await db.log("market_collect", f"合规采集公开页面成功：{sanitize_url_for_log(payload.url)}", robots=robots_note)
-    return ok({"entry": serialize(doc), "robots": robots_note}, "公开页面采集成功（已遵守 robots.txt，无登录/无个人信息）")
+    await db.col("market_sources").update_one(
+        {"_id": source_id},
+        {"$set": {"last_collected_at": now(), "last_attempt_at": now(),
+                  "last_success_at": now(), "health_status": "正常",
+                  "last_error": "", "updated_at": now()}})
+    await db.log("market_collect",
+                 f"合规采集公开页面成功：{sanitize_url_for_log(payload.url)}",
+                 robots="robots.txt 允许")
+    return ok({"entry": serialize(doc), "robots": "robots.txt 允许"},
+              "公开页面采集成功（已遵守 robots.txt，无登录/无个人信息）")
 
 
 # ---------------- 分析 ----------------
@@ -342,7 +318,7 @@ async def market_analysis(db: Database = Depends(get_db)):
              "credibility": 1, "public_info.score": 1})]
     if not entries:
         return ok({"has_data": False, "total_entries": 0, "genres": [], "batches": [], "competition": [],
-                   "message": "暂无市场数据，请先导入 CSV 或合规采集公开页面"})
+                   "message": "暂无市场数据，主动研究将在下个周期自动采集公开榜单，也可立即研究"})
     batches: dict[str, dict] = {}
     for e in entries:
         b = e.get("batch_id") or "unknown"

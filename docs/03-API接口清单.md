@@ -5,7 +5,7 @@
 - 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 FastAPI 标准 `{"detail": "..."}`（422 校验错误时 `detail` 为数组）。
 - 分页参数：`page` / `page_size`（上限 100），分页响应：`{items, total, page, page_size, pages}`。
 - 所有项目级数据都以 `project_id` 过滤；所有写操作都会记录系统日志（任务状态流转另写 `task_logs`）。
-- 共 111 个接口（由应用 OpenAPI 自动导出核对，以下是按资源分组的完整清单）。
+- 共 113 个接口（由应用 OpenAPI 自动导出核对，以下是按资源分组的完整清单）。
 
 
 ## 根路径（1）
@@ -101,11 +101,13 @@
 | PUT | `/api/relations/{relation_id}` | Update Relation |
 | DELETE | `/api/relations/{relation_id}` | Delete Relation |
 
-## 市场研究（13）
+## 市场研究（15）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
 | GET | `/api/market/analysis` | Market Analysis |
+| GET | `/api/market/auto/status` | Auto Status |
+| POST | `/api/market/auto/run` | Auto Run |
 | POST | `/api/market/collect` | Collect Public Page |
 | GET | `/api/market/entries` | List Entries |
 | GET | `/api/market/entries/export` | Export Entries |

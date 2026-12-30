@@ -67,6 +67,11 @@ export const STATUS_LABELS: LabelMap = {
   resolved: '已回收',
   planted: '已埋设',
   success: '成功',
+  partial: '部分完成',
+  skipped: '已跳过',
+  running: '运行中',
+  scheduled: '定时触发',
+  manual: '手动触发',
   failed: '失败',
   error: '出错',
   blocked: '已阻断',
@@ -151,6 +156,7 @@ export const LOG_CATEGORY_LABELS: LabelMap = {
   export: '导出',
   market: '市场',
   market_collect: '市场采集',
+  market_auto: '主动市场研究',
   model: '模型',
   model_fallback: '模型切换',
   operations: '运营',
@@ -184,6 +190,19 @@ export const ACCESS_TYPE_LABELS: LabelMap = {
   manual_csv: '手工导入',
   public_web: '公开网页',
   public_api: '公开接口',
+}
+
+export const SOURCE_KIND_LABELS: LabelMap = {
+  official: '官方来源',
+  third_party: '第三方快照',
+  manual: '手工来源',
+}
+
+export const SOURCE_HEALTH_LABELS: LabelMap = {
+  正常: '正常',
+  异常: '异常',
+  已跳过: '已跳过',
+  未采集: '未采集',
 }
 
 /** 模型服务类型与角色 */
@@ -278,6 +297,9 @@ export const FIELD_LABELS: LabelMap = {
   max_llm_calls_per_task: '单任务模型调用上限',
   worker_enabled: '启用后台任务',
   backup_interval_minutes: '自动备份间隔（分钟）',
+  market_auto_enabled: '主动市场研究',
+  market_auto_interval_hours: '市场研究间隔（小时）',
+  market_focus_keywords: '市场关注题材',
   max_rework_rounds: '最大返工轮数',
   quality_pass_score: '质量通过分数',
   quality_dimension_floor: '单维度最低分',

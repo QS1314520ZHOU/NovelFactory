@@ -595,6 +595,8 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("默认最大输出长度 需在 256-128000 之间")
                 if k == "backup_interval_minutes" and not 30 <= iv <= 10080:
                     raise ValueError("自动备份间隔（分钟） 需在 30-10080 之间")
+                if k == "market_auto_interval_hours" and not 1 <= iv <= 720:
+                    raise ValueError("市场研究间隔（小时） 需在 1-720 之间")
                 if k == "initial_plan_chapters" and not 0 <= iv <= 1000:
                     raise ValueError("初始计划章节数 需在 0-1000 之间")
                 out[k] = iv
@@ -616,6 +618,20 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                 if k == "default_temperature" and fv > 2:
                     raise ValueError("默认温度 需在 0-2 之间")
                 out[k] = fv
+            elif isinstance(default, list):
+                if not isinstance(v, list) or len(v) > 20:
+                    raise ValueError("必须是最多 20 项的列表")
+                clean_list = []
+                for item in v:
+                    if not isinstance(item, str) or not item.strip() or len(item.strip()) > 30:
+                        raise ValueError("每项必须是非空且不超过 30 字的文本")
+                    if item.strip() not in clean_list:
+                        clean_list.append(item.strip())
+                out[k] = clean_list
+            elif isinstance(default, str):
+                if not isinstance(v, str):
+                    raise ValueError("必须是文本")
+                out[k] = v
         except (TypeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=f"配置项「{setting_cn(k)}」无效：{e}")
     merged = {**settings, **out}

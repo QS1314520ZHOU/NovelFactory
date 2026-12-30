@@ -2,7 +2,7 @@
   <div>
     <PageHeader
       title="题材选题"
-      description="每轮生成 10 个候选方向并量化评分，前 3 名进入策划；采用选题将创建/绑定项目"
+      description="人工或主动市场研究生成候选方向并量化评分；候选不会自动采用，人工确认后才创建/绑定项目"
     >
       <template #actions>
         <el-button type="primary" @click="openGenerate">生成选题</el-button>
@@ -43,6 +43,8 @@
                 <el-descriptions-item label="目标读者">{{ row.target_audience || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="原创说明" :span="2">{{ row.originality_notes || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="评分理由" :span="2">{{ row.rationale || '暂无数据' }}</el-descriptions-item>
+                <el-descriptions-item label="候选来源">{{ row.source || '人工选题' }}</el-descriptions-item>
+                <el-descriptions-item label="依据榜单">{{ (row.evidence?.rankings || []).join('、') || '—' }}</el-descriptions-item>
               </el-descriptions>
               <div class="nf-card-title mt-12">评分维度</div>
               <div style="display: flex; gap: 18px; flex-wrap: wrap">
@@ -79,7 +81,7 @@
         <el-table-column label="操作" width="130" fixed="right">
           <template #default="{ row }">
             <el-button
-              v-if="row.status === 'shortlisted' || row.status === 'adopted'"
+              v-if="row.status === 'candidate' || row.status === 'shortlisted' || row.status === 'adopted'"
               size="small"
               type="success"
               text

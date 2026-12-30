@@ -42,6 +42,16 @@
             <el-form-item label="自动备份间隔（分钟）">
               <el-input-number v-model="values.backup_interval_minutes" :min="30" :max="10080" />
             </el-form-item>
+            <el-form-item label="主动市场研究">
+              <el-switch v-model="values.market_auto_enabled" />
+              <div class="text-muted">默认开启：周期采集预置公开榜单，生成报告与选题候选（不自动采用）。</div>
+            </el-form-item>
+            <el-form-item label="市场研究间隔（小时）">
+              <el-input-number v-model="values.market_auto_interval_hours" :min="1" :max="720" />
+            </el-form-item>
+            <el-form-item label="市场关注题材">
+              <el-input v-model="marketFocusText" placeholder="如：都市、玄幻、悬疑（逗号分隔）" />
+            </el-form-item>
           </el-form>
         </div>
 
@@ -207,7 +217,11 @@ const values = reactive<Record<string, any>>({
   default_temperature: 0.8,
   initial_plan_chapters: 6,
   backup_interval_minutes: 360,
+  market_auto_enabled: true,
+  market_auto_interval_hours: 24,
+  market_focus_keywords: [] as string[],
 })
+const marketFocusText = ref('')
 
 const apiToken = ref(getApiToken())
 function saveToken() {
@@ -246,6 +260,7 @@ async function load() {
     for (const k of Object.keys(values)) {
       if (settingsRaw.value[k] !== undefined) values[k] = settingsRaw.value[k]
     }
+    marketFocusText.value = (values.market_focus_keywords || []).join('、')
     loaded.value = true
   } catch (e) {
     loaded.value = false // 加载失败禁用保存，避免用前端默认值覆盖后端配置
@@ -258,7 +273,10 @@ async function save() {
   if (!loaded.value) return
   saving.value = true
   try {
-    await put('/api/settings', { values: { ...values } })
+    await put('/api/settings', { values: {
+      ...values,
+      market_focus_keywords: marketFocusText.value.split(/[,，;；\s]+/).map((x) => x.trim()).filter(Boolean),
+    } })
     ElMessage.success('系统配置已保存')
     load()
   } catch (e) {

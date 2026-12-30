@@ -9,6 +9,7 @@ from datetime import timedelta
 from pymongo import DESCENDING, ASCENDING, ReturnDocument
 
 from . import agents, production
+from .market_auto import maybe_run_due_market_research
 from .db import Database
 from .publishing import prepare_publish_job
 from .security import redact
@@ -41,6 +42,8 @@ class Worker:
         self.last_tick_at = None
         self._active: set[asyncio.Task] = set()  # 真并发任务池
         self._timing_out: set[str] = set()
+        self._market_task: asyncio.Task | None = None
+        self._last_market_check = 0.0
 
     # ---------- 租约回收（断点恢复） ----------
     async def recover_stale(self) -> int:
@@ -404,6 +407,13 @@ class Worker:
             await self.db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {
                 "cost": round(agg[0]["cost"], 6), "tokens": agg[0]["tokens"], "llm_calls": agg[0]["calls"]}})
 
+    async def _maybe_market_auto(self) -> None:
+        """周期检查主动市场研究；独立后台协程，不占章节生产并发池。"""
+        try:
+            await maybe_run_due_market_research(self.db)
+        except Exception:  # noqa: BLE001 - 市场研究失败绝不打死 worker
+            logger.exception("market auto research check failed")
+
     async def run_once(self) -> int:
         await production.process_auto_continue_pending(self.db)
         await self.recover_stale()
@@ -438,6 +448,11 @@ class Worker:
                     await production.process_auto_continue_pending(self.db)
                     await self.recover_stale()
                     last_recover = _time.monotonic()
+                if _time.monotonic() - self._last_market_check > 60:
+                    self._last_market_check = _time.monotonic()
+                    if self._market_task is None or self._market_task.done():
+                        self._market_task = asyncio.create_task(
+                            self._maybe_market_auto(), name="novelfactory-market-auto")
                 settings = await self.db.get_settings()
                 global_limit = max(1, int(settings.get("worker_concurrency", 2)))
                 claimed = 0
@@ -481,6 +496,10 @@ class Worker:
             except (asyncio.CancelledError, Exception):
                 pass
             self._loop_task = None
+        if self._market_task and not self._market_task.done():
+            self._market_task.cancel()
+            await asyncio.gather(self._market_task, return_exceptions=True)
+            self._market_task = None
         if self._active:
             for fut in list(self._active):
                 fut.cancel()

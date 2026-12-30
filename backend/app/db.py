@@ -25,7 +25,7 @@ COLLECTIONS = [
     "agent_tasks", "agent_runs", "reviews", "originality_checks", "compliance_checks",
     "publishing_jobs", "publishing_records", "performance_metrics", "model_configs",
     "model_usage", "system_settings", "system_logs", "task_logs", "ops_reports",
-    "chapter_splits",
+    "chapter_splits", "market_research_runs",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -171,6 +171,9 @@ class Database:
         await idx("task_logs", [("task_id", ASCENDING), ("created_at", ASCENDING)], name="ix_task_log_task")
         await idx("ops_reports", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_ops_report_project")
         await idx("chapter_splits", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_split_project_time")
+        await idx("market_research_runs", [("started_at", DESCENDING)], name="ix_market_run_time")
+        await idx("market_research_runs", [("active_key", ASCENDING)], unique=True, sparse=True,
+                  name="uq_market_run_active")
 
     async def _settings_version(self) -> int | None:
         """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""
@@ -190,7 +193,8 @@ class Database:
             version = await self._settings_version()
             if version is not None and version == self._settings_cache_version:
                 return {**self._settings_cache,
-                        "model_assignments": dict(self._settings_cache.get("model_assignments") or {})}
+                        "model_assignments": dict(self._settings_cache.get("model_assignments") or {}),
+                        "market_focus_keywords": list(self._settings_cache.get("market_focus_keywords") or [])}
         merged = dict(config.DEFAULT_SETTINGS)
         merged["model_assignments"] = {}
         version = 0
@@ -209,7 +213,8 @@ class Database:
         self._settings_cache = merged
         self._settings_cache_at = time.monotonic()
         self._settings_cache_version = version
-        return {**merged, "model_assignments": dict(merged.get("model_assignments") or {})}
+        return {**merged, "model_assignments": dict(merged.get("model_assignments") or {}),
+                "market_focus_keywords": list(merged.get("market_focus_keywords") or [])}
 
     async def set_setting(self, key: str, value: Any) -> None:
         await self.db["system_settings"].update_one(
