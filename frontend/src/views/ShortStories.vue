@@ -380,12 +380,31 @@
                 <div v-for="(r, i) in reviewsList" :key="i" class="ss-review">
                   <div class="toolbar ss-actions">
                     <b>第 {{ r.round ?? reviewsList.length - i }} 轮审查</b>
-                    <el-tag v-if="r.score != null" size="small" :type="r.score >= qualityInfo.passScore ? 'success' : r.score >= 70 ? 'warning' : 'danger'">
-                      {{ r.score }} 分 · {{ r.score >= qualityInfo.passScore ? '达标' : '未达标' }}
+                    <el-tag v-if="r.score != null" size="small" :type="r.score >= r.passScore ? 'success' : r.score >= 70 ? 'warning' : 'danger'">
+                      严格审核总分 {{ r.score }} 分 · {{ r.score >= r.passScore ? '达标' : '未达标' }}
                     </el-tag>
-                    <span class="text-muted">投稿线 {{ qualityInfo.passScore }} 分</span>
+                    <el-tag v-if="r.submissionScore != null" size="small" :type="r.submissionScore >= r.passScore ? 'success' : 'danger'">
+                      投稿质量分 {{ r.submissionScore }} 分
+                    </el-tag>
+                    <span class="text-muted">投稿线 {{ r.passScore }} 分</span>
                     <StatusTag v-if="r.passed != null" :value="r.passed" />
                     <span class="text-muted">{{ fmtTime(r.created_at) }}</span>
+                  </div>
+                  <div v-if="r.dimensions.length" class="ss-dimensions">
+                    <el-tag
+                      v-for="d in r.dimensions"
+                      :key="d.key"
+                      size="small"
+                      :type="d.key && d.value < r.dimensionFloor ? 'danger' : 'info'"
+                    >
+                      {{ d.label }} {{ d.value }}{{ d.value < r.dimensionFloor ? `（低于下限 ${r.dimensionFloor}）` : '' }}
+                    </el-tag>
+                  </div>
+                  <div v-if="r.passed === false && r.failureReasons.length" class="ss-failure-reasons">
+                    <b>未通过原因：</b>
+                    <ul>
+                      <li v-for="(reason, j) in r.failureReasons" :key="j">{{ reason }}</li>
+                    </ul>
                   </div>
                   <div v-if="r.summary" class="ss-review-summary">{{ r.summary }}</div>
                   <div v-if="r.issues.length" class="ss-issues">
@@ -401,7 +420,8 @@
                       <div v-if="issue.suggestion" class="text-muted">建议：{{ issue.suggestion }}</div>
                     </div>
                   </div>
-                  <div v-else class="text-muted">本轮未记录问题清单</div>
+                  <div v-else-if="r.passed === false" class="text-muted">本轮问题清单为空，未通过原因见上方</div>
+                  <div v-else class="text-muted">本轮无问题清单</div>
                 </div>
               </template>
               <EmptyHint v-else text="暂无审查结果，生成流程会自动审查并按问题清单修订" />
@@ -679,7 +699,8 @@ const DIMENSION_LABELS: Record<string, string> = {
   word_count: '字数', compliance: '合规', originality: '原创性', title: '标题',
   synopsis: '简介', logic: '逻辑', timeline: '时间线', continuity: '前后连贯性',
   character_consistency: '人物一致性', repetition: '重复', typo: '错别字',
-  paragraph: '段落格式', emotion: '情绪张力', conflict: '冲突强度',
+  paragraph: '段落格式', emotion: '情绪张力', conflict: '冲突清晰度',
+  unlock: '30%解锁点', reversal: '反转合理性', water: '重复注水', tier: '字数档位',
 }
 
 const loading = ref(false)
@@ -1094,21 +1115,58 @@ function severityType(s: any): 'danger' | 'warning' | 'info' {
 const reviewsList = computed(() => {
   const raw = detail.value?.reviews
   const list = Array.isArray(raw) ? raw : raw ? [raw] : []
+  const num = (v: any) => (v != null && v !== '' && !isNaN(Number(v)) ? Number(v) : null)
   return list.map((r: any) => {
-    const issuesRaw = r?.issues || r?.problems || r?.findings || []
+    const metrics = r?.metrics || r?.submission_quality || {}
+    const issuesRaw = r?.issues?.length
+      ? r.issues
+      : [
+          ...(r?.quality?.issues || []),
+          ...(r?.originality?.issues || []),
+          ...(r?.compliance?.violations || []),
+          ...(r?.deterministic_issues || []),
+          ...(r?.problems || r?.findings || []),
+        ]
+    const dimsRaw = r?.dimensions || metrics?.dimensions || {}
+    const passScore = num(r?.pass_score ?? metrics?.pass_score) ?? qualityInfo.value.passScore
+    const score = num(r?.total_score ?? r?.score ?? r?.overall_score ?? r?.quality?.total ?? metrics?.review_total)
+    const submissionScore = num(r?.submission_score ?? metrics?.submission_score ?? metrics?.score)
+    const passed = r?.passed ?? r?.is_passed ?? null
+    let failureReasons = (Array.isArray(r?.failure_reasons) ? r.failure_reasons : [])
+      .map((x: any) => textOf(x?.label ?? x))
+      .filter(Boolean)
+    if (passed === false && !failureReasons.length) {
+      failureReasons = (metrics?.elimination_reasons || [])
+        .map((x: any) => textOf(x?.label ?? x))
+        .filter(Boolean)
+      if (score != null && score < passScore) failureReasons.push(`严格审核总分 ${score} 低于投稿线 ${passScore}`)
+      if (submissionScore != null && submissionScore < passScore) {
+        failureReasons.push(`投稿质量分 ${submissionScore} 低于投稿线 ${passScore}`)
+      }
+      if (!failureReasons.length) failureReasons.push('本轮未通过严格审核，详见维度分与问题清单')
+    }
     return {
       round: r?.round ?? r?.revision_round ?? null,
-      score: r?.total_score ?? r?.score ?? r?.overall_score ?? null,
-      passed: r?.passed ?? r?.is_passed ?? null,
-      summary: textOf(r?.summary ?? r?.comment ?? r?.overall_comment ?? ''),
+      score,
+      submissionScore,
+      passScore,
+      dimensionFloor: num(r?.dimension_floor ?? metrics?.dimension_floor) ?? 80,
+      dimensions: Object.entries(dimsRaw)
+        .filter(([, v]) => num(v) != null)
+        .map(([key, v]) => ({ key, label: dimensionLabel(key), value: num(v) as number })),
+      failureReasons,
+      passed,
+      summary: textOf(r?.summary ?? r?.quality?.summary ?? r?.comment ?? r?.overall_comment ?? ''),
       created_at: r?.created_at,
       issues: (Array.isArray(issuesRaw) ? issuesRaw : []).map((issue: any) =>
         typeof issue === 'string'
           ? { severity: 'unknown', dimension: '', description: issue, evidence: '', suggestion: '' }
           : {
               severity: issue?.severity || issue?.level || 'unknown',
-              dimension: issue?.dimension || issue?.category || issue?.type || '',
-              description: textOf(issue?.description ?? issue?.message ?? issue?.detail ?? issue?.problem ?? ''),
+              dimension: issue?.dimension || issue?.category || '',
+              description: textOf(
+                issue?.description ?? issue?.message ?? issue?.detail ?? issue?.problem ?? issue?.type ?? '',
+              ),
               evidence: textOf(issue?.evidence ?? issue?.quote ?? ''),
               suggestion: textOf(issue?.suggestion ?? issue?.fix ?? issue?.recommendation ?? ''),
             },
@@ -1484,6 +1542,22 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   padding: 12px 14px;
   margin-bottom: 12px;
+}
+.ss-dimensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.ss-failure-reasons {
+  color: #b91c1c;
+  line-height: 1.7;
+  margin-bottom: 8px;
+  word-break: break-word;
+}
+.ss-failure-reasons ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
 }
 .ss-review-summary {
   line-height: 1.8;

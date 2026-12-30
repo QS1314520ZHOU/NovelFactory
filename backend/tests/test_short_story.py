@@ -372,3 +372,56 @@ async def test_enqueue_dedup_same_story(api):
     t2, c2 = await enqueue_task(api["db"], "story_dup", "write_short_story",
                                 {"story_id": "story_dup"})
     assert c1 is True and c2 is False and t1["_id"] == t2["_id"]
+
+
+def test_review_entry_legacy_nested_derives_scores_and_reasons():
+    # 存量记录只有嵌套 quality/metrics（Qin 截图两轮）：推导顶层字段
+    legacy = {
+        "round": 1, "passed": False, "created_at": now(),
+        "quality": {"total": 89.0, "passed": False, "summary": "差一点",
+                    "continuity_major_count": 1,
+                    "issues": [{"type": "时间线矛盾", "severity": "major",
+                                "evidence": "午后与深夜倒流",
+                                "evidence_verified": True,
+                                "suggestion": "承接上一章时段"}]},
+        "originality": {"passed": True, "issues": []},
+        "compliance": {"passed": True, "violations": []},
+        "metrics": {"score": 87.5, "submission_score": 87.5,
+                    "review_total": 89.0, "pass_score": 90.0,
+                    "dimensions": {"hook": 72.0, "unlock": 85.0,
+                                   "conflict": 88.0, "reversal": 91.0,
+                                   "ending": 93.0},
+                    "elimination_reasons": [
+                        {"code": "score_below_line",
+                         "label": "投稿质量分 87.5 低于投稿线 90.0"}]},
+    }
+    out = ss.normalize_review_entry(legacy)
+    assert out["total_score"] == 89.0 and out["submission_score"] == 87.5
+    assert out["pass_score"] == 90.0 and out["dimensions"]["hook"] == 72.0
+    assert out["issues"] and out["summary"] == "差一点"
+    reasons = "；".join(out["failure_reasons"])
+    assert "投稿质量分" in reasons and "严格审核总分 89" in reasons
+    assert "开篇钩子" in reasons and "72" in reasons
+    assert "连续性" in reasons
+    # 接口序列化同样补齐（存量两轮拉新版可见原因）
+    detail = ss.serialize_story(
+        {"_id": "s1", "title": "旧稿", "status": "revising",
+         "reviews": [legacy]}, detail=True)
+    review = detail["reviews"][0]
+    assert review["total_score"] == 89.0 and review["failure_reasons"]
+    # 未通过但无任何嵌套信息：原因也非空
+    bare = ss.normalize_review_entry({"round": 2, "passed": False})
+    assert bare["failure_reasons"]
+    # 通过轮次不编造失败原因
+    ok = ss.normalize_review_entry({"passed": True, "quality": {"total": 95}})
+    assert ok["failure_reasons"] == [] and ok["total_score"] == 95.0
+
+
+def test_review_display_frontend_static():
+    from pathlib import Path
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/ShortStories.vue").read_text("utf-8")
+    for token in ("严格审核总分", "投稿质量分", "未通过原因",
+                  "failureReasons", "dimensions", "低于下限"):
+        assert token in vue
+    assert "本轮未记录问题清单" not in vue

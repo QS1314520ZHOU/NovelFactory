@@ -487,7 +487,9 @@ def serialize_story(story: dict, *, detail: bool = False,
         out.setdefault("outline", None)
         out.setdefault("setting_card", None)
         out.setdefault("title_candidates", [])
-        out.setdefault("reviews", [])
+        out["reviews"] = [normalize_review_entry(r)
+                          for r in out.get("reviews") or []
+                          if isinstance(r, dict)]
         out["versions"] = versions or []
         out["submission_package"] = build_submission_package(story)
         out["task"] = serialize(task) if task else None
@@ -758,6 +760,123 @@ def compute_quality_metrics(text: str, outline: list[dict] | None,
     metrics["elimination_reasons"] = gate["elimination_reasons"]
     metrics["gate"] = gate
     return metrics
+
+
+def normalize_review_entry(entry: dict) -> dict:
+    """审查记录顶层结构化字段补齐（新记录落库与存量记录展示共用）。
+
+    历史记录只有嵌套 quality/originality/compliance/metrics，前端读顶层
+    score/issues 读不到，表现为未通过却无分数无问题清单。此处从嵌套
+    字段推导 total_score/submission_score/pass_score/dimensions/issues/
+    failure_reasons/summary，未通过时 failure_reasons 保证非空可解释。
+    """
+    out = dict(entry or {})
+    quality = out.get("quality") or {}
+    originality = out.get("originality") or {}
+    compliance = out.get("compliance") or {}
+    metrics = out.get("metrics") or out.get("submission_quality") or {}
+
+    def _num(*vals):
+        for v in vals:
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
+        return None
+
+    total = _num(out.get("total_score"), out.get("score"),
+                 quality.get("total"), metrics.get("review_total"))
+    submission = _num(out.get("submission_score"),
+                      metrics.get("submission_score"), metrics.get("score"))
+    pass_score = _num(out.get("pass_score"), metrics.get("pass_score"),
+                      metrics.get("submission_line")) \
+        or SHORT_STORY_PASS_SCORE
+    floor = _num(out.get("dimension_floor"),
+                 metrics.get("dimension_floor")) or KEY_DIMENSION_FLOOR
+    dimensions = out.get("dimensions") or metrics.get("dimensions") or {}
+    if total is not None:
+        out["total_score"] = total
+        out.setdefault("score", total)
+    if submission is not None:
+        out["submission_score"] = submission
+    out["pass_score"] = pass_score
+    out["dimension_floor"] = floor
+    out["dimensions"] = dimensions
+    out["quality_scores"] = out.get("quality_scores") \
+        or quality.get("scores") or {}
+    out["summary"] = out.get("summary") or quality.get("summary") or ""
+
+    issues = out.get("issues")
+    if not issues:
+        issues = []
+        for src in (quality.get("issues"), originality.get("issues"),
+                    compliance.get("violations"),
+                    out.get("deterministic_issues")):
+            for issue in src or []:
+                if isinstance(issue, dict):
+                    issues.append(issue)
+        # quality.issues 已含确定性问题合并结果，去重防重复展示
+        seen, deduped = set(), []
+        for issue in issues:
+            key = (issue.get("type"), issue.get("severity"),
+                   str(issue.get("evidence") or "")[:80])
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(issue)
+        issues = deduped
+    out["issues"] = issues
+
+    passed = out.get("passed")
+    reasons: list[str] = []
+    for r in out.get("failure_reasons") or []:
+        label = r.get("label") if isinstance(r, dict) else str(r)
+        if label and label not in reasons:
+            reasons.append(label)
+    if passed is False:
+        for r in metrics.get("elimination_reasons") or []:
+            label = r.get("label") if isinstance(r, dict) else str(r)
+            if label and label not in reasons:
+                reasons.append(label)
+        if total is not None and total < pass_score and not any(
+                "严格审核总分" in x for x in reasons):
+            reasons.append(f"严格审核总分 {total:g} 低于投稿线 {pass_score:g}")
+        if submission is not None and submission < pass_score and not any(
+                "投稿质量分" in x for x in reasons):
+            reasons.append(
+                f"投稿质量分 {submission:g} 低于投稿线 {pass_score:g}")
+        for key in KEY_DIMENSIONS:
+            value = dimensions.get(key)
+            if isinstance(value, (int, float)) and value < floor \
+                    and not any(DIMENSION_LABELS[key] in x for x in reasons):
+                reasons.append(
+                    f"关键维度「{DIMENSION_LABELS[key]}」{value:g} "
+                    f"低于下限 {floor:g}")
+        cont = quality.get("continuity_major_count") or 0
+        if cont and not any("连续性" in x for x in reasons):
+            reasons.append(f"存在 {cont} 条连续性 major（阻断投稿）")
+        if quality.get("passed") is False and not any(
+                "质量审查" in x for x in reasons):
+            reasons.append("质量审查未通过")
+        if originality.get("passed") is False and not any(
+                "原创" in x for x in reasons):
+            reasons.append("原创性审查未通过（重复/相似硬伤）")
+        if compliance.get("passed") is False and not any(
+                "合规" in x for x in reasons):
+            reasons.append("合规审查未通过（红线或风险高）")
+        for err in out.get("errors") or []:
+            if str(err) not in reasons:
+                reasons.append(str(err))
+        blocking = [i for i in issues
+                    if i.get("severity") in ("critical", "major")
+                    and i.get("evidence_verified") is not False]
+        if blocking and not reasons:
+            reasons.append(
+                f"存在 {len(blocking)} 条严重/致命问题，详见问题清单")
+        if not reasons:
+            reasons.append(
+                "本轮未通过严格审核（旧记录未保存具体原因，"
+                "请结合分数与问题清单查看）")
+    out["failure_reasons"] = reasons
+    return out
 
 
 # ==================== 试读节点 ====================
@@ -1750,7 +1869,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                        if not (r.get("task_id") == task_id
                                and r.get("round") == round_no
                                and r.get("version_number") == ver_no)]
-            reviews.append(entry)
+            reviews.append(normalize_review_entry(entry))
             await set_story(reviews=reviews)
             checkpoint["round"] = round_no
             await save()
@@ -1844,7 +1963,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                    if not (r.get("task_id") == task_id
                            and r.get("round") == round_no
                            and r.get("version_number") == ver_no)]
-        reviews.append(review_entry)
+        reviews.append(normalize_review_entry(review_entry))
         await set_story(reviews=reviews, submission_quality=metrics)
         await save()
 
