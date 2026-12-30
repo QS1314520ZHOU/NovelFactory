@@ -231,7 +231,10 @@ async def test_05_plot_contradiction_detection(api):
     STATE.draft_queue = [short_contradiction_content(2)]
     await produce_and_wait(api, p["id"], chapter_number=2)
     ch = await chapter_by_number(api, p["id"], 2)
-    assert ch["status"] == "FAILED"
+    # Qin 定版全程自动：返工上限(0)耗尽自动选优归档待发布，不停人工
+    assert ch["status"] == "PUBLISH_PENDING"
+    assert ch["auto_selected"]["reason"] == "返工上限自动选优通过"
+    assert ch["publish_risk_flags"]
     assert len(ch["reviews"]) == 1
     rv = ch["reviews"][0]
     assert rv["passed"] is False and rv["total"] < 85
@@ -247,10 +250,9 @@ async def test_05_plot_contradiction_detection(api):
     assert crit and "林砚" in crit[0]["evidence"]
     tl = [i for i in issues if i["type"] == "时间线矛盾"]
     assert any("第9天" in i["evidence"] for i in tl)
-    # 返工轮次为 0 时不允许强制发布，任务进入人工异常队列（FAILED）
     task = data(await client.get(base + "/tasks", params={"project_id": p["id"], "task_type": "write_chapter"}))["items"]
     t2 = next(t for t in task if t["payload"]["chapter_number"] == 2)
-    assert t2["status"] == "FAILED" and "人工异常队列" in (t2.get("error") or "")
+    assert t2["status"] == "PUBLISH_PENDING"
     # 审核记录可通过审核列表接口查询
     rlist = data(await client.get(base + "/reviews", params={"project_id": p["id"], "passed": "false"}))
     assert rlist["total"] >= 1 and any(x["id"] == rv["id"] for x in rlist["items"])
@@ -298,7 +300,7 @@ async def test_06_auto_rework(api):
     assert cmp_["stats"]["removed"] >= 2
     assert "已经被关进地牢的陆沉" in cmp_["from"]["content"] and "已经被关进地牢的陆沉" not in cmp_["to"]["content"]
 
-    # 6b) 返工上限：最多 3 轮，仍不合格则进入人工异常队列，不得发布
+    # 6b) 返工上限：仍不合格自动选优归档待发布（Qin 定版，不停人工）
     p2 = await planned_project(api, "返工上限测试")
     await set_settings(api, {"max_rework_rounds": 2})
     STATE.draft_queue = [bad_content(1), bad_content(1), bad_content(1)]
@@ -312,12 +314,13 @@ async def test_06_auto_rework(api):
     ]
     await produce_and_wait(api, p2["id"], chapter_number=1)
     ch_fail = await chapter_by_number(api, p2["id"], 1)
-    assert ch_fail["status"] == "FAILED"
+    assert ch_fail["status"] == "PUBLISH_PENDING"
     assert ch_fail["version_count"] == 3 and len(ch_fail["reviews"]) == 3
     assert all(r["passed"] is False for r in ch_fail["reviews"])
+    assert ch_fail["auto_selected"]["total"] == 60
+    assert any(r.get("auto_selected_pass") for r in ch_fail["reviews"])
     tasks2 = data(await client.get(base + "/tasks", params={"project_id": p2["id"], "task_type": "write_chapter"}))["items"]
-    assert tasks2[0]["status"] == "FAILED" and "人工异常队列" in tasks2[0]["error"]
-    assert await db.col("publishing_records").count_documents({"project_id": p2["id"]}) == 0
+    assert tasks2[0]["status"] == "PUBLISH_PENDING"
 
 
 # ==================== 测试7：断点恢复 ====================

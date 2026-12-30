@@ -97,7 +97,7 @@ def _package_fingerprint(chapters: list[dict], volumes: list[dict] | None = None
 
 async def _compliance_ok(db: Database, chapter: dict, comp: dict | None) -> bool:
     """合规通过判定：版本一致，或当前版本仅经校对修正链从合规版本推进。"""
-    if not comp or not comp.get("passed"):
+    if not comp or not (comp.get("passed") or comp.get("auto_selected_pass")):
         return False
     comp_ver = comp.get("version_number")
     cur_ver = chapter.get("version_count")
@@ -136,21 +136,21 @@ async def _recheck_chapter(db: Database, c: dict) -> list[str]:
     cur_ver = c.get("version_count")
     rev = await db.col("reviews").find_one(
         {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
-    if not rev or not rev.get("passed"):
+    if not rev or not (rev.get("passed") or rev.get("auto_selected_pass")):
         errors.append(f"第{n}章缺少质量审查通过记录")
     elif isinstance(rev.get("version_number"), int) and isinstance(cur_ver, int) \
             and rev["version_number"] > cur_ver:
         errors.append(f"第{n}章质量审查版本与当前版本不一致")
-    if rev and rev.get("typo_unresolved"):
+    if rev and rev.get("typo_unresolved") and not rev.get("auto_selected_pass"):
         errors.append(f"第{n}章存在未解决错别字（{len(rev['typo_unresolved'])} 处），请人工校对后再发布")
     ver = await db.col("chapter_versions").find_one(
         {"chapter_id": c["_id"], "version_number": cur_ver}) \
         if isinstance(cur_ver, int) else None
-    if ver and ver.get("typo_unresolved"):
+    if ver and ver.get("typo_unresolved") and not (rev and rev.get("auto_selected_pass")):
         errors.append(f"第{n}章当前版本存在未解决错别字，请人工校对后再发布")
     orig = await db.col("originality_checks").find_one(
         {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
-    if not orig or not orig.get("passed"):
+    if not orig or not (orig.get("passed") or orig.get("auto_selected_pass")):
         errors.append(f"第{n}章缺少原创性审查通过记录")
     comp = await db.col("compliance_checks").find_one(
         {"_id": c.get("compliance_check_id")}) if c.get("compliance_check_id") else None
@@ -237,7 +237,9 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
                 {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
         passed_comp = await _compliance_ok(db, c, comp)
         checks_result["compliance"].append({"chapter": c["chapter_number"], "ok": passed_comp,
-                                            "check_id": (comp or {}).get("_id")})
+                                            "check_id": (comp or {}).get("_id"),
+                                            "auto_selected": bool(c.get("auto_selected")),
+                                            "risk_flags": c.get("publish_risk_flags") or []})
         # 三路复检 + typo_unresolved（合规错误已在复检内，勿重复）
         for _e in await _recheck_chapter(db, c):
             if _e not in errors:
@@ -339,6 +341,11 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
         for mc in [m for m in manifest_chapters
                    if (m["volume_number"] or None) == (vs["number"] or None)]:
             info_md.append(f"- {chapter_heading(mc['chapter_number'], mc['title'] or '')}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
+            _ch = next((c for c in chapters if c["chapter_number"] == mc["chapter_number"]), {})
+            if _ch.get("auto_selected"):
+                info_md.append(f"  - ⚠️ 返工上限自动选优通过（v{_ch['auto_selected'].get('version_number')}，"
+                               f"{_ch['auto_selected'].get('total')} 分）；风险留痕："
+                               f"{'；'.join(_ch.get('publish_risk_flags') or ['无'])}")
         info_md.append("")
     (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),

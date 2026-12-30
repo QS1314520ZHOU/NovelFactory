@@ -329,7 +329,14 @@ async def test_compliance_string_false_and_high_risk(api):
     await produce_and_wait(api, p["id"], chapter_number=1)
     ch = await api["db"].col("chapters").find_one(
         {"project_id": p["id"], "chapter_number": 1})
-    assert ch["status"] not in ("ARCHIVED", "PUBLISH_PENDING"), ch["status"]
+    # Qin 定版全程自动：合规字符串 false/高风险仍判未通过，但返工耗尽
+    # 自动选优归档待发布并醒目标注合规风险，不隔离等人工
+    assert ch["status"] == "PUBLISH_PENDING", ch["status"]
+    assert ch["auto_selected"] and any(
+        "合规未通过" in f for f in ch["publish_risk_flags"])
+    comp = await api["db"].col("compliance_checks").find_one(
+        {"project_id": p["id"], "chapter_number": 1}, sort=[("created_at", -1)])
+    assert comp["passed"] is False and comp.get("auto_selected_pass") is True
 
 
 @pytest.mark.anyio

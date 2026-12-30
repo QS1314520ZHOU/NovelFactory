@@ -270,7 +270,10 @@ async def test_quality_major_passes_and_is_kept(api):
     assert ch["status"] == "PUBLISH_PENDING"
     rev = await db.col("reviews").find_one({"project_id": p["id"]})
     assert rev["passed"] is True and rev["hard_rule_failed"] is False
-    assert any(i["severity"] == "major" for i in rev["issues"]), "major 须留痕"
+    # Qin 定版：达标 major 降 minor 留痕（保留 original_severity）
+    assert any(i.get("original_severity") == "major" and i["severity"] == "minor"
+               and i.get("downgraded") for i in rev["issues"]), "major 须降级留痕"
+    assert rev["downgraded_major_count"] == 1
 
 
 # ---------- 4. 自动续写 ----------
@@ -359,13 +362,14 @@ async def test_auto_continue_stops_on_failure_quarantine_cost_target(api):
     p = await create_project(api, "自动续写停止", target_chapters=2, cost_limit=0.0)
     data(await client.put(base + f"/projects/{p['id']}", json={
         "auto_continue": True, "auto_continue_max_chapters": 5}))
-    # 上一章隔离 -> 停
+    # Qin 定版全程自动：上一章隔离/失败不停链，照常排下一章
     await db.col("chapters").insert_one({
         "_id": "chap_auto_q", "project_id": p["id"], "chapter_number": 1,
         "status": "QUARANTINED", "content": "正文"})
-    assert await maybe_auto_continue(db, p["id"], 1) is None
+    _t = await maybe_auto_continue(db, p["id"], 1)
+    assert _t and _t["payload"]["chapter_number"] == 2
     proj = await db.col("projects").find_one({"_id": p["id"]})
-    assert proj["auto_continue"] is False and "隔离" in proj["auto_continue_stop_reason"]
+    assert proj["auto_continue"] is True
     # 失败停止（stop_auto_continue 直接路径，worker 失败路径共用）
     data(await client.put(base + f"/projects/{p['id']}", json={
         "auto_continue": True, "auto_continue_max_chapters": 5}))

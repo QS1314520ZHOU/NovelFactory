@@ -13,49 +13,31 @@ from helpers import (chapter_by_number, create_project, data, planned_project, p
 from mock_llm import STATE, _scores
 
 
-# ==================== 合规一票否决 / 隔离 ====================
+# ==================== 合规失败自动返工/选优（Qin 定版全程不人工） ====================
 @pytest.mark.anyio
 async def test_compliance_veto_quarantine(api):
     client, base, db = api["client"], api["api"], api["db"]
-    p = await planned_project(api, "合规隔离测试")
+    p = await planned_project(api, "合规自动处置测试")
+    await set_settings(api, {"max_rework_rounds": 0})
     STATE.compliance_queue = [{
         "passed": False, "risk_level": "高",
         "violations": [{"category": "平台内容要求", "severity": "critical", "evidence": "含违禁情节",
                         "reason": "触碰平台红线", "suggestion": "删除相关描写"}],
-        "summary": "存在高风险违规内容，一票否决"}]
-    # 正文含“违禁词测试”也会触发模拟合规 Agent 的高风险返回；此处用队列直接注入
+        "summary": "存在高风险违规内容"}]
     await produce_and_wait(api, p["id"], chapter_number=1)
     ch = await chapter_by_number(api, p["id"], 1)
-    assert ch["status"] == "QUARANTINED" and ch["publish_status"] == "quarantined"
-    assert len(ch["versions"]) == 1 and len(ch["reviews"]) == 1, "合规不通过应立即隔离，不进入返工"
+    # 不隔离不停人工：返工上限耗尽自动选优归档待发布，风险醒目留痕
+    assert ch["status"] == "PUBLISH_PENDING"
+    assert ch["auto_selected"]["reason"] == "返工上限自动选优通过"
+    assert any("合规未通过" in f for f in ch["publish_risk_flags"])
     assert len(ch["compliance_checks"]) == 1 and ch["compliance_checks"][0]["passed"] is False
-    assert ch["compliance_checks"][0]["risk_level"] == "高"
+    assert ch["compliance_checks"][0].get("auto_selected_pass") is True
     comp = ch["compliance_checks"][0]
-    assert comp["violations"][0]["severity"] == "critical" and comp["violations"][0]["suggestion"]
+    assert comp["violations"][0]["severity"] == "critical"
     tasks = data(await client.get(base + "/tasks", params={"project_id": p["id"], "task_type": "write_chapter"}))["items"]
-    t = tasks[0]
-    assert t["status"] == "QUARANTINED"
-    detail = data(await client.get(base + f"/tasks/{t['id']}"))
-    assert [l["to_status"] for l in detail["logs"]] == ["PENDING", "RUNNING", "REVIEWING", "QUARANTINED"]
-    assert await db.col("publishing_records").count_documents({"project_id": p["id"]}) == 0, "隔离章节不得进入发布队列"
-    # 隔离任务不可恢复/重试
-    r1 = await client.post(base + f"/tasks/{t['id']}/resume")
-    r2 = await client.post(base + f"/tasks/{t['id']}/retry")
-    assert r1.status_code == 409 and "合规隔离" in r1.json()["detail"]
-    assert r2.status_code == 409 and "合规隔离" in r2.json()["detail"]
-    # 人工处理合规记录
-    resolved = data(await client.post(base + f"/compliance-checks/{comp['id']}/resolve",
-                                      json={"resolution": "已确认违规，保持隔离，等待人工改写", "action": "confirm_quarantine"}))
-    assert resolved["resolution"]["action"] == "confirm_quarantine" and resolved["resolution"]["resolved_at"]
-    # 隔离章节不会因重复提交被重新生产
-    res = data(await client.post(base + f"/projects/{p['id']}/produce", json={"chapter_number": 1}))
-    assert res["deduplicated"] >= 1
-    await run_worker(api)
-    ch_after = await chapter_by_number(api, p["id"], 1)
-    assert ch_after["status"] == "QUARANTINED" and len(ch_after["versions"]) == 1
-    # 合规列表接口可按 project/passed 过滤
+    assert tasks[0]["status"] == "PUBLISH_PENDING"
     lst = data(await client.get(base + "/compliance-checks", params={"project_id": p["id"], "passed": "false"}))
-    assert lst["total"] == 1 and lst["items"][0]["chapter_title"] and lst["items"][0]["chapter_status"] == "QUARANTINED"
+    assert lst["total"] == 1 and lst["items"][0]["chapter_status"] == "PUBLISH_PENDING"
     # 口径变化：合规词表初筛降为 minor 提示，不再单独触发隔离；
     # 合规 Agent 判定通过时放行，但初筛命中必须留痕供人工复核。
     p2 = await planned_project(api, "合规预筛测试")

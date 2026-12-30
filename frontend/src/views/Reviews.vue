@@ -91,6 +91,7 @@
           <div v-for="(it, i) in detail.issues || []" :key="i" class="nf-diff-block" :class="severityClass(it.severity)">
             <el-tag size="small" :type="severityTag(it.severity)">{{ labelOf(SEVERITY_LABELS, it.severity || 'unknown') }}</el-tag>
             <b v-if="it.type || it.issue_type" style="margin-left: 6px">{{ it.type || it.issue_type }}</b>
+            <el-tag v-if="it.downgraded" size="small" type="info" style="margin-left: 6px">达标降级建议</el-tag>
             <div v-if="it.evidence" style="margin-top: 6px"><b>证据：</b>{{ it.evidence }}</div>
             <div v-if="it.location"><b>位置：</b>{{ it.location }}</div>
             <div v-if="it.suggestion"><b>建议：</b>{{ it.suggestion }}</div>

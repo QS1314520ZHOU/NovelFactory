@@ -135,27 +135,48 @@ def test_strict_severity_risk_and_malformed_fail_closed():
 
 
 def test_major_minor_caps_and_dimension_floors():
+    # Qin 2026-12-30 定版取代二阶段封顶规则：达标无 critical 时
+    # LLM major/minor 数量不阻断（原 major>=2/minor>=12 不过已取消，
+    # 第8章 89.3 分卡 2 条铺垫 major 即旧封顶所致）。
     scores = _scores(95)
     one = [{"type": "a", "severity": "major", "evidence": "e",
             "evidence_verified": True}]
     r = evaluate_quality(scores=scores, total=95, pass_score=85,
                          issues=one, det_issues=[])
-    assert r["passed"] is True  # 单条 major 降建议防永不收敛
+    assert r["passed"] is True
     two = one + [{"type": "b", "severity": "major", "evidence": "e2",
                   "evidence_verified": True}]
-    r = evaluate_quality(scores=scores, total=95, pass_score=85,
+    r = evaluate_quality(scores=_scores(89.3), total=89.3, pass_score=85,
                          issues=two, det_issues=[])
-    assert r["passed"] is False and r["major_cap_fail"] is True
+    assert r["passed"] is True and r["evidenced_major_count"] == 2
     # 未验真 major 不硬阻断（模型编造证据不误杀）
     fake = [dict(x, evidence_verified=False) for x in two]
     assert evaluate_quality(scores=scores, total=95, pass_score=85,
                             issues=fake, det_issues=[])["passed"] is True
-    # minor 累计封顶
+    # minor 数量再多也不阻断达标章节
     minors = [{"type": "m", "severity": "minor", "evidence": f"e{i}"}
               for i in range(12)]
     r = evaluate_quality(scores=scores, total=95, pass_score=85,
                          issues=minors, det_issues=[])
-    assert r["passed"] is False and r["minor_cap_fail"] is True
+    assert r["passed"] is True and r["minor_count"] == 12
+    # 未达标 + major 仍不通过（随分数返工）
+    r = evaluate_quality(scores=_scores(80), total=80, pass_score=85,
+                         issues=two, det_issues=[])
+    assert r["passed"] is False
+    # 达标 + 确定性 major / critical 仍阻断
+    det = [{"type": "字数", "severity": "major", "evidence": "超容忍带"}]
+    assert evaluate_quality(scores=scores, total=95, pass_score=85,
+                            issues=det, det_issues=det)["passed"] is False
+    crit = [{"type": "a", "severity": "critical", "evidence": "e",
+             "evidence_verified": True}]
+    assert evaluate_quality(scores=scores, total=95, pass_score=85,
+                            issues=crit, det_issues=[])["passed"] is False
+    # 降级留痕：LLM major 降 minor 并保留原严重度，确定性不降
+    from app.production import downgrade_passed_majors
+    out = downgrade_passed_majors(two + det, det)
+    assert [i["severity"] for i in out] == ["minor", "minor", "major"]
+    assert out[0]["original_severity"] == "major" and out[0]["downgraded"] is True
+    assert two[0]["severity"] == "major"  # 不改原对象
     # 情节/连贯下限 65
     for dim in ("plot_advance", "coherence"):
         s = _scores(95); s[dim] = 64
@@ -773,3 +794,16 @@ async def test_auto_continue_reserve_owner_token(api):
     proj = await db.col("projects").find_one({"_id": p["id"]})
     if proj.get("auto_continue_reserved_for"):
         assert proj.get("auto_continue_reserve_token")
+
+
+def test_select_best_candidate_ordering():
+    from app.production import select_best_candidate
+    cands = [
+        {"version_number": 1, "total": 92, "critical_count": 2},
+        {"version_number": 2, "total": 70, "critical_count": 0},
+        {"version_number": 3, "total": 80, "critical_count": 0},
+        {"version_number": 4, "total": 80, "critical_count": 1},
+    ]
+    # critical 最少优先，其次分数最高
+    assert select_best_candidate(cands)["version_number"] == 3
+    assert select_best_candidate([]) is None

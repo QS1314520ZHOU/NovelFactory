@@ -81,6 +81,9 @@
               >重试本章</el-button>
             </template>
           </el-alert>
+          <el-alert v-if="detail.auto_selected" type="warning" :closable="false" style="margin-bottom: 12px"
+            :title="`返工上限自动选优通过：选 v${detail.auto_selected.version_number}（${detail.auto_selected.total} 分）归档待发布`"
+            :description="(detail.publish_risk_flags || []).join('；') || '无遗留风险'" />
           <el-tabs v-model="detailTab">
             <el-tab-pane label="正文" name="content">
               <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
@@ -191,6 +194,7 @@
                   <div v-for="(it, i) in r.issues || []" :key="i" class="nf-diff-block" :class="severityClass(it.severity)">
                     <el-tag size="small" :type="severityTag(it.severity)">{{ labelOf(SEVERITY_LABELS, it.severity || 'unknown') }}</el-tag>
                     <b v-if="it.type || it.issue_type" style="margin-left: 6px">{{ it.type || it.issue_type }}</b>
+                    <el-tag v-if="it.downgraded" size="small" type="info" style="margin-left: 6px">达标降级建议</el-tag>
                     <div class="mt-12" style="margin-top: 6px" v-if="it.evidence"><b>证据：</b>{{ it.evidence }}</div>
                     <div v-if="it.location"><b>位置：</b>{{ it.location }}</div>
                     <div v-if="it.suggestion"><b>建议：</b>{{ it.suggestion }}</div>

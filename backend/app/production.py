@@ -224,15 +224,8 @@ async def _maybe_auto_continue_inner(db: Database, project_id: str,
     project = await db.col("projects").find_one({"_id": project_id})
     if not project or not project.get("auto_continue"):
         return None
-    # 上一章失败/隔离：不续写并停（正常完成路径不会走到这里，防御性检查）
-    prev = await db.col("chapters").find_one(
-        {"project_id": project_id, "chapter_number": completed_chapter_number},
-        {"status": 1})
-    if prev and prev.get("status") in ("FAILED", "QUARANTINED"):
-        await stop_auto_continue(
-            db, project_id,
-            f"第{completed_chapter_number}章{'已被隔离' if prev['status'] == 'QUARANTINED' else '生产失败'}，自动续写停止，需人工处理")
-        return None
+    # Qin 定版全程不人工：单章低分/critical/失败隔离不停止续写链，
+    # 只有上限/目标章数/费用预算等硬边界才停。
     max_chapters = int(project.get("auto_continue_max_chapters") or 0)
     done_count = int(project.get("auto_continue_count") or 0)
     if "auto_continue_count" not in project:
@@ -255,11 +248,7 @@ async def _maybe_auto_continue_inner(db: Database, project_id: str,
             next_number += 1
             continue
         break
-    if existing_ch and existing_ch.get("status") in ("FAILED", "QUARANTINED"):
-        await stop_auto_continue(
-            db, project_id,
-            f"第{next_number}章{'已被隔离' if existing_ch['status'] == 'QUARANTINED' else '此前生产失败'}，自动续写停止，需人工处理")
-        return None
+    # 下一章此前失败/隔离也不停链：照常排队重新生产（选优自动处置）。
     if target > 0 and next_number > target:
         await stop_auto_continue(
             db, project_id,
@@ -335,10 +324,13 @@ async def _maybe_auto_continue_inner(db: Database, project_id: str,
         # 不把死任务当成功静默返回。
         await _refund()
         if task.get("status") in ("FAILED", "QUARANTINED"):
-            await stop_auto_continue(
-                db, project_id,
-                f"第{next_number}章自动续写任务此前已失败/隔离，自动续写停止，需人工处理")
-            return None
+            # 旧任务已死：换幂等键重新排队，不停链等人工
+            task2, _created2 = await enqueue_task(
+                db, project_id, "write_chapter", {"chapter_number": next_number},
+                priority=5,
+                idempotency_key=f"auto-write:{next_number}:retry:{task['_id']}",
+                parent_task_id=parent_task_id)
+            return task2
         return task
     await db.log("auto_continue",
                  f"自动续写已排队第{next_number}章（本轮第 {done_count + 1}/{max_chapters} 章）",
@@ -482,8 +474,11 @@ AUTO_CONTINUE_MAX_LIMIT = 1000
 
 
 DIMENSION_FLOORS = {"plot_advance": 65, "coherence": 65}
-MAJOR_CAP = 2        # >=2 条有证据 major 不通过
-MINOR_CAP = 12       # >=12 条非错别字 minor 累计不通过
+# Qin 2026-12-30 定版：高分（>=quality_pass_score）无 critical 时，
+# LLM major/minor 数量一律不阻断通过（降 minor 留痕），只有确定性
+# major/critical 与单维度下限护栏阻断。此前第二阶段「有证据 major>=2
+# 不过、minor>=12 不过」封顶已取消——第8章 89.3 分卡 2 条铺垫类
+# major 停在返工上限即由此封顶造成。
 
 
 def _evidenced(issue: dict) -> bool:
@@ -497,23 +492,21 @@ def evaluate_quality(*, scores: dict, total: float, pass_score: float,
     """质量通过判定。
 
     通过 = 总分 >= pass_score 且无硬性问题。硬性问题包括：
-    - 确定性检查的 critical/major；
+    - 确定性检查的 critical/major（字数超容忍带、首句残缺、段长、
+      局部抄袭等硬规则）；
     - 有证据的 critical（evidence 验真失败的 critical 只留痕不误杀）；
-    - 有证据 major 达到封顶（>=2 条）：单条 major 达标时降为建议防永不收敛，
-      两条以上说明确有实质问题，必须返工；
-    - 非错别字 minor 累计 >=12 条；
     - 单维度下限：情节推进/前后连贯 >=65，其余 >= dimension_floor（默认 50）。
+    LLM major/minor 无论多少条都不阻断达标章节（Qin 定版，见上方注释）：
+    达标通过时由调用方降为 minor 留痕；未达标时随分数一起触发返工。
     """
     det_hard = any(i.get("severity") in ("critical", "major") for i in det_issues)
     critical = any(i.get("severity") == "critical" and _evidenced(i) for i in issues)
     evidenced_majors = sum(1 for i in issues
                            if i.get("severity") == "major" and _evidenced(i)
                            and i not in det_issues)
-    major_cap_fail = evidenced_majors >= MAJOR_CAP
     minor_count = sum(1 for i in issues if i.get("severity") == "minor"
                       and not checks.is_typo_issue(i)
                       and i.get("category") != "reader_experience")
-    minor_cap_fail = minor_count >= MINOR_CAP
     low_dimensions = []
     for key, value in (scores or {}).items():
         floor = max(float(dimension_floor), DIMENSION_FLOORS.get(key, 0))
@@ -530,13 +523,13 @@ def evaluate_quality(*, scores: dict, total: float, pass_score: float,
             or not math.isfinite(float(total)):
         total = 0.0
     dimension_fail = bool(low_dimensions)
-    hard_fail = det_hard or critical or dimension_fail or major_cap_fail or minor_cap_fail
+    hard_fail = det_hard or critical or dimension_fail
     return {"passed": bool(total >= pass_score and not hard_fail),
             "hard_rule_failed": hard_fail, "det_hard": det_hard,
             "critical": critical, "dimension_fail": dimension_fail,
             "low_dimensions": low_dimensions, "dimension_floor": float(dimension_floor),
-            "evidenced_major_count": evidenced_majors, "major_cap_fail": major_cap_fail,
-            "minor_count": minor_count, "minor_cap_fail": minor_cap_fail}
+            "evidenced_major_count": evidenced_majors,
+            "minor_count": minor_count}
 
 
 def evaluate_originality(*, risk_level: str, issues: list[dict],
@@ -555,12 +548,41 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
     critical = any(i.get("severity") == "critical" and _evidenced(i) for i in issues)
     evidenced_majors = sum(1 for i in issues
                            if i.get("severity") == "major" and _evidenced(i))
-    hard = normalize_risk(risk_level) == "高" or det_hard or critical \
-        or evidenced_majors >= MAJOR_CAP
+    # LLM major 数量不阻断（与质量判定同一口径）：确定性重复/相似已由
+    # det_hard 覆盖，普通 LLM major 只留痕。
+    hard = normalize_risk(risk_level) == "高" or det_hard or critical
     passed = (internal_max_score < internal_threshold
               and cross_max_score < cross_threshold and not hard)
     return {"passed": bool(passed), "hard": hard, "det_hard": det_hard,
             "critical": critical, "evidenced_major_count": evidenced_majors}
+
+
+def select_best_candidate(candidates: list[dict]) -> dict | None:
+    """返工上限自动选优排序：critical 数最少优先，其次质量分最高，
+    再其次版本最新。Qin 定版：低分/critical 也不停人工。"""
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda c: (
+        int(c.get("critical_count") or 0),
+        -float(c.get("total") or 0),
+        -int(c.get("version_number") or 0)))[0]
+
+
+def downgrade_passed_majors(issues: list[dict], det_issues: list[dict]) -> list[dict]:
+    """达标通过时把 LLM major 降为 minor 留痕（Qin 定版收敛口径）。
+
+    保留 original_severity 与 downgraded 标记，审查文档/前端据此显示
+    「已降级建议」而非失败；确定性问题不降级。返回新列表不改原对象。
+    """
+    out = []
+    for i in issues or []:
+        if i.get("severity") == "major" and i not in (det_issues or []):
+            out.append({**i, "severity": "minor", "original_severity": "major",
+                        "downgraded": True,
+                        "downgrade_reason": "总分达标且无 critical，major 降为建议留痕"})
+        else:
+            out.append(i)
+    return out
 
 
 async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: str,
@@ -1118,10 +1140,13 @@ async def produce_chapter(db: Database, task: dict) -> dict:
     if not project:
         raise ValueError("项目不存在")
     if existing and existing.get("status") == "QUARANTINED":
-        await transition("QUARANTINED", "章节已被合规隔离，需人工处理后才能重新生产")
-        await stop_auto_continue(db, project_id,
-                                 f"第{chapter_number}章已被合规隔离，自动续写停止，需人工处理")
-        return {"quarantined": True, "chapter_id": existing["_id"]}
+        # Qin 定版全程不人工：存量隔离章节直接重新生产，返工后选优处置
+        await db.col("chapters").update_one(
+            {"_id": existing["_id"], "status": "QUARANTINED"},
+            {"$set": {"status": "REVIEWING", "publish_status": "draft",
+                      "updated_at": now()}})
+        if checkpoint.get("stage") in ("quarantined", "failed"):
+            checkpoint.update({"stage": "review", "rework_count": 0, "round": 0})
 
     # 新章节用确定性 ID：草稿版本已落库但章节文档未建时崩溃，重跑仍是同一 chapter_id
     chapter_id = existing["_id"] if existing else _det_id("chap_", project_id, chapter_number)
@@ -1138,8 +1163,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
         await finish_auto_continue()
         return checkpoint.get("result") or {"done": True, "chapter_id": chapter_id}
     if _stage0 == "quarantined":
-        await transition("QUARANTINED", "检查点已隔离，补齐任务终态")
-        return {"quarantined": True, "chapter_id": chapter_id}
+        # 同上：隔离检查点转为从审查继续自动处置，不停人工
+        checkpoint.update({"stage": "review", "rework_count": 0, "round": 0})
+        await save()
     if _stage0 == "failed":
         # 人工重试：保留最新返工稿，从审查继续并重置返工计数
         checkpoint.update({"stage": "review", "rework_count": 0, "round": 0})
@@ -1489,6 +1515,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                               if settings.get("quality_dimension_floor") is not None else 50))
                     hard_fail = q_eval["hard_rule_failed"]
                     q_passed = q_eval["passed"]
+                    if q_passed:
+                        # 达标无 critical：LLM major 降 minor 留痕，不阻断
+                        issues = downgrade_passed_majors(issues, det_issues)
                     review_doc = {
                         "_id": _det_id("rev_", task_id, round_no, ver_no),
                         "project_id": project_id, "chapter_id": chapter_id,
@@ -1500,6 +1529,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "coverage": q.get("coverage") or (_prev_rev or {}).get("coverage"),
                         "dimension_floor": q_eval["dimension_floor"],
                         "low_dimensions": q_eval["low_dimensions"],
+                        "downgraded_major_count": sum(
+                            1 for i in issues if i.get("downgraded")),
                         "model": {"model_config_id": q["llm"].get("model_config_id"),
                                   "model_name": q["llm"].get("model_name"),
                                   "call_id": q["llm"].get("call_id")},
@@ -1641,22 +1672,98 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     await save()
                     raise LLMError("；".join(leg_errors))
 
-                # 合规不通过：一票否决并隔离
-                if not c_passed:
-                    checkpoint.update({"stage": "quarantined", "round": round_no,
-                                       "pending_issues": issues + violations})
-                    await save(error="合规审查未通过，章节已隔离")
-                    # 先 transition（token CAS）成功再落章节隔离/停续写副作用
-                    await transition("QUARANTINED", f"合规审查一票否决：{c.get('summary') or '存在违规风险'}")
-                    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
-                        "status": "QUARANTINED", "publish_status": "quarantined", "updated_at": now()}})
-                    await stop_auto_continue(db, project_id,
-                                             f"第{chapter_number}章合规审查未通过已被隔离，自动续写停止，需人工处理")
-                    return {"quarantined": True, "chapter_id": chapter_id, "compliance_id": comp_doc["_id"]}
-
                 checkpoint["round"] = round_no
 
-                if q_passed and o_passed:
+                # 记录本轮候选（返工上限自动选优用）：critical 数含三路
+                _crit_count = sum(
+                    1 for i in issues + o_issues + violations
+                    if i.get("severity") == "critical"
+                    and i.get("evidence_verified") is not False)
+                _cands = [x for x in checkpoint.get("review_candidates", [])
+                          if x.get("version_number") != ver_no]
+                _cands.append({
+                    "version_number": ver_no, "version_id": checkpoint.get("current_version_id"),
+                    "title": title, "total": q["llm_total"], "scores": q["scores"],
+                    "critical_count": _crit_count,
+                    "compliance_passed": c_passed, "quality_passed": q_passed,
+                    "originality_passed": o_passed,
+                    "review_id": review_doc["_id"], "originality_id": orig_doc["_id"],
+                    "compliance_id": comp_doc["_id"],
+                    "issues": issues, "originality_issues": o_issues,
+                    "violations": violations, "round": round_no})
+                checkpoint["review_candidates"] = _cands
+
+                auto_selected = None
+                if not (q_passed and o_passed and c_passed):
+                    rework_done = int(checkpoint.get("rework_count", 0))
+                    if rework_done < max_rework:
+                        # 含合规/critical/低分：返工期内针对问题返工，不隔离不停
+                        checkpoint.update({"stage": "revising",
+                                           "pending_issues": issues + o_issues + violations})
+                        await save()
+                        await transition("REVISING", f"第{round_no}轮审查未通过（质量分 {q['llm_total']}，硬性问题 {hard_fail}，原创性 {o_passed}，合规 {c_passed}），进入第{rework_done + 1}轮返工")
+                        continue
+                    # 返工上限耗尽：自动选优通过归档待发布，不停等人工
+                    # （Qin 定版全程自动；合规风险醒目留痕见下）
+                    best = select_best_candidate(_cands)
+                    _bver = await db.col("chapter_versions").find_one(
+                        {"chapter_id": chapter_id,
+                         "version_number": best["version_number"]})
+                    if _bver:
+                        text = _bver.get("content") or text
+                        title = _bver.get("title") or title
+                        checkpoint["current_version_id"] = _bver["_id"]
+                    ver_no = int(best["version_number"])
+                    title = best.get("title") or title
+                    issues = best.get("issues") or issues
+                    o_issues = best.get("originality_issues") or o_issues
+                    violations = best.get("violations") or violations
+                    review_doc = {"_id": best["review_id"]}
+                    orig_doc = {"_id": best["originality_id"]}
+                    comp_doc = {"_id": best["compliance_id"]}
+                    q = {**q, "scores": best.get("scores") or q["scores"],
+                         "llm_total": best.get("total")}
+                    _risk = []
+                    if best.get("critical_count"):
+                        _risk.append(f"含 {best['critical_count']} 条 critical 自动放行")
+                    if not best.get("compliance_passed"):
+                        _risk.append("合规未通过自动放行，存在平台审核风险")
+                    if not best.get("quality_passed"):
+                        _risk.append(f"质量分 {best.get('total')} 未达标自动放行")
+                    if not best.get("originality_passed"):
+                        _risk.append("原创性未通过自动放行")
+                    auto_selected = {
+                        "version_number": ver_no, "total": best.get("total"),
+                        "critical_count": best.get("critical_count"),
+                        "rework_rounds": rework_done, "risk_flags": _risk,
+                        "reason": "返工上限自动选优通过", "at": now()}
+                    checkpoint["auto_selected"] = auto_selected
+                    checkpoint["current_content"] = text
+                    checkpoint["current_title"] = title
+                    checkpoint["current_version_number"] = ver_no
+                    for _col, _id in (("reviews", best["review_id"]),
+                                      ("originality_checks", best["originality_id"]),
+                                      ("compliance_checks", best["compliance_id"])):
+                        await db.col(_col).update_one(
+                            {"_id": _id},
+                            {"$set": {"auto_selected_pass": True,
+                                      "auto_select_reason": "返工上限自动选优通过",
+                                      "auto_select_risk_flags": _risk}})
+                    await db.col("chapters").update_one(
+                        {"_id": chapter_id},
+                        {"$set": {"auto_selected": auto_selected,
+                                  "publish_risk_flags": _risk,
+                                  "title": title, "content": text,
+                                  "current_version_id": checkpoint.get("current_version_id"),
+                                  "version_count": ver_no, "updated_at": now()}})
+                    await db.log("auto_select",
+                                 f"第{chapter_number}章返工 {rework_done} 轮未通过，"
+                                 f"自动选优 v{ver_no}（{best.get('total')} 分）归档待发布"
+                                 + (f"；风险：{'；'.join(_risk)}" if _risk else ""),
+                                 project_id=project_id, task_id=task_id)
+                    q_passed = o_passed = c_passed = True
+
+                if q_passed and o_passed and c_passed:
                     # 达标不带病归档：错别字先轻量校对修正（唯一定位才自动改，
                     # 生成新版本留痕；改不了的留痕提示人工），不整章返工、
                     # 不重跑三路审查，修正后进 memory 用的是修正稿。
@@ -1689,26 +1796,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     await save()
                     _typo_note = (f"，自动校对修正 {len(typo_res['applied'])} 处错别字"
                                   if typo_res["applied"] else "")
-                    await transition("APPROVED", f"第{round_no}轮审查通过（质量 {q['llm_total']} 分，原创性低风险，合规通过{_typo_note}）")
+                    if auto_selected:
+                        await transition("APPROVED", f"返工上限自动选优通过：选 v{auto_selected['version_number']}（质量 {auto_selected['total']} 分）归档待发布"
+                                         + (f"；风险留痕：{'；'.join(auto_selected['risk_flags'])}" if auto_selected["risk_flags"] else "")
+                                         + _typo_note)
+                    else:
+                        await transition("APPROVED", f"第{round_no}轮审查通过（质量 {q['llm_total']} 分，原创性低风险，合规通过{_typo_note}）")
                     break  # 跳出审查循环 -> memory 阶段
 
-                # 未通过：判断返工轮次
-                rework_done = int(checkpoint.get("rework_count", 0))
-                if rework_done >= max_rework:
-                    checkpoint.update({"stage": "failed", "round": round_no,
-                                       "pending_issues": issues + o_issues})
-                    await save(error=f"返工 {rework_done} 轮后仍未通过审查，进入人工异常队列")
-                    await transition("FAILED", f"返工 {rework_done} 轮后仍未通过（质量分 {q['llm_total']}），进入人工异常队列")
-                    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
-                        "status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
-                    await stop_auto_continue(db, project_id,
-                                             f"第{chapter_number}章返工后仍未通过审查，自动续写停止，需人工处理")
-                    return {"failed": True, "chapter_id": chapter_id, "reviews": round_no}
-
-                checkpoint.update({"stage": "revising", "pending_issues": issues + o_issues})
-                await save()
-                await transition("REVISING", f"第{round_no}轮审查未通过（质量分 {q['llm_total']}，硬性问题 {hard_fail}，原创性 {o_passed}），进入第{rework_done + 1}轮返工")
-                # 进入下一轮 while -> revising
 
             # ---------- 5. 记忆更新 ----------
             if checkpoint.get("stage") == "memory":
