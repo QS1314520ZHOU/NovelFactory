@@ -12,6 +12,7 @@ from ..context import build_chapter_context
 from ..db import Database
 from ..deps import get_db, ok
 from ..production import ARCHIVED_STATUSES, enqueue_task
+from ..score_guard import score_guard_overview
 from ..utils import cost_match, new_id, now, page_args, paged, serialize
 from ..volumes import chapter_volume_fields, default_volumes, enrich_project, project_volumes, sync_volumes_from_plan, validate_volumes
 
@@ -241,7 +242,8 @@ async def delete_project(project_id: str, db: Database = Depends(get_db)):
                "foreshadows", "story_events", "agent_tasks", "agent_runs",
                "reviews", "originality_checks", "compliance_checks",
                "publishing_jobs", "publishing_records", "performance_metrics",
-               "topic_candidates", "chapter_splits", "task_logs"]
+               "topic_candidates", "chapter_splits", "task_logs",
+               "score_guard_events"]
     removed: dict[str, int] = {}
     for col in cascade:
         res = await db.col(col).delete_many({"project_id": project_id})
@@ -310,6 +312,15 @@ async def project_overview(project_id: str, db: Database = Depends(get_db)):
             "quarantined": await db.col("chapters").count_documents({"project_id": project_id, "status": "QUARANTINED"}),
         },
     })
+
+
+@router.get("/{project_id}/score-guard")
+async def project_score_guard(project_id: str, db: Database = Depends(get_db)):
+    """分数趋势守卫：近章总分/关键维度趋势、守卫状态、诊断与已应用策略。"""
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return ok(await score_guard_overview(db, project_id))
 
 
 @router.post("/{project_id}/auto-plan")

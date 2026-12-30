@@ -49,6 +49,72 @@
       </div>
 
 
+
+      <div class="nf-card" style="margin-bottom: 16px">
+        <div class="nf-card-title">
+          <span>分数趋势守卫</span>
+          <el-tag size="small" :type="guardTagType">{{ scoreGuard?.status_cn || '加载中' }}</el-tag>
+        </div>
+        <template v-if="guardPoints.length">
+          <div class="nf-grid-2">
+            <EChart :option="guardOption" height="260px" />
+            <div>
+              <p>
+                近{{ scoreGuard.trend.recent_window }}章均分
+                <b>{{ scoreGuard.trend.recent_avg ?? '—' }}</b>
+                <span v-if="scoreGuard.trend.prior_avg != null">
+                  ，此前均分 {{ scoreGuard.trend.prior_avg }}
+                  （{{ scoreGuard.trend.mean_drop > 0 ? '下降' : '变化' }} {{ scoreGuard.trend.mean_drop }} 分）
+                </span>
+                ；当前连降 {{ scoreGuard.trend.decline_run }} 章
+              </p>
+              <template v-if="guardEvent">
+                <p>
+                  <b>触发：</b>{{ guardEvent.triggers?.map((t: any) => t.label).join('；') }}
+                  （策略等级 {{ guardEvent.level }}）
+                </p>
+                <p><b>诊断结论：</b>{{ guardEvent.diagnosis?.conclusion }}</p>
+                <p>
+                  <b>已应用策略：</b>{{ guardEvent.strategy?.actions?.map((a: any) => a.label).join('、') }}
+                </p>
+                <p>
+                  <b>应用章节：</b>{{ guardEvent.strategy?.applied_chapters?.length
+                    ? guardEvent.strategy.applied_chapters.map((n: number) => `第${n}章`).join('、')
+                    : '下一章生产时自动应用' }}
+                  <span v-if="guardEvent.strategy?.anchor">
+                    ；风格锚点第{{ guardEvent.strategy.anchor.chapter_number }}章
+                    （{{ guardEvent.strategy.anchor.total }} 分）
+                  </span>
+                </p>
+                <p>
+                  <b>观察结果：</b>{{ guardObservationText }}
+                </p>
+              </template>
+              <p v-else class="text-muted">
+                未触发守卫。连续{{ scoreGuard.settings?.decline_chapters }}章下降、或近
+                {{ scoreGuard.settings?.mean_window }}章均分下降
+                {{ scoreGuard.settings?.mean_drop_threshold }}分时自动诊断并切换策略。
+              </p>
+            </div>
+          </div>
+          <el-table v-if="guardEvent?.diagnosis?.causes?.length"
+                    :data="guardEvent.diagnosis.causes" size="small" style="margin-top: 8px">
+            <el-table-column label="可能原因" width="150" prop="label" />
+            <el-table-column label="判断" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.level === '主要可能' ? 'danger' : row.level === '可能' ? 'warning' : 'info'">
+                  {{ row.level }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="证据与结论" min-width="260">
+              <template #default="{ row }">{{ row.conclusion }}</template>
+            </el-table-column>
+          </el-table>
+        </template>
+        <EmptyHint v-else text="暂无章节分数数据，归档章节后显示趋势" />
+      </div>
+
       <div v-if="hasModelSummary(project) || hasModelSummary(overview) || projectAttributions.length" class="nf-card" style="margin-bottom: 16px">
         <ModelSummary title="本项目模型构成" :source="hasModelSummary(project) ? project : overview" />
         <div v-if="projectAttributions.length" class="nf-model-badge-row" :style="hasModelSummary(project) || hasModelSummary(overview) ? 'margin-top: 10px' : ''">
@@ -310,6 +376,7 @@ import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 import ModelSummary from '../components/ModelSummary.vue'
+import EChart from '../components/EChart.vue'
 import { hasAttributionField, hasModelSummary, pickAttribution } from '../modelAttribution'
 
 const route = useRoute()
@@ -334,6 +401,7 @@ const projectId = computed(() => String(route.params.id || ''))
 const loading = ref(false)
 const project = ref<any>(null)
 const overview = ref<any>(null)
+const scoreGuard = ref<any>(null)
 
 const editVisible = ref(false)
 const saving = ref(false)
@@ -394,6 +462,46 @@ async function retryChapter(row: any) {
   }
 }
 
+
+const guardPoints = computed(() => scoreGuard.value?.trend?.points || [])
+const guardEvent = computed(() =>
+  scoreGuard.value?.active_event || scoreGuard.value?.recent_events?.[0] || null)
+const guardTagType = computed(() => {
+  const st = scoreGuard.value?.status
+  return st === 'observing' ? 'warning' : st === 'normal' ? 'success' : 'info'
+})
+const guardObservationText = computed(() => {
+  const ev = guardEvent.value
+  if (!ev) return '—'
+  const obs = ev.observation || {}
+  const chapters = (obs.chapters || [])
+    .map((c: any) => `第${c.chapter_number}章 ${c.total}分`).join('、')
+  if (ev.status === 'resolved') return `已解除（观察 ${chapters}，均分 ${obs.avg ?? '—'}）`
+  if (obs.result === 'escalated') return `未回升已升级策略，继续观察${obs.required}章`
+  return chapters ? `观察中：${chapters}（共需${obs.required}章）` : `待观察${obs.required}章`
+})
+const guardOption = computed(() => {
+  const pts = guardPoints.value
+  const dim = (key: string, name: string) => ({
+    name, type: 'line', smooth: true, symbolSize: 5,
+    data: pts.map((p: any) => p.scores?.[key] ?? null),
+  })
+  return {
+    tooltip: { trigger: 'axis' },
+    legend: { top: 0, data: ['总分', '情节推进', '阅读吸引力', '前后连贯性'] },
+    grid: { left: 40, right: 16, top: 36, bottom: 30 },
+    xAxis: { type: 'category', data: pts.map((p: any) => `第${p.chapter_number}章`) },
+    yAxis: { type: 'value', min: 50, max: 100, name: '分数' },
+    series: [
+      { name: '总分', type: 'line', smooth: true, symbolSize: 7,
+        lineStyle: { width: 3 }, data: pts.map((p: any) => p.total) },
+      dim('plot_advance', '情节推进'),
+      dim('readability', '阅读吸引力'),
+      dim('coherence', '前后连贯性'),
+    ],
+  }
+})
+
 const chapterStatusRows = computed(() =>
   Object.entries(overview.value?.chapter_status || {}).map(([status, count]) => ({ status, count })),
 )
@@ -408,12 +516,14 @@ const exportCountRows = computed(() => {
 async function loadAll() {
   loading.value = true
   try {
-    const [p, o] = await Promise.all([
+    const [p, o, g] = await Promise.all([
       get(`/api/projects/${projectId.value}`),
       get(`/api/projects/${projectId.value}/overview`),
+      get(`/api/projects/${projectId.value}/score-guard`),
     ])
     project.value = p
     overview.value = o
+    scoreGuard.value = g
     Object.assign(editForm, {
       name: p?.name || '',
       genre: p?.genre || '',
@@ -587,6 +697,7 @@ function startPoll() {
     if (!pollOn.value || !hasActiveTasks()) return
     try {
       overview.value = await get(`/api/projects/${projectId.value}/overview`, undefined, { silent: true })
+      scoreGuard.value = await get(`/api/projects/${projectId.value}/score-guard`, undefined, { silent: true })
     } catch (e) {
       /* 忽略轮询错误，拦截器已提示 */
     }

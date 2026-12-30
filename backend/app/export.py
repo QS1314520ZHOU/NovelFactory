@@ -45,6 +45,8 @@ async def export_project(db: Database, project_id: str) -> dict:
     records = await docs("publishing_records", {"project_id": project_id})
     metrics = await docs("performance_metrics", {"project_id": project_id})
     topics = await docs("topic_candidates", {"project_id": project_id})
+    guard_events = await docs("score_guard_events", {"project_id": project_id},
+                              [("created_at", 1)])
 
     def dump(path: Path, data) -> None:
         path.write_text(safe_json_dumps(serialize(data), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -68,6 +70,7 @@ async def export_project(db: Database, project_id: str) -> dict:
     dump(out_dir / "publishing.json", {"jobs": jobs, "records": records})
     dump(out_dir / "performance_metrics.json", metrics)
     dump(out_dir / "topic_candidates.json", topics)
+    dump(out_dir / "score_guard_events.json", guard_events)
 
     # Markdown：大纲 + 世界观
     outline_lines = [f"# 《{project.get('name')}》总体大纲", "",
@@ -136,7 +139,8 @@ async def export_project(db: Database, project_id: str) -> dict:
                    "character_relations": len(relations), "plot_arcs": len(arcs), "chapter_plans": len(plans_list),
                    "story_memories": len(memories), "foreshadows": len(foreshadows), "story_events": len(events),
                    "reviews": len(reviews), "originality_checks": len(originality), "compliance_checks": len(compliance),
-                   "publishing_jobs": len(jobs), "publishing_records": len(records)},
+                   "publishing_jobs": len(jobs), "publishing_records": len(records),
+                   "score_guard_events": len(guard_events)},
         "volumes": [{**v, "display_name": volume_display_name(v)} for v in volumes],
         "chapters": [{"chapter_number": c.get("chapter_number"), "title": c.get("title"), "status": c.get("status"),
                       **chapter_volume_fields(volumes, c.get("chapter_number")),

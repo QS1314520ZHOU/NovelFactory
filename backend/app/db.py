@@ -26,7 +26,7 @@ COLLECTIONS = [
     "publishing_jobs", "publishing_records", "performance_metrics", "model_configs",
     "model_usage", "system_settings", "system_logs", "task_logs", "ops_reports",
     "chapter_splits", "market_research_runs",
-    "short_stories", "short_story_versions",
+    "short_stories", "short_story_versions", "score_guard_events",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -78,6 +78,9 @@ _SETTING_RANGES = {
     "originality_internal_threshold": (0.0, 1.0),
     "originality_cross_threshold": (0.0, 1.0),
     "global_cost_limit": (0.0, 1e9), "default_temperature": (0.0, 2.0),
+    "score_guard_decline_chapters": (2, 10), "score_guard_mean_window": (2, 20),
+    "score_guard_mean_drop_threshold": (0.5, 20.0),
+    "score_guard_observation_chapters": (1, 10),
 }
 
 
@@ -239,6 +242,12 @@ class Database:
                   unique=True, name="uq_short_version_story_number")
         await idx("short_story_versions", [("story_id", ASCENDING), ("created_at", DESCENDING)],
                   name="ix_short_version_story_time")
+        # 分数趋势守卫诊断：同一触发窗口幂等（唯一键），按项目查状态
+        await idx("score_guard_events", [("project_id", ASCENDING), ("trigger_key", ASCENDING)],
+                  unique=True, name="uq_score_guard_trigger")
+        await idx("score_guard_events", [("project_id", ASCENDING), ("status", ASCENDING),
+                                         ("created_at", DESCENDING)],
+                  name="ix_score_guard_project_status")
 
     async def _settings_version(self) -> int | None:
         """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""

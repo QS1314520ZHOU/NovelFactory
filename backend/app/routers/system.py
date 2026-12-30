@@ -640,6 +640,12 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("市场研究间隔（小时） 需在 1-720 之间")
                 if k == "initial_plan_chapters" and not 0 <= iv <= 1000:
                     raise ValueError("初始计划章节数 需在 0-1000 之间")
+                if k == "score_guard_decline_chapters" and not 2 <= iv <= 10:
+                    raise ValueError("守卫连降章数 需在 2-10 之间")
+                if k == "score_guard_mean_window" and not 2 <= iv <= 20:
+                    raise ValueError("守卫均分窗口 需在 2-20 之间")
+                if k == "score_guard_observation_chapters" and not 1 <= iv <= 10:
+                    raise ValueError("守卫观察章数 需在 1-10 之间")
                 out[k] = iv
             elif isinstance(default, float):
                 if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -658,6 +664,8 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("严重超量拆章倍率 需在 1.2-3.0 之间")
                 if k == "default_temperature" and fv > 2:
                     raise ValueError("默认温度 需在 0-2 之间")
+                if k == "score_guard_mean_drop_threshold" and not 0.5 <= fv <= 20:
+                    raise ValueError("守卫均分下降阈值 需在 0.5-20 之间")
                 out[k] = fv
             elif isinstance(default, list):
                 if not isinstance(v, list) or len(v) > 20:

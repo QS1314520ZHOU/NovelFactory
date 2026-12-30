@@ -253,6 +253,8 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
     本章计划与人物当前状态是保底段：先按各自预算截断、最后拼装，
     人物/事实再多也不会把计划挤掉（旧实现整体截尾，计划排最后先被截）。
     profile="slim" 用于合规/原创审查：只带作品、规则要点、人物状态摘要与计划要点。
+    profile="production" 用于场景/主笔/返工：分数趋势守卫激活时压缩上下文
+    只留关键事实并注入守卫指令；审查/记忆走 full 不受守卫压缩影响。
     """
     b = ctx.get("bible") or {}
     plan = ctx.get("chapter_plan") or {}
@@ -277,9 +279,19 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
                "characters": 2000, "relations": 300, "foreshadows": 500,
                "key_facts": 700, "facts": 500, "summaries": 400,
                "events": 400, "arcs": 300, "unresolved": 300,
-               "volumes": 400, "prev_tail": 700, "plan": 1600}
+               "volumes": 400, "prev_tail": 700, "plan": 1600,
+               "score_guard": 1900}
+    guard = ctx.get("score_guard") if profile == "production" else None
+    guard_level = int((guard or {}).get("level") or 0)
+    if guard:
+        # 守卫压缩：总预算收紧，计划与守卫指令保底，普通事实段整段去掉
+        max_chars = min(max_chars, {1: 7500, 2: 6500}.get(guard_level, 5500))
     scale = max_chars / 9000 if max_chars != 9000 else 1.0
     budgets = {k: max(120, int(v * scale)) for k, v in budgets.items()}
+    if guard:
+        budgets.update({"plan": 1700, "score_guard": 1900, "characters": 1500,
+                        "key_facts": 600, "prev_tail": 450, "world": 500,
+                        "outline": 300})
 
     sections: dict[str, str] = {}
     sections["head"] = f"【作品】{ctx.get('project_name')}（第{ctx.get('chapter_number')}章）"
@@ -302,6 +314,8 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
         dead = bool(_re3.search(r"死亡|已死|阵亡|身亡",
                                 f"{c.get('condition', '')} {c.get('state_summary', '')}"))
         full = c.get("in_current_plan") or dead or c.get("role") == "主角"
+        if guard_level >= 2 and not full:
+            continue  # 守卫升级压缩：非本章人物不进生产提示
         if full:
             extra = []
             if c.get("age"):
@@ -329,33 +343,40 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
                 f"- {c['name']}（{c.get('role', '')}）：状态={c.get('condition', '')}；"
                 f"位置={c.get('location', '')}；身份={c.get('identity', '')}")
     sections["characters"] = "\n".join(char_lines)
-    if ctx.get("relations"):
+    if ctx.get("relations") and guard_level < 2:
         sections["relations"] = "【人物关系】" + "；".join(
             f"{r['from']}-{r['to']}:{r['relation']}" for r in ctx["relations"])
     if ctx.get("foreshadows"):
+        _fs = ctx["foreshadows"]
+        if guard:
+            _due = [f for f in _fs if f.get("overdue")
+                    or (isinstance(f.get("age_chapters"), int) and f["age_chapters"] >= 20)]
+            _fs = (_due or _fs)[:6]
         sections["foreshadows"] = "【未回收伏笔（最旧+最新）】" + "；".join(
             f"{f['title']}（{f['status']}，第{f['planted_chapter']}章埋下"
             + (f"，已超期 {f.get('age_chapters')} 章未回收，请尽快回收或推进"
                if f.get("overdue") else "") + "）"
-            for f in ctx["foreshadows"][:12])
+            for f in _fs[:12])
     if ctx.get("key_facts"):
+        _kf = ctx["key_facts"][-8:] if guard_level >= 2 else \
+            ctx["key_facts"][-12:] if guard else ctx["key_facts"][-20:]
         sections["key_facts"] = "【关键事实（常驻）】" + "；".join(
-            str(f) for f in ctx["key_facts"][-20:])
-    if ctx.get("facts"):
+            str(f) for f in _kf)
+    if ctx.get("facts") and not guard:
         sections["facts"] = "【已发生事实】" + "；".join(
             str(f) for f in ctx["facts"][-25:])
     if ctx.get("unresolved_conflicts"):
         sections["unresolved"] = "【未解决冲突】" + "；".join(
             str(u) for u in ctx["unresolved_conflicts"][-10:])
-    if ctx.get("arcs"):
+    if ctx.get("arcs") and guard_level < 2:
         sections["arcs"] = "【剧情弧】" + "；".join(
             f"{a.get('title')}（{a.get('arc_type')}，进度{a.get('progress')}，{a.get('status')}）：{a.get('description') or ''}"
             for a in ctx["arcs"][:6])
-    if ctx.get("recent_events"):
+    if ctx.get("recent_events") and not guard:
         sections["events"] = "【近期事件】" + "；".join(
             f"第{e.get('chapter_number')}章：{e.get('event')}"
             for e in ctx["recent_events"][-10:])
-    if ctx.get("volume_summaries"):
+    if ctx.get("volume_summaries") and guard_level < 2:
         sections["volumes"] = "【卷摘要】" + "；".join(
             f"第{v.get('number')}卷《{v.get('title')}》：{v.get('summary')}"
             for v in ctx["volume_summaries"][-4:])
@@ -375,11 +396,15 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
             plan_lines.append("关键事件：" + "；".join(str(e) for e in plan["key_events"][:8]))
         if plan.get("ending_hook"):
             plan_lines.append(f"结尾钩子：{plan['ending_hook']}")
+        if plan.get("score_guard_notes"):
+            plan_lines.append("守卫要求：见上方分数趋势守卫策略，本章计划按此强化冲突与钩子。")
         sections["plan"] = "【本章计划】\n" + "\n".join(plan_lines)
+    if guard and guard.get("directive"):
+        sections["score_guard"] = str(guard["directive"])
 
     order = ["head", "style", "outline", "world", "characters", "relations",
              "arcs", "foreshadows", "key_facts", "unresolved", "volumes",
-             "facts", "events", "summaries", "prev_tail", "plan"]
+             "facts", "events", "summaries", "prev_tail", "score_guard", "plan"]
     clipped = {}
     for k in order:
         if not sections.get(k):
@@ -391,9 +416,10 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
             clipped[k] = _clip(sections[k], budgets[k])
     text = "\n".join(clipped[k] for k in order if k in clipped)
     if len(text) > max_chars:
-        plan_text = clipped.get("plan", "")
-        head_text = "\n".join(clipped[k] for k in order if k != "plan" and k in clipped)
-        text = _clip(head_text, max(0, max_chars - len(plan_text) - 1))
-        if plan_text:
-            text = text + "\n" + plan_text
+        keep = [k for k in ("score_guard", "plan") if clipped.get(k)]
+        keep_text = "\n".join(clipped[k] for k in keep)
+        head_text = "\n".join(clipped[k] for k in order if k not in keep and k in clipped)
+        text = _clip(head_text, max(0, max_chars - len(keep_text) - 1))
+        if keep_text:
+            text = text + "\n" + keep_text
     return text

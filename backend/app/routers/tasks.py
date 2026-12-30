@@ -187,6 +187,8 @@ async def retry_task(task_id: str, db: Database = Depends(get_db)):
                             detail="任务仍在执行中（租约有效），不能重试以免重复执行；请先暂停并等待检查点")
     ok_transition = await db.transition_task(t, "PENDING", "人工重试任务（保留检查点）", extra_set={
         "paused": False, "attempts": 0, "cancel_requested": False, "error": None,
+        # 重试开新调用预算窗口（历史用量保留），从断点续不从头烧
+        "call_budget_started_at": now(),
         "locked_by": None, "execution_token": None, "lease_expires_at": None,
         "finished_at": None},
         expect={"status": t["status"], "locked_by": t.get("locked_by")})

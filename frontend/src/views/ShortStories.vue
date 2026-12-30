@@ -529,7 +529,7 @@
                     {{ pkg.actual_words != null ? fmtNum(pkg.actual_words) + '字' : '—' }}
                   </el-descriptions-item>
                   <el-descriptions-item label="投稿档位">
-                    {{ labelOf(WORD_TIER_LABELS, pkg.tier || pkg.word_tier || detail.word_tier || detail.target_tier) }}
+                    {{ tierBadge(detail).text }}
                   </el-descriptions-item>
                   <el-descriptions-item label="简介" :span="descColumn">
                     {{ pkg.synopsis || detail.synopsis || '暂无数据' }}
@@ -759,28 +759,22 @@ function isActive(s: any): boolean {
   return ACTIVE_STATUSES.includes(String(s || ''))
 }
 
-/** 档位徽标：优先后端 word_tier，缺失时按实际字数推导（防御式渲染） */
+/** 档位徽标：以目标档为准，实际超档单独标「超档」，不改成另一档标签 */
 function tierBadge(row: any): { text: string; type: 'success' | 'warning' | 'danger' | 'info' | 'primary' } {
   const wt = row?.word_tier
-  if (wt && WORD_TIER_LABELS[String(wt)] && String(wt) !== 'unknown') {
-    const key = String(wt)
-    const type = key === 'ultra_short' || key === 'mid_short' || key === 'in_range' || key === 'in_tier'
-      ? 'success'
-      : key === 'too_short' || key === 'below_min' || key === 'under_min' || key === 'over_limit' || key === 'too_long' || key === 'above_max'
-        ? 'danger'
-        : 'warning'
-    return { text: labelOf(WORD_TIER_LABELS, key), type }
-  }
+  const targetLabel = labelOf(WORD_TIER_LABELS, row?.target_tier)
   const words = Number(row?.actual_words)
   if (!row?.actual_words || isNaN(words)) {
-    return { text: `目标${labelOf(WORD_TIER_LABELS, row?.target_tier)}`, type: 'info' }
+    return { text: `目标${targetLabel}`, type: 'info' }
   }
-  if (words < 6000) return { text: '字数不足', type: 'danger' }
-  if (words < 8000) return { text: '未达超短下限', type: 'warning' }
-  if (words <= 24900) return { text: '超短', type: 'success' }
-  if (words < 25000) return { text: '超出超短上限', type: 'warning' }
-  if (words <= 80000) return { text: '中短', type: 'success' }
-  return { text: '超出中短上限', type: 'danger' }
+  const overTier = wt && typeof wt === 'object'
+    ? Boolean(wt.over_tier)
+    : Boolean(TIERS[String(row?.target_tier || '')] && words > TIERS[String(row.target_tier)].max)
+  if (overTier) return { text: `${targetLabel}·超档`, type: 'danger' }
+  if (words < 6000) return { text: `${targetLabel}·字数不足`, type: 'danger' }
+  const range = TIERS[String(row?.target_tier || '')]
+  if (range && words < range.min) return { text: `${targetLabel}·未达下限`, type: 'warning' }
+  return { text: targetLabel, type: 'success' }
 }
 
 function wordsWarning(row: any): string {

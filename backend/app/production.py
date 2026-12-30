@@ -13,6 +13,7 @@ from .agents import (compliance_review_agent, memory_agent, originality_review_a
 from .context import build_chapter_context
 from .db import Database, DuplicateKeyError
 from .llm import LLMError
+from .score_guard import evaluate_score_guard, prepare_score_guard_for_chapter
 from .checks import normalize_risk
 from .utils import chapter_heading, count_cjk_words, iso, new_id, normalize_paragraphs, now, shingle_hashes, task_type_cn, write_text_lf
 from .volumes import adjust_volumes_for_split, project_volumes
@@ -608,18 +609,30 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
             "critical": critical, "evidenced_major_count": evidenced_majors}
 
 
-def select_best_candidate(candidates: list[dict]) -> dict | None:
+def select_best_candidate(candidates: list[dict],
+                          guard_aware: bool = False) -> dict | None:
     """返工上限自动选优排序：critical 数最少、连续性 major 最少优先，
     其次多指标选优分（selection_score，短故事合成开篇/冲突/反转/结局/
     注水；长篇无此字段时回退质量总分），再其次质量分、版本最新。
-    Qin 定版：低分/critical 也不停人工（短故事另有投稿质量淘汰线）。"""
+    Qin 定版：低分/critical 也不停人工（短故事另有投稿质量淘汰线）。
+    guard_aware（分数趋势守卫激活）：选优分兼顾阅读吸引力/情节推进，
+    防返工为过审把吸引力越改越差。"""
     if not candidates:
         return None
 
     def _sel(c):
         v = c.get("selection_score")
-        return float(v) if isinstance(v, (int, float)) \
-            and not isinstance(v, bool) else float(c.get("total") or 0)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        total = float(c.get("total") or 0)
+        if guard_aware:
+            scores = c.get("scores") or {}
+            def _dim(k):
+                x = scores.get(k)
+                return float(x) if isinstance(x, (int, float)) \
+                    and not isinstance(x, bool) else total
+            return total + 0.3 * _dim("readability") + 0.2 * _dim("plot_advance")
+        return total
 
     return sorted(candidates, key=lambda c: (
         int(c.get("critical_count") or 0),
@@ -1166,6 +1179,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                   execution_token=token)
 
     async def finish_auto_continue():
+        # 章节定稿后先评估分数趋势守卫（触发诊断/观察解除/升级），
+        # 再排自动续写，下一章生产时自动应用策略；守卫失败不拖垮章节。
+        try:
+            await evaluate_score_guard(db, project_id,
+                                       upto_chapter=chapter_number,
+                                       task_id=task_id)
+        except Exception:
+            logger.exception("score guard evaluation failed")
         # 先落 pending 再尝试排队；排队失败不拖垮已完成章节，worker 补触发
         try:
             await mark_auto_continue_pending(db, project_id, chapter_number,
@@ -1247,16 +1268,33 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 {"_id": chapter_id, "status": "FAILED"},
                 {"$set": {"status": "REVIEWING", "updated_at": now()}})
 
+    async def apply_score_guard(ctx: dict) -> dict:
+        """生产前应用分数趋势守卫策略到上下文（幂等留痕，失败不阻断生产）。"""
+        try:
+            guard = await prepare_score_guard_for_chapter(
+                db, project_id, chapter_number, task_id=task_id)
+        except Exception:
+            logger.exception("score guard prepare failed")
+            guard = None
+        if guard:
+            ctx["score_guard"] = guard
+            checkpoint["score_guard"] = {
+                "event_id": guard["event_id"], "level": guard["level"],
+                "backup_model_id": guard.get("backup_model_id")}
+        return ctx
+
     try:
         while True:
             await check_point()
             stage = checkpoint.get("stage", "start")
-            ctx = await build_chapter_context(db, project_id, chapter_number)
+            ctx = await apply_score_guard(
+                await build_chapter_context(db, project_id, chapter_number))
 
             # ---------- 1. 获取上下文 + 确保章节计划 ----------
             if stage in ("start", "context"):
                 await _ensure_chapter_plan(db, project, chapter_number, task_id)
-                ctx = await build_chapter_context(db, project_id, chapter_number)
+                ctx = await apply_score_guard(
+                    await build_chapter_context(db, project_id, chapter_number))
                 if not ctx.get("chapter_plan"):
                     raise LLMError("无法获取本章剧情计划")
                 checkpoint["stage"] = "scene_plan"
@@ -1295,7 +1333,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     draft = {"title": ver.get("title", ""), "content": ver.get("content", "")}
                     ver_no = int(ver.get("version_number") or 1)
                 else:
-                    draft = await writer_agent(db, ctx, scene_plan, task_id)
+                    draft = await writer_agent(
+                        db, ctx, scene_plan, task_id,
+                        model_id=(ctx.get("score_guard") or {}).get("backup_model_id"))
                     ver = await _add_version(db, chapter_id, project_id, chapter_number, 1,
                                              draft["title"], draft["content"], "draft", task_id,
                                              {"model_attribution": draft.get("model_attribution"),
@@ -1468,7 +1508,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     task_id, save_callback=save, fencing=_expect())
                 if split_res.get("action") == "split":
                     await save()
-                    ctx = await build_chapter_context(db, project_id, chapter_number)
+                    ctx = await apply_score_guard(
+                        await build_chapter_context(db, project_id, chapter_number))
                 text = checkpoint["current_content"]
                 title = checkpoint["current_title"]
                 ver_no = int(checkpoint.get("current_version_number", 1))
@@ -1803,8 +1844,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                   if c.get("version_number") == _base_ver), None)
                     _base_total = float((_base or {}).get("total") or 0)
                     _cur_total = float(q.get("llm_total") or 0)
+                    _base_read = float((_base or {}).get("scores", {}).get("readability") or 0) \
+                        if _base else 0
+                    _cur_read = float((q.get("scores") or {}).get("readability") or 0)
+                    _guard_blocks_polish = bool(checkpoint.get("score_guard")) \
+                        and _base_read and _cur_read < _base_read
                     if (q_passed and o_passed and c_passed and _base is not None
-                            and _cur_total > _base_total):
+                            and _cur_total > _base_total
+                            and not _guard_blocks_polish):
                         checkpoint["soft_polish_result"] = {
                             "adopted": True, "base_version": _base_ver,
                             "base_total": _base_total, "chosen_version": ver_no,
@@ -1873,7 +1920,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         continue
                     # 返工上限耗尽：自动选优通过归档待发布，不停等人工
                     # （Qin 定版全程自动；合规风险醒目留痕见下）
-                    best = select_best_candidate(_cands)
+                    best = select_best_candidate(
+                        _cands, guard_aware=bool(checkpoint.get("score_guard")))
                     _bver = await db.col("chapter_versions").find_one(
                         {"chapter_id": chapter_id,
                          "version_number": best["version_number"]})

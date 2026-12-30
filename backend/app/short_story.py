@@ -118,14 +118,30 @@ def word_tier(actual_words: int, target_tier: str | None = None,
         tier, label, incentive, rng = "over_limit", "超过中短上限", None, None
         warnings.append("实际字数超过中短上限80000字，投稿前请压缩或改走长篇")
     matches = None
+    over_tier = under_tier = False
     if target_tier in TARGET_TIERS:
         matches = incentive == target_tier
-        if not matches and actual >= SIGNING_MIN_WORDS:
+        lo_t, hi_t = TIER_RANGES[target_tier]
+        over_tier = actual > hi_t
+        under_tier = 0 < actual < lo_t
+        if over_tier:
+            warnings.append(
+                f"目标档位为{TIER_LABELS[target_tier]}，实际 {actual} 字已超档"
+                f"（{TIER_LABELS[target_tier]}上限 {hi_t} 字），投稿前须压缩到档位内；"
+                "档位按首次投稿字数定，标签仍以目标档为准")
+        elif not matches and actual >= SIGNING_MIN_WORDS:
             warnings.append(
                 f"目标档位为{TIER_LABELS[target_tier]}，实际字数落入「{label}」，"
                 "与目标不一致；档位按首次投稿字数定，投稿前确认字数")
+    # 展示标签以目标档为准；实际超档单独标「超档」，不改成另一档标签
+    target_label = TIER_LABELS.get(target_tier) if target_tier in TARGET_TIERS else None
+    display_label = target_label or label
+    badge_label = f"{display_label}·超档" if over_tier else display_label
     return {
         "actual_words": actual, "tier": tier, "label": label,
+        "actual_label": label, "target_label": target_label,
+        "display_label": display_label, "badge_label": badge_label,
+        "over_tier": over_tier, "under_tier": under_tier,
         "incentive_tier": incentive,
         "can_submit": actual >= SIGNING_MIN_WORDS,
         "can_sign": actual >= SIGNING_MIN_WORDS,
@@ -145,6 +161,112 @@ def validate_target(target_tier: str, target_words: int) -> None:
         raise ValueError(
             f"{TIER_LABELS[target_tier]}目标字数须在 {lo}-{hi} 之间，"
             f"当前 {target_words}")
+
+
+# ==================== 字数硬预算 ====================
+# 分段目标±15% 为硬预算：超段先压缩重写该段、仍超则段落边界截断；
+# 全篇硬上限 = min(目标×1.15, 目标档上限)，累计达上限停生成后续段收束，
+# 不允许目标12000写到5万字再靠返工整篇重写越写越长。
+SEGMENT_TOLERANCE_RATIO = 1.15
+TOTAL_TOLERANCE_RATIO = 1.15
+
+
+def hard_word_cap(target_words: int, target_tier: str | None = None) -> int:
+    cap = int(round(int(target_words) * TOTAL_TOLERANCE_RATIO))
+    if target_tier in TIER_RANGES:
+        cap = min(cap, TIER_RANGES[target_tier][1])
+    return max(int(target_words), cap)
+
+
+def segment_hard_max(segment_target: int) -> int:
+    return max(300, int(round(int(segment_target) * SEGMENT_TOLERANCE_RATIO)))
+
+
+def over_tier_issue(actual_words: int, target_words: int,
+                    target_tier: str | None = None) -> dict | None:
+    """超档确定性 major（审查前拦截）：实际超过全篇硬上限即超档。"""
+    cap = hard_word_cap(target_words, target_tier)
+    if int(actual_words) <= cap:
+        return None
+    tier_label = TIER_LABELS.get(target_tier or "", "")
+    return {
+        "type": "超档", "category": "short_story", "severity": "major",
+        "evidence": f"实际 {int(actual_words)} 字，超过目标{target_words}字"
+                    f"{'（' + tier_label + '）' if tier_label else ''}"
+                    f"硬上限 {cap} 字",
+        "location": "全篇", "evidence_verified": True,
+        "source": "deterministic",
+        "suggestion": "先按段压缩到档位内再审查，不要整篇重写超长稿"}
+
+
+def truncate_to_word_budget(text: str, max_words: int) -> tuple[str, bool]:
+    """段落边界截断到字数预算内（末段超长时句界截断），保证不超预算。"""
+    body = normalize_paragraphs(text or "")
+    if count_cjk_words(body) <= max_words:
+        return body, False
+    paras = [p for p in body.split("\n\n") if p.strip()]
+    kept: list[str] = []
+    total = 0
+    for para in paras:
+        w = count_cjk_words(para)
+        if total + w <= max_words:
+            kept.append(para)
+            total += w
+            continue
+        remain = max_words - total
+        if remain >= 120:
+            # 句界截断本段，保留收束句号
+            sentences = re.split(r"(?<=[。！？…])", para)
+            buf = ""
+            for sent in sentences:
+                if count_cjk_words(buf + sent) > remain:
+                    break
+                buf += sent
+            if count_cjk_words(buf) >= 80:
+                kept.append(buf.rstrip("，、；：") )
+        break
+    out = normalize_paragraphs("\n\n".join(kept)) if kept else ""
+    if not out:
+        # 单段无句界兜底：按字数硬切并补句号
+        out = body[:max_words].rstrip("，、；：") + "。"
+    if out and out[-1] not in "。！？…」”":
+        out = out.rstrip("，、；：") + "。"
+    return out, True
+
+
+def review_chunk_count(text_words: int) -> int:
+    """审查分片数随字数控制：每路最多3片，避免超长稿分片烧调用预算。"""
+    approx_chars = int(text_words * 1.1)
+    return max(1, min(3, -(-approx_chars // 16000)))
+
+
+def estimate_call_budget(target_words: int, target_tier: str | None,
+                         max_rework: int, call_limit: int) -> dict:
+    """生成前调用预算预估：大纲1+分段5+每轮审查3路×分片+返工5段。
+
+    预计超过单任务调用上限时先自动调低返工轮次；调到0轮仍超则
+    feasible=False，调用方明确提示调高上限，不烧到上限才失败。
+    """
+    chunks = review_chunk_count(hard_word_cap(target_words, target_tier))
+    review_calls = 3 * chunks
+    base = 1 + 5  # 大纲 + 五段生成
+    def total(rework: int) -> int:
+        return base + (rework + 1) * review_calls + rework * 5
+    effective = max(0, int(max_rework))
+    adjusted = False
+    if call_limit > 0:
+        while effective > 0 and total(effective) > call_limit:
+            effective -= 1
+            adjusted = True
+    est = total(effective)
+    return {
+        "estimated_calls": est, "call_limit": int(call_limit or 0),
+        "review_chunks_per_leg": chunks, "review_calls_per_round": review_calls,
+        "requested_rework_rounds": int(max_rework),
+        "effective_rework_rounds": effective, "adjusted": adjusted,
+        "feasible": call_limit <= 0 or est <= call_limit,
+        "hard_word_cap": hard_word_cap(target_words, target_tier),
+    }
 
 
 # ==================== 五段式大纲归一化 ====================
@@ -439,7 +561,9 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
         "actual_words": actual,
         "target_tier": story.get("target_tier"),
         "target_words": story.get("target_words"),
-        "tier": wt, "tier_key": wt["tier"], "word_tier": wt,
+        # tier_key 以目标档为准（实际落入档位另记 actual_tier_key）
+        "tier": wt, "tier_key": story.get("target_tier") or wt["tier"],
+        "actual_tier_key": wt["tier"], "word_tier": wt,
         "status": story.get("status"),
         "submission_status": story.get("submission_status") or "not_submitted",
         "copy_text": format_publish_text(story.get("title") or "", body)
@@ -1015,18 +1139,23 @@ async def outline_agent(db: Database, story: dict, task_id: str | None) -> dict:
 async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
                               system: str, user: str, story_id: str,
                               task_id: str | None, target_words: int,
-                              temperature: float = 0.9) -> tuple[str, dict]:
-    """分段纯文本调用：截断/字数不足续写拼接（复用 _call_plain_chapter 思路，
-    ctx 适配为 story id）。最多续写3次，续写失败保留已有段落交审查判定。"""
+                              temperature: float = 0.9,
+                              segment_index: int | None = None) -> tuple[str, dict]:
+    """分段纯文本调用（字数硬预算）：输出上限按段目标缩放，截断/不足才续写；
+    超段硬上限（目标×1.15）先压缩重写该段一次，仍超则段落边界截断，
+    绝不把超写段落原样拼进全篇。"""
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
     content, res = "", {}
     calls: list[dict] = []
+    hard_max = segment_hard_max(target_words)
+    # 输出上限随段目标缩放：1200字段不给8192 token 任其写到6000字
+    seg_max_tokens = min(8192, max(1200, int(hard_max * 2.0)))
     for attempt in range(2):
         res = await call_llm(db, task_type=task_type, agent="writer",
                              messages=messages, project_id=story_id,
                              task_id=task_id, temperature=temperature,
-                             max_tokens=8192)
+                             max_tokens=seg_max_tokens)
         calls.append(res)
         try:
             _t, content = parse_plain_chapter(res["content"], "",
@@ -1046,9 +1175,9 @@ async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
     while continuations < 3:
         words = count_cjk_words(content)
         truncated = res.get("finish_reason") == "length"
+        if words >= hard_max:
+            break  # 已达硬上限，不再续写
         if words >= min_words and not (truncated and words < target_words):
-            break
-        if words >= int(target_words * 1.15):
             break
         continuations += 1
         cont = [
@@ -1064,7 +1193,7 @@ async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
             res = await call_llm(db, task_type=task_type, agent="writer",
                                  messages=cont, project_id=story_id,
                                  task_id=task_id, temperature=temperature,
-                                 max_tokens=8192)
+                                 max_tokens=seg_max_tokens)
             calls.append(res)
             _t, more = parse_plain_chapter(res["content"], "",
                                            allow_title=False)
@@ -1074,6 +1203,32 @@ async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
         if not more:
             break
         content = content.rstrip() + "\n\n" + more
+    if count_cjk_words(content) > hard_max:
+        # 超段：只压缩重写该段（不整篇重写），失败/仍超则确定性截断
+        seg_label = (f"第{segment_index + 1}段/共5段，"
+                     if segment_index is not None else "")
+        compress_user = (
+            f"【本段】{seg_label}本段目标字数：{target_words}字，"
+            f"硬上限{hard_max}字。当前段落{count_cjk_words(content)}字已超预算，"
+            "请压缩重写本段：保留关键情节、冲突、反转与结尾衔接，"
+            "删重复描写与注水，输出压缩后的本段完整正文纯文本，"
+            f"严格控制在{target_words}字左右、不得超过{hard_max}字，"
+            "不要标题、不要解释。\n【当前段落】\n" + content[:20000])
+        try:
+            res = await call_llm(
+                db, task_type=task_type, agent="writer",
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": compress_user}],
+                project_id=story_id, task_id=task_id,
+                temperature=0.7, max_tokens=seg_max_tokens)
+            calls.append(res)
+            _t, compressed = parse_plain_chapter(res["content"], "",
+                                                 allow_title=False)
+            if compressed and count_cjk_words(compressed) < count_cjk_words(content):
+                content = compressed
+        except Exception:
+            pass  # 压缩失败走确定性截断，不烧更多调用
+    content, _truncated = truncate_to_word_budget(content, hard_max)
     attribution = merge_attributions(
         [attribution_from_result(c, agent="writer", task_type=task_type,
                                  stage=marker) for c in calls],
@@ -1091,15 +1246,18 @@ def _segment_system(marker: str, role: str) -> str:
 
 async def segment_agent(db: Database, story: dict, outline: list[dict],
                         setting_card: dict, index: int, prev_tail: str,
-                        task_id: str | None) -> tuple[str, dict]:
+                        task_id: str | None,
+                        target_override: int | None = None) -> tuple[str, dict]:
     seg = outline[index]
+    seg_target = int(target_override or seg["target_words"])
     system = _segment_system("short_story_segment", "主笔 Agent")
     user = (
         _story_brief(story)
         + f"\n【设定卡】{safe_json_dumps(setting_card, ensure_ascii=False)[:1800]}"
         + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2500]}"
         + f"\n【本段】第{index + 1}段/共5段（{seg['name']}），"
-          f"本段目标字数：{seg['target_words']}字。职责：{SEGMENT_GUIDES[index]}。"
+          f"本段目标字数：{seg_target}字，硬上限{segment_hard_max(seg_target)}字"
+          f"（超限将压缩/截断本段）。职责：{SEGMENT_GUIDES[index]}。"
           f"本段概要：{seg.get('summary') or ''}"
           + (f"；钩子：{seg['hook']}" if seg.get("hook") else "")
           + (f"；解锁点（必须写进本段并让处境实质变化）：{seg['unlock_point']}"
@@ -1107,11 +1265,12 @@ async def segment_agent(db: Database, story: dict, outline: list[dict],
           + (f"；反转：{seg['reversal']}" if seg.get("reversal") else "")
         + (f"\n【上一段结尾（自然衔接，不要重复）】\n{prev_tail[-800:]}"
            if prev_tail else "\n【开篇】第一段直接进入核心困境，不要背景铺陈。")
-        + f"\n请写第{index + 1}段完整正文，约{seg['target_words']}字。")
+        + f"\n请写第{index + 1}段完整正文，约{seg_target}字，"
+          f"不得超过{segment_hard_max(seg_target)}字。")
     content, attribution = await _call_plain_segment(
         db, marker="short_story_segment", task_type="chapter_draft",
         system=system, user=user, story_id=story["_id"], task_id=task_id,
-        target_words=int(seg["target_words"]))
+        target_words=seg_target, segment_index=index)
     await log_agent_run(db, project_id=story["_id"], task_id=task_id,
                         agent="writer", status="success",
                         input_summary=f"短故事第{index + 1}段（{seg['name']}）正文",
@@ -1127,7 +1286,9 @@ async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
                                issues: list[dict], round_no: int,
                                prev_tail: str, task_id: str | None) -> tuple[str, dict]:
     seg = outline[index] if index < len(outline) else {}
-    target = max(300, count_cjk_words(segment_text))
+    # 返工目标以大纲段字数为准：超长稿先压缩回档位，绝不按当前字数保持篇幅
+    target = max(300, int(seg.get("target_words") or 0)
+                 or count_cjk_words(segment_text))
     compact = [{"no": i + 1, "type": it.get("type"),
                 "category": it.get("category"), "severity": it.get("severity"),
                 "evidence": it.get("evidence"), "location": it.get("location"),
@@ -1139,18 +1300,23 @@ async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
         + f"\n【设定卡】{safe_json_dumps(setting_card, ensure_ascii=False)[:1500]}"
         + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2000]}"
         + f"\n【本段】第{index + 1}段/共5段（{seg.get('name') or ''}），"
-          f"本段目标字数：{target}字（保持篇幅±15%）。"
+          f"本段目标字数：{target}字，硬上限{segment_hard_max(target)}字"
+          f"（当前{count_cjk_words(segment_text)}字，超限必须压缩删注水）。"
         + (f"\n【上一段结尾（衔接参考）】\n{prev_tail[-600:]}" if prev_tail else "")
-        + f"\n【本段当前正文】\n{segment_text}"
+        + "\n【本段当前正文】\n"
+        + (segment_text if len(segment_text) <= 9000
+           else segment_text[:4000] + "\n……（中段省略，压缩时保留关键情节）……\n"
+           + segment_text[-4000:])
         + f"\n【审稿意见（第{round_no}轮返工，共{len(compact)}条，"
           "与本段相关者须逐条关闭；开篇钩子/前30%解锁/结尾反转/注水问题优先）】\n"
         + safe_json_dumps(compact, ensure_ascii=False)[:6000]
         + f"\n请输出修订后的第{index + 1}段完整正文（不要只给片段），"
+          f"严格控制在{target}字左右、不得超过{segment_hard_max(target)}字，"
           "从第一句完整写起，不得从残句开始。")
     content, attribution = await _call_plain_segment(
         db, marker="short_story_revise", task_type="chapter_revise",
         system=system, user=user, story_id=story["_id"], task_id=task_id,
-        target_words=target, temperature=0.85)
+        target_words=target, temperature=0.85, segment_index=index)
     await log_agent_run(db, project_id=story["_id"], task_id=task_id,
                         agent="writer", status="success",
                         input_summary=f"短故事第{round_no}轮返工第{index + 1}段",
@@ -1169,8 +1335,12 @@ def _review_context(story: dict, outline: list[dict],
             + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2000]}")
 
 
-def _chunks(text: str, size: int = 16000) -> list[str]:
+def _chunks(text: str, size: int | None = None) -> list[str]:
     from .agents import _text_chunks
+    if size is None:
+        # 分片数随字数控制（每路最多3片）：超长稿先压缩拦截，
+        # 审查不再按16000字一片无限分片烧调用预算
+        size = max(16000, -(-len(text or "") // 3))
     return _text_chunks(text, size)
 
 
@@ -1649,11 +1819,31 @@ async def produce_short_story(db: Database, task: dict) -> dict:
 
     max_rework = int(task.get("max_rework")
                      or settings.get("max_rework_rounds", 3))
-    # 短故事投稿线90（short_story_pass_score），不用长篇85口径
     pass_score = float(settings.get("short_story_pass_score",
                                     SHORT_STORY_PASS_SCORE))
     target_words = int(story["target_words"])
-    await set_story(active_task_id=task_id, error=None)
+    # 调用预算预估（生成前校验）：预计超单任务调用上限先调低返工轮次，
+    # 调到0轮仍超则明确提示调高上限，不烧到上限才失败。
+    call_budget = estimate_call_budget(
+        target_words, story.get("target_tier"), max_rework,
+        int(settings.get("max_llm_calls_per_task") or 0))
+    checkpoint["call_budget"] = call_budget
+    if not call_budget["feasible"]:
+        raise LLMError(
+            f"预计本篇至少需要 {call_budget['estimated_calls']} 次模型调用，"
+            f"超过单任务模型调用上限 {call_budget['call_limit']} 次；"
+            "请在系统配置调高「单任务模型调用上限」后重新生成"
+            "（已生成进度保留，不会从头重烧）")
+    if call_budget["adjusted"]:
+        max_rework = call_budget["effective_rework_rounds"]
+        checkpoint["max_rework_adjusted"] = max_rework
+        await db.log("short_story",
+                     f"短故事调用预算预估 {call_budget['estimated_calls']} 次"
+                     f"（上限 {call_budget['call_limit']} 次），返工轮次自动调为 "
+                     f"{max_rework} 轮，避免烧到调用上限才失败",
+                     level="WARNING", project_id=story_id, task_id=task_id)
+    await set_story(active_task_id=task_id, error=None,
+                    call_budget=call_budget)
 
     # ---------- 1. 五段式大纲 + 设定卡 ----------
     outline = checkpoint.get("outline") or story.get("outline")
@@ -1735,20 +1925,59 @@ async def produce_short_story(db: Database, task: dict) -> dict:
     if checkpoint.get("stage") in (None, "outline", "generating") \
             and not checkpoint.get("current_content"):
         await set_story(status="generating", stage="generating")
+        hard_cap = hard_word_cap(target_words, story.get("target_tier"))
+        # 存量/断点段落先按段硬预算截断，超长段不原样拼进全篇
+        for _k in list(segments):
+            _idx = int(_k) if str(_k).isdigit() else 0
+            if 0 <= _idx < 5 and segments.get(_k):
+                segments[_k], _ = truncate_to_word_budget(
+                    segments[_k],
+                    segment_hard_max(int(outline[_idx]["target_words"])))
         prev_tail = ""
         for i in range(5):
             key = str(i)
             if segments.get(key):
                 prev_tail = segments[key]
                 continue
+            if checkpoint.get("budget_early_ending") and i < 4:
+                continue  # 已决定停中间段收束，不回头生成
             await check_point()
+            cumulative = sum(count_cjk_words(v) for v in segments.values() if v)
+            remaining = hard_cap - cumulative
+            if i < 4 and remaining <= 800:
+                # 累计已达硬上限附近：停生成中间段，直接收束结局段
+                checkpoint["budget_early_ending"] = {
+                    "cumulative_words": cumulative, "hard_cap": hard_cap,
+                    "skipped_from_segment": i}
+                await db.log(
+                    "short_story",
+                    f"短故事累计 {cumulative} 字已达硬上限 {hard_cap} 字附近，"
+                    "停止生成中间段，直接收束结局",
+                    level="WARNING", project_id=story_id, task_id=task_id)
+                for j in range(i, 4):
+                    segments.setdefault(str(j), "")
+                i = 4
+                key = "4"
+                if segments.get(key):
+                    prev_tail = segments[key]
+                    break
+            # 本段有效目标：不突破累计硬上限，并为后续段留最低篇幅
+            future_min = sum(max(300, int(outline[j]["target_words"] * 0.4))
+                             for j in range(i + 1, 5))
+            seg_target = int(outline[i]["target_words"])
+            effective_target = min(
+                seg_target, max(300, remaining - future_min)) if i < 4 \
+                else min(seg_target, max(300, remaining))
             await set_story(progress={
                 "stage": "generating",
-                "percent": 10 + int(40 * len(segments) / 5),
-                "segment_index": i, "segments_done": len(segments),
-                "segments_total": 5})
+                "percent": 10 + int(40 * len([v for v in segments.values() if v]) / 5),
+                "segment_index": i,
+                "segments_done": len([v for v in segments.values() if v]),
+                "segments_total": 5, "cumulative_words": cumulative,
+                "hard_word_cap": hard_cap})
             content, seg_attr = await segment_agent(
-                db, story, outline, setting_card, i, prev_tail, task_id)
+                db, story, outline, setting_card, i, prev_tail, task_id,
+                target_override=effective_target)
             segments[key] = content
             segment_attributions[key] = seg_attr
             prev_tail = content
@@ -1765,7 +1994,9 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                                       "segments_done": len(segments),
                                       "segments_total": 5})
         text = "\n\n".join(normalize_paragraphs(segments[str(i)])
-                           for i in range(5))
+                           for i in range(5) if segments.get(str(i)))
+        text, _capped = truncate_to_word_budget(
+            text, hard_word_cap(target_words, story.get("target_tier")))
         ver_no = await _next_version_number(db, story_id)
         _draft_extra = {
             "segment_attributions": [segment_attributions.get(str(i))
@@ -1823,10 +2054,22 @@ async def produce_short_story(db: Database, task: dict) -> dict:
             if fresh.get("status") != "REVISING":
                 await transition("REVISING", f"第{rnd}轮返工开始")
             prev_tail = ""
+            _pending = checkpoint.get("pending_issues") or []
+            _compress_only = bool(_pending) and all(
+                x.get("type") == "超档" for x in _pending if isinstance(x, dict))
             for i in range(5):
                 key = str(i)
                 if rev_segments.get(key):
                     prev_tail = rev_segments[key]
+                    continue
+                if _compress_only and count_cjk_words(source_parts[i]) <= \
+                        segment_hard_max(int(outline[i]["target_words"])):
+                    # 超档压缩：未超段原样保留，只压缩超预算段
+                    rev_segments[key] = source_parts[i]
+                    prev_tail = source_parts[i]
+                    revision["segments"] = rev_segments
+                    checkpoint["revision"] = revision
+                    await save()
                     continue
                 await check_point()
                 content, seg_attr = await revise_segment_agent(
@@ -1846,7 +2089,9 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                     "round": rnd, "segments_done": len(rev_segments),
                     "segments_total": 5})
             text = "\n\n".join(normalize_paragraphs(rev_segments[str(i)])
-                               for i in range(5))
+                               for i in range(5) if rev_segments.get(str(i)))
+            text, _capped = truncate_to_word_budget(
+                text, hard_word_cap(target_words, story.get("target_tier")))
             ver_no = await _next_version_number(db, story_id)
             _rev_attrs = revision.get("segment_attributions") or {}
             _rev_extra = {"round": rnd,
@@ -1894,6 +2139,22 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                                         SHORT_STORY_PASS_SCORE))
         text = checkpoint.get("current_content") or ""
         ver_no = int(checkpoint.get("current_version_number") or 1)
+        _over = over_tier_issue(count_cjk_words(text), target_words,
+                                story.get("target_tier"))
+        if _over and checkpoint.get("compressed_for_version") != ver_no:
+            # 超档确定性 major 在审查前拦截：先按段压缩到档位内再审查，
+            # 不对超长稿跑三路分片审查烧调用预算
+            checkpoint["compressed_for_version"] = ver_no
+            checkpoint.update({"stage": "revising",
+                               "pending_issues": [_over]})
+            await save()
+            await set_story(
+                status="revising", stage="revising",
+                progress={"stage": "revising", "percent": 58,
+                          "message": _over["evidence"] + "，先压缩到档位内再审查"})
+            await transition("REVISING",
+                             "超档拦截：先按段压缩到档位内再审查（不整篇重写）")
+            continue
         round_no = int(checkpoint.get("round") or 0) + 1
         await set_story(status="reviewing", stage="reviewing",
                         progress={"stage": "reviewing", "percent": 55,
@@ -1913,6 +2174,10 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 settings.get("word_count_tolerance_ratio") or 1.15),
             protected_terms=protected)
         short_issues = checks.short_story_checks(text, outline, target_words)
+        _over_now = over_tier_issue(count_cjk_words(text), target_words,
+                                    story.get("target_tier"))
+        if _over_now:
+            short_issues = short_issues + [_over_now]
         det_issues = _dedupe_det(heur["issues"] + short_issues)
         for di in det_issues:
             di.setdefault("evidence_verified", True)
@@ -2059,6 +2324,21 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         auto_selected = None
         if not all_passed:
             rework_done = int(checkpoint.get("rework_count") or 0)
+            _limit = int(settings.get("max_llm_calls_per_task") or 0)
+            if _limit > 0 and rework_done < max_rework:
+                _used = await db.col("model_usage").count_documents(
+                    {"task_id": task_id})
+                _need_next = 5 + 3 * review_chunk_count(
+                    hard_word_cap(target_words, story.get("target_tier")))
+                if _used + _need_next > _limit:
+                    # 剩余预算不够一轮返工+复审：按返工耗尽选优/淘汰收尾，
+                    # 保留已生成版本，不烧到调用上限才失败
+                    await db.log(
+                        "short_story",
+                        f"剩余调用预算不足（已用{_used}/{_limit}次，"
+                        f"下一轮约需{_need_next}次），按返工耗尽收尾",
+                        level="WARNING", project_id=story_id, task_id=task_id)
+                    max_rework = rework_done
             if rework_done < max_rework:
                 pending = issues + o_issues + violations
                 if not submission_passed:

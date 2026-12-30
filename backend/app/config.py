@@ -67,6 +67,13 @@ DEFAULT_SETTINGS: dict = {
     "short_story_pass_score": 90,      # 短故事投稿线（Qin定版90，与长篇85区分）
     # 单维度下限：总分达标但任一维度低于此分仍不通过，防单项极差被平均分掩盖
     "quality_dimension_floor": 50,
+    # 分数趋势守卫（长篇连降自动诊断并切换策略；短故事不适用）
+    "score_guard_enabled": True,
+    "score_guard_decline_chapters": 3,       # 连续下降章数触发
+    "score_guard_mean_window": 5,            # 近N章均分 vs 此前N章
+    "score_guard_mean_drop_threshold": 3.0,  # 均分下降阈值（分）
+    "score_guard_observation_chapters": 2,   # 策略应用后观察章数
+    "score_guard_switch_backup_model": False,  # 换备用模型写一章（默认关）
     "word_count_min": 2000,
     "word_count_max": 6000,
     # 容忍带：超过目标上限但在 max*1.15 内只记 minor 建议、不阻断/不返工；

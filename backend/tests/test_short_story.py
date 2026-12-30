@@ -425,3 +425,154 @@ def test_review_display_frontend_static():
                   "failureReasons", "dimensions", "低于下限"):
         assert token in vue
     assert "本轮未记录问题清单" not in vue
+
+
+# ---------- 超长修复：段预算/累计上限/超档拦截/调用预估/标签 ----------
+def test_hard_budget_helpers_and_label_consistency():
+    # 目标超短12000：硬上限13800，实际51685仍显示超短·超档，不改中短
+    assert ss.hard_word_cap(12000, "ultra_short") == 13800
+    assert ss.hard_word_cap(24900, "ultra_short") == 24900  # 不超档上限
+    assert ss.segment_hard_max(1200) == 1380
+    wt = ss.word_tier(51685, "ultra_short", 12000)
+    assert wt["display_label"] == "超短" and wt["badge_label"] == "超短·超档"
+    assert wt["over_tier"] is True and wt["actual_label"] == "中短"
+    pkg = ss.build_submission_package(
+        {"title": "诡案档案", "target_tier": "ultra_short",
+         "target_words": 12000}, "正文。" * 20000)
+    assert pkg["tier_key"] == "ultra_short"
+    assert pkg["actual_tier_key"] != "ultra_short"
+    issue = ss.over_tier_issue(51685, 12000, "ultra_short")
+    assert issue["severity"] == "major" and issue["type"] == "超档"
+    assert "51685" in issue["evidence"] and "13800" in issue["evidence"]
+    assert ss.over_tier_issue(13000, 12000, "ultra_short") is None
+    # 截断保证不超预算且保留句号收束
+    long_text = "\n\n".join("她推开门，看见桌上的档案袋。" * 40 for _ in range(10))
+    out, truncated = ss.truncate_to_word_budget(long_text, 1000)
+    assert truncated and count_cjk_words(out) <= 1000
+    assert out[-1] in "。！？…」”"
+
+
+def test_call_budget_estimation():
+    est = ss.estimate_call_budget(12000, "ultra_short", 3, 60)
+    assert est["feasible"] and est["estimated_calls"] == 33
+    assert est["effective_rework_rounds"] == 3 and not est["adjusted"]
+    # 上限偏低先调返工轮次；太低则不可行（生成前提示，不烧到上限）
+    low = ss.estimate_call_budget(12000, "ultra_short", 3, 20)
+    assert low["adjusted"] and low["effective_rework_rounds"] < 3
+    assert low["estimated_calls"] <= 20 and low["feasible"]
+    tiny = ss.estimate_call_budget(12000, "ultra_short", 3, 5)
+    assert tiny["feasible"] is False
+    # 审查分片每路最多3片
+    assert ss.review_chunk_count(51685) == 3
+    assert ss.review_chunk_count(12000) == 1
+
+
+async def test_segment_hard_budget_compresses_overlong(api, monkeypatch):
+    calls = []
+
+    async def fake_call_llm(db, **kw):
+        calls.append(kw)
+        user = kw["messages"][1]["content"]
+        if "压缩重写" in user:
+            return {"content": _short_segment_text(0, 1200),
+                    "model": "mock", "usage": {}}
+        return {"content": _short_segment_text(0, 6000),
+                "model": "mock", "usage": {}}
+
+    monkeypatch.setattr(ss, "call_llm", fake_call_llm)
+    text, _ = await ss._call_plain_segment(
+        api["db"], marker="short_story_segment", task_type="short_story",
+        system="sys", user="第1段/共5段，本段目标字数：1200字",
+        story_id="s1", task_id=None, target_words=1200, segment_index=0)
+    assert count_cjk_words(text) <= ss.segment_hard_max(1200)
+    assert len(calls) == 2  # 超段只压缩该段一次，不整篇重写
+    assert calls[0]["max_tokens"] < 8192  # 输出上限随段目标缩放
+
+
+async def test_legacy_overlong_compressed_before_review(api):
+    # 存量超长稿（目标12000实际远超硬上限）：审查前先压缩，不对超长稿审查
+    created = data(await api["client"].post(
+        api["api"] + "/short-stories",
+        json={"title": "诡案档案", "genre": "悬疑",
+              "premise": "档案室夜里多出一份不存在的卷宗",
+              "target_tier": "ultra_short", "target_words": 12000}))
+    sid = created["id"]
+    outline = _outline(12000)
+    huge = "\n\n".join(_short_segment_text(i, 9000) for i in range(5))
+    assert count_cjk_words(huge) > ss.hard_word_cap(12000, "ultra_short") * 2
+    db = api["db"]
+    await db.col("short_stories").update_one({"_id": sid}, {"$set": {
+        "outline": outline, "content": huge,
+        "actual_words": count_cjk_words(huge), "status": "failed",
+        "current_version_number": 1,
+        "setting_card": {"characters": [], "world": "",
+                         "core_conflict": "冲突", "ending_reversal": "反转",
+                         "theme": ""}}})
+    task, _ = await enqueue_task(db, sid, "write_short_story",
+                                 {"story_id": sid})
+    await db.col("agent_tasks").update_one({"_id": task["_id"]}, {"$set": {
+        "checkpoint": {"stage": "review", "outline": outline,
+                       "current_content": huge,
+                       "current_version_number": 1, "round": 0,
+                       "rework_count": 0}}})
+    await run_worker(api)
+    detail = data(await api["client"].get(api["api"] + f"/short-stories/{sid}"))
+    assert detail["actual_words"] <= ss.hard_word_cap(12000, "ultra_short")
+    assert detail["word_tier"]["display_label"] == "超短"
+    logs = await db.col("task_logs").find(
+        {"task_id": task["_id"]}).to_list(100)
+    assert any("超档拦截" in str(x.get("reason") or "") for x in logs)
+    # 审查提示里不再出现超长稿（审查分片不被超长稿烧掉）
+    review_prompts = [p for p in STATE.prompts
+                      if p["marker"] in ("short_story_quality_review",
+                                         "short_story_originality_review",
+                                         "short_story_compliance_review")]
+    assert review_prompts
+    assert all(len(p.get("user") or "") < 30000 for p in review_prompts)
+
+
+async def test_call_budget_infeasible_fails_before_generation(api):
+    await api["db"].set_setting("max_llm_calls_per_task", 5)
+    created = data(await api["client"].post(
+        api["api"] + "/short-stories",
+        json={"title": "预算不足", "genre": "悬疑", "premise": "x",
+              "target_tier": "ultra_short", "target_words": 12000}))
+    sid = created["id"]
+    data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
+    await run_worker(api)
+    detail = data(await api["client"].get(api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "failed"
+    assert "单任务模型调用上限" in (detail.get("error") or "")
+    assert "max_llm_calls_per_task" not in (detail.get("error") or "")
+    assert not [p for p in STATE.prompts
+                if p["marker"] == "short_story_segment"]
+
+
+async def test_retry_opens_new_call_budget_window(api):
+    from app.llm import _reserve_call
+    db = api["db"]
+    task, _ = await enqueue_task(db, "story_retry", "write_short_story",
+                                 {"story_id": "story_retry"})
+    await db.col("agent_tasks").update_one(
+        {"_id": task["_id"]}, {"$set": {"status": "FAILED"}})
+    for i in range(60):
+        await db.col("model_usage").insert_one(
+            {"task_id": task["_id"], "call_id": f"call_old_{i}",
+             "created_at": now()})
+    assert await _reserve_call(task["_id"], 60, db) is False
+    data(await api["client"].post(
+        api["api"] + f"/tasks/{task['_id']}/retry"))
+    fresh = await db.col("agent_tasks").find_one({"_id": task["_id"]})
+    assert fresh.get("call_budget_started_at")
+    # 历史用量保留，但新窗口内可继续调用（从断点恢复）
+    assert await db.col("model_usage").count_documents(
+        {"task_id": task["_id"]}) == 60
+    assert await _reserve_call(task["_id"], 60, db) is True
+
+
+def test_tier_badge_frontend_static():
+    from pathlib import Path
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/ShortStories.vue").read_text("utf-8")
+    assert "超档" in vue and "targetLabel" in vue
+    assert "words <= 80000" not in vue  # 不再按实际字数改档位标签

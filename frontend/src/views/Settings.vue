@@ -157,6 +157,35 @@
       </div>
 
       <div class="nf-card">
+        <div class="nf-card-title">分数趋势守卫（长篇连降自动诊断并切换策略）</div>
+        <el-form label-width="200px" size="default">
+          <el-form-item label="启用分数趋势守卫">
+            <el-switch v-model="values.score_guard_enabled" />
+            <span class="text-muted" style="margin-left: 8px">连降时自动诊断并在下一章切换生产策略，不停链、不等人工；短故事不适用</span>
+          </el-form-item>
+          <el-form-item label="连降章数（2-10）">
+            <el-input-number v-model="values.score_guard_decline_chapters" :min="2" :max="10" />
+            <span class="text-muted" style="margin-left: 8px">总分或关键维度连续下降达到此章数触发，单章噪声不触发</span>
+          </el-form-item>
+          <el-form-item label="均分窗口（章，2-20）">
+            <el-input-number v-model="values.score_guard_mean_window" :min="2" :max="20" />
+          </el-form-item>
+          <el-form-item label="均分下降阈值（分）">
+            <el-input-number v-model="values.score_guard_mean_drop_threshold" :min="0.5" :max="20" :step="0.5" />
+            <span class="text-muted" style="margin-left: 8px">近窗口均分较此前窗口下降达到此分触发</span>
+          </el-form-item>
+          <el-form-item label="观察章数（1-10）">
+            <el-input-number v-model="values.score_guard_observation_chapters" :min="1" :max="10" />
+            <span class="text-muted" style="margin-left: 8px">策略应用后观察此章数，回升解除、未回升升级策略</span>
+          </el-form-item>
+          <el-form-item label="换备用模型写一章">
+            <el-switch v-model="values.score_guard_switch_backup_model" />
+            <span class="text-muted" style="margin-left: 8px">默认关闭；开启且配有备用模型时，触发后下一章正文改用备用模型</span>
+          </el-form-item>
+        </el-form>
+      </div>
+
+      <div class="nf-card">
         <div class="nf-card-title">访问令牌（本机浏览器保存）</div>
         <el-form label-width="200px" size="default">
           <el-form-item label="访问令牌">
@@ -220,6 +249,12 @@ const values = reactive<Record<string, any>>({
   market_auto_enabled: true,
   market_auto_interval_hours: 24,
   market_focus_keywords: [] as string[],
+  score_guard_enabled: true,
+  score_guard_decline_chapters: 3,
+  score_guard_mean_window: 5,
+  score_guard_mean_drop_threshold: 3,
+  score_guard_observation_chapters: 2,
+  score_guard_switch_backup_model: false,
 })
 const marketFocusText = ref('')
 

@@ -395,7 +395,15 @@ async def _reserve_call(task_id: str | None, limit: int, db: Database) -> bool:
         _call_reservations.pop(stale, None)
     slot = _call_reservations.setdefault(task_id, {"lock": asyncio.Lock(), "inflight": 0})
     async with slot["lock"]:
-        used = await db.col("model_usage").count_documents({"task_id": task_id})
+        query: dict = {"task_id": task_id}
+        # 人工重试开新预算窗口：只计窗口内调用，历史用量保留不删，
+        # 否则达上限后重试同一任务会立刻再次达上限、无法恢复
+        task_doc = await db.col("agent_tasks").find_one(
+            {"_id": task_id}, {"call_budget_started_at": 1})
+        window = (task_doc or {}).get("call_budget_started_at")
+        if window:
+            query["created_at"] = {"$gte": window}
+        used = await db.col("model_usage").count_documents(query)
         if used + slot["inflight"] >= limit:
             return False
         slot["inflight"] += 1
@@ -446,7 +454,9 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                 estimate_cost=_cost(cfg, prompt_chars, use_max_tokens))
             if not await _reserve_call(task_id, call_limit, db):
                 raise CallLimitExceeded(
-                    f"单任务 LLM 调用已达上限 {call_limit} 次（max_llm_calls_per_task），停止继续调用")
+                    f"单任务模型调用已达上限 {call_limit} 次，已保留已生成版本与进度；"
+                    "请在系统配置调高「单任务模型调用上限」后重试，"
+                    "将从断点继续，不会从头重烧")
             call_id = new_id("call_")
             started = time.perf_counter()
             try:

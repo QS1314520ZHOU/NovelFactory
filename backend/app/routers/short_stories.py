@@ -364,10 +364,14 @@ async def generate_short_story(story_id: str,
     # 档位决策校验在入队前完成（先定档再策划）
     _resolve_target(story.get("target_tier"), story.get("target_words"))
     regenerate = story.get("status") in ("ready", "eliminated")
-    updates = {"status": "queued", "stage": "outline", "error": None,
-               "progress": {"stage": "outline", "percent": 5,
-                            "segments_done": 0, "segments_total": 5},
-               "updated_at": now()}
+    resume = not regenerate and bool(
+        story.get("outline") or story.get("content")
+        or story.get("generation_segments"))
+    updates = {"status": "queued", "error": None, "updated_at": now()}
+    if not resume:
+        updates.update({"stage": "outline",
+                        "progress": {"stage": "outline", "percent": 5,
+                                     "segments_done": 0, "segments_total": 5}})
     if regenerate:
         # 重新生成：清大纲/分段/淘汰标记，旧版本保留可查
         updates.update({"outline": None, "setting_card": None,
@@ -378,6 +382,23 @@ async def generate_short_story(story_id: str,
     task, created = await enqueue_task(
         db, story_id, "write_short_story", {"story_id": story_id},
         priority=6, agent="orchestrator")
+    if created and resume:
+        # 失败可恢复：复制上一任务检查点（大纲/分段/当前稿/轮次），
+        # 从断点或压缩状态续，不从头烧调用
+        prev = await db.col("agent_tasks").find_one(
+            {"project_id": story_id, "task_type": "write_short_story",
+             "_id": {"$ne": task["_id"]},
+             "checkpoint": {"$exists": True}},
+            sort=[("created_at", -1)])
+        prev_cp = (prev or {}).get("checkpoint") or {}
+        if prev_cp.get("stage") not in (None, "done"):
+            if prev_cp.get("stage") in ("failed", "eliminated"):
+                prev_cp = {**prev_cp, "stage":
+                           "review" if prev_cp.get("current_content")
+                           else "generating", "rework_count": 0}
+            await db.col("agent_tasks").update_one(
+                {"_id": task["_id"]}, {"$set": {"checkpoint": prev_cp}})
+            task = {**task, "checkpoint": prev_cp}
     await db.col("short_stories").update_one(
         {"_id": story_id}, {"$set": {"active_task_id": task["_id"],
                                      "updated_at": now()}})

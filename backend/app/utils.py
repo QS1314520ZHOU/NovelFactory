@@ -41,6 +41,11 @@ SETTING_LABELS_CN = {
     "auto_publish_enabled": "自动发布开关", "publish_mode": "发布模式",
     "market_auto_enabled": "主动市场研究", "market_auto_interval_hours": "市场研究间隔（小时）",
     "market_focus_keywords": "市场关注题材",
+    "score_guard_enabled": "分数趋势守卫", "score_guard_decline_chapters": "守卫连降章数",
+    "score_guard_mean_window": "守卫均分窗口（章）",
+    "score_guard_mean_drop_threshold": "守卫均分下降阈值",
+    "score_guard_observation_chapters": "守卫观察章数",
+    "score_guard_switch_backup_model": "守卫换备用模型",
 }
 
 

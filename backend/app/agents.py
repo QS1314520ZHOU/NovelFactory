@@ -433,7 +433,7 @@ async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict
         '{"scenes":[{"index":int,"title":str,"location":str,"time":str,"characters":[str],"pov":str,'
         '"purpose":str,"conflict":str,"turning_point":str,"outcome":str}]}',
         "每个场景必须推进剧情、人物或信息；禁止无作用场景。")
-    user = context_as_prompt(ctx) + "\n请为本章设计场景计划。"
+    user = context_as_prompt(ctx, profile="production") + "\n请为本章设计场景计划。"
     res = await call_json(db, task_type="scene_plan", agent="writer", system=system, user=user,
                           project_id=ctx["project_id"], task_id=task_id, temperature=0.7, max_tokens=2000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
@@ -524,7 +524,8 @@ def _strip_overlap(content: str, more: str) -> str:
 async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user: str,
                               ctx: dict, task_id: str | None, temperature: float,
                               word_min: int, fallback_title: str,
-                              word_max: int = 0) -> tuple[str, str, dict]:
+                              word_max: int = 0,
+                              model_id: str | None = None) -> tuple[str, str, dict]:
     """纯文本正文调用：截断或字数不足时续写拼接，不整章重来。最多续写 3 次。
 
     解析失败/空正文重试一次；续写失败保留已有草稿交审查判定，不整章丢弃。
@@ -535,7 +536,8 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
     for attempt in range(2):
         res = await call_llm(db, task_type=task_type, agent="writer", messages=messages,
                              project_id=ctx["project_id"], task_id=task_id,
-                             temperature=temperature, max_tokens=8192)
+                             temperature=temperature, max_tokens=8192,
+                             model_id=model_id)
         calls.append(res)
         try:
             title, content = parse_plain_chapter(res["content"], fallback_title)
@@ -572,6 +574,7 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
             res = await call_llm(db, task_type=task_type, agent="writer",
                                  messages=cont_messages, project_id=ctx["project_id"],
                                  task_id=task_id, temperature=temperature,
+                                 model_id=model_id,
                                  max_tokens=min(8192, max(1024, remaining * 2)))
             calls.append(res)
             _t, more = parse_plain_chapter(res["content"], title, allow_title=False)
@@ -586,19 +589,21 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
     return title, content, res
 
 
-async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str | None) -> dict:
+async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str | None,
+                       model_id: str | None = None) -> dict:
+    # model_id 仅分数趋势守卫开启「换备用模型」时由生产管线传入（默认关）
     settings = await db.get_settings()
     word_min = int(settings.get("word_count_min", 2000) or 2000)
     word_max = int(settings.get("word_count_max", 6000) or 6000)
     system = (f"【任务:chapter_draft】你是中文网络小说生产系统 Novel Factory 的主笔 Agent，"
               "负责根据故事圣经与场景计划创作章节正文。所有内容必须原创，禁止照搬任何已有作品。"
               + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
-    user = (context_as_prompt(ctx) + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
+    user = (context_as_prompt(ctx, profile="production") + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
             + f"\n请创作第 {ctx['chapter_number']} 章完整正文。")
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_draft", system=system, user=user, ctx=ctx, task_id=task_id,
         temperature=0.9, word_min=word_min, word_max=word_max,
-        fallback_title=f"第{ctx['chapter_number']}章")
+        fallback_title=f"第{ctx['chapter_number']}章", model_id=model_id)
     if not content:
         raise LLMJsonError("主笔 Agent 返回了空正文")
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
@@ -644,14 +649,14 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
                    if it.get("original") else {})}
                for i, it in enumerate(issues or []) if isinstance(it, dict)]
     if polish:
-        user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
+        user = (context_as_prompt(ctx, profile="production") + f"\n【当前草稿】\n{draft_view}\n"
                 f"【审稿建议（低分达标自动润色，共 {len(compact)} 条，请尽量落实）】\n"
                 + safe_json_dumps(compact, ensure_ascii=False)
                 + "\n请在保留原剧情、人物设定、已发生事实与伏笔的前提下润色提升上述方面，"
                   "不要新增或删改关键设定；"
                   "输出润色后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
     else:
-        user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
+        user = (context_as_prompt(ctx, profile="production") + f"\n【当前草稿】\n{draft_view}\n"
                 f"【审稿意见（第{round_no}轮返工，共 {len(compact)} 条，须逐条关闭）】\n"
                 + safe_json_dumps(compact, ensure_ascii=False)
                 + "\n请逐条解决以上每一条审稿意见（尤其 critical/major 与错别字），"
