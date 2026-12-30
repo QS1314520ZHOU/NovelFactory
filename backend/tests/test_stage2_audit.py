@@ -177,6 +177,39 @@ def test_major_minor_caps_and_dimension_floors():
     assert [i["severity"] for i in out] == ["minor", "minor", "major"]
     assert out[0]["original_severity"] == "major" and out[0]["downgraded"] is True
     assert two[0]["severity"] == "major"  # 不改原对象
+    # Qin 续定：连续性 major 高分也不降级（时间倒流/与前章重复是硬伤），
+    # 普通铺垫 major 仍通过；关键词兜底不误报铺垫。
+    from app.checks import is_continuity_issue
+    from app.production import select_best_candidate
+    timeline = {"type": "时间线矛盾", "category": "continuity",
+                "severity": "major", "evidence": "午后的蝉声正密",
+                "suggestion": "上一章深夜结尾，本章开篇午后属时间倒流，须衔接",
+                "evidence_verified": True}
+    r = evaluate_quality(scores=_scores(89), total=89, pass_score=85,
+                         issues=[timeline], det_issues=[])
+    assert r["passed"] is False and r["continuity_fail"] is True
+    assert r["continuity_major_count"] == 1
+    # 无结构化 category 时关键词兜底同样识别
+    kw = {k: v for k, v in timeline.items() if k != "category"}
+    assert is_continuity_issue(kw) is True
+    assert evaluate_quality(scores=_scores(89), total=89, pass_score=85,
+                            issues=[kw], det_issues=[])["passed"] is False
+    foreshadow = {"type": "剧情逻辑", "category": "other", "severity": "major",
+                  "evidence": "伏笔铺垫略显仓促", "suggestion": "前文再埋一处铺垫",
+                  "evidence_verified": True}
+    assert is_continuity_issue(foreshadow) is False
+    assert evaluate_quality(scores=_scores(89), total=89, pass_score=85,
+                            issues=[foreshadow], det_issues=[])["passed"] is True
+    # 降级不碰连续性 major；选优优先连续性问题少的版本
+    out = downgrade_passed_majors([timeline, foreshadow], [])
+    assert out[0]["severity"] == "major" and not out[0].get("downgraded")
+    assert out[1]["severity"] == "minor" and out[1]["downgraded"] is True
+    best = select_best_candidate([
+        {"version_number": 1, "total": 92, "critical_count": 0,
+         "continuity_major_count": 1},
+        {"version_number": 2, "total": 88, "critical_count": 0,
+         "continuity_major_count": 0}])
+    assert best["version_number"] == 2
     # 情节/连贯下限 65
     for dim in ("plot_advance", "coherence"):
         s = _scores(95); s[dim] = 64
