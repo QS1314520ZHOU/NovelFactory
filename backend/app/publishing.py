@@ -2,6 +2,7 @@
 平台未提供正式授权的自动发布接口，因此所有发布仅生成完整发布包并停留在 PUBLISH_PENDING。"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -117,9 +118,63 @@ async def _compliance_ok(db: Database, chapter: dict, comp: dict | None) -> bool
                for v in versions)
 
 
+_package_locks: dict[str, asyncio.Lock] = {}
+
+
+def _package_lock(project_id: str) -> asyncio.Lock:
+    return _package_locks.setdefault(project_id, asyncio.Lock())
+
+
+async def _recheck_chapter(db: Database, c: dict) -> list[str]:
+    """发布复检：三路审查（质量/原创/合规）针对当前版本通过 + 无未解决错别字。
+
+    版本一致或仅经校对修正链推进才算针对当前版本；typo_unresolved
+    非空（校对未解决）阻断发布，防带错别字上线。
+    """
+    errors: list[str] = []
+    n = c.get("chapter_number")
+    cur_ver = c.get("version_count")
+    rev = await db.col("reviews").find_one(
+        {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
+    if not rev or not rev.get("passed"):
+        errors.append(f"第{n}章缺少质量审查通过记录")
+    elif isinstance(rev.get("version_number"), int) and isinstance(cur_ver, int) \
+            and rev["version_number"] > cur_ver:
+        errors.append(f"第{n}章质量审查版本与当前版本不一致")
+    if rev and rev.get("typo_unresolved"):
+        errors.append(f"第{n}章存在未解决错别字（{len(rev['typo_unresolved'])} 处），请人工校对后再发布")
+    ver = await db.col("chapter_versions").find_one(
+        {"chapter_id": c["_id"], "version_number": cur_ver}) \
+        if isinstance(cur_ver, int) else None
+    if ver and ver.get("typo_unresolved"):
+        errors.append(f"第{n}章当前版本存在未解决错别字，请人工校对后再发布")
+    orig = await db.col("originality_checks").find_one(
+        {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
+    if not orig or not orig.get("passed"):
+        errors.append(f"第{n}章缺少原创性审查通过记录")
+    comp = await db.col("compliance_checks").find_one(
+        {"_id": c.get("compliance_check_id")}) if c.get("compliance_check_id") else None
+    if comp is None:
+        comp = await db.col("compliance_checks").find_one(
+            {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
+    if not await _compliance_ok(db, c, comp):
+        errors.append(f"第{n}章缺少针对当前版本的合规通过记录")
+    return errors
+
+
 async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[str] | None = None,
                               task_id: str | None = None) -> dict:
-    """为已定稿章节生成发布包并进入待发布队列。所有检查通过才生成；任何情况下不自动发布。"""
+    """为已定稿章节生成发布包并进入待发布队列。所有检查通过才生成；任何情况下不自动发布。
+
+    同项目并发锁串行化生成，防并发 rmtree/写包互踩。
+    """
+    async with _package_lock(project_id):
+        return await _prepare_publish_job_inner(db, project_id, chapter_ids, task_id)
+
+
+async def _prepare_publish_job_inner(db: Database, project_id: str,
+                                     chapter_ids: list[str] | None = None,
+                                     task_id: str | None = None) -> dict:
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
         raise ValueError("项目不存在")
@@ -146,6 +201,14 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     fingerprint = _package_fingerprint(chapters, project_volumes(project))
     if existing and existing.get("package_path") and Path(existing["package_path"]).exists() \
             and existing.get("package_fingerprint") == fingerprint:
+        # 指纹命中也复检三路+typo：审查结论可能已被人工/后续流程推翻
+        _fp_errors: list[str] = []
+        for c in chapters:
+            _fp_errors += await _recheck_chapter(db, c)
+        if _fp_errors:
+            raise ValueError("发布前复检未通过：" + "；".join(_fp_errors))
+        if Path(existing["package_path"]).is_symlink():
+            raise ValueError("发布包路径为符号链接，拒绝使用")
         # 半成品补齐：records 与章节状态（不降级已发布）
         for c in chapters:
             await _ensure_queue_record(db, project_id, existing["_id"], c["_id"])
@@ -175,8 +238,10 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         passed_comp = await _compliance_ok(db, c, comp)
         checks_result["compliance"].append({"chapter": c["chapter_number"], "ok": passed_comp,
                                             "check_id": (comp or {}).get("_id")})
-        if not passed_comp:
-            errors.append(f"第{c['chapter_number']}章缺少针对当前版本的合规通过记录")
+        # 三路复检 + typo_unresolved（合规错误已在复检内，勿重复）
+        for _e in await _recheck_chapter(db, c):
+            if _e not in errors:
+                errors.append(_e)
     # 标题重复检查
     titles = [c.get("title", "") for c in chapters]
     dup_titles = sorted({t for t in titles if titles.count(t) > 1})
@@ -223,6 +288,10 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
 
     job_id = existing["_id"] if existing else new_id("pubjob_")
     pkg_dir = config.PACKAGE_DIR / project_id / job_id
+    # symlink 校验：包目录任一层为符号链接则拒绝（防写穿到包外）
+    for _part in (config.PACKAGE_DIR / project_id, pkg_dir):
+        if _part.is_symlink():
+            raise ValueError("发布包路径包含符号链接，拒绝生成")
     if pkg_dir.exists():
         shutil.rmtree(pkg_dir)
     (pkg_dir / "chapters").mkdir(parents=True, exist_ok=True)
@@ -311,7 +380,10 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
 
 
 def zip_package(job: dict) -> Path:
-    pkg = Path(job.get("package_path") or "").resolve()
+    raw_pkg = Path(job.get("package_path") or "")
+    if raw_pkg.is_symlink():
+        raise ValueError("发布包路径为符号链接，拒绝打包")
+    pkg = raw_pkg.resolve()
     base = config.PACKAGE_DIR.resolve()
     if base not in pkg.parents and pkg != base:
         raise ValueError("发布包路径不合法")
@@ -325,6 +397,8 @@ def zip_package(job: dict) -> Path:
         tmp = zip_path.with_suffix(f".zip.tmp{new_id()[:6]}")
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in pkg.rglob("*"):
+                if f.is_symlink():
+                    continue  # 不跟随符号链接打包包外文件
                 if f.is_file():
                     zf.write(f, f.relative_to(pkg.parent))
         tmp.replace(zip_path)
@@ -337,6 +411,12 @@ async def mark_published(db: Database, record_id: str, payload: dict) -> dict:
         raise ValueError("发布记录不存在")
     if rec.get("status") == "PUBLISHED":
         raise ValueError("该记录已标记为已发布，不能重复发布")
+    # 标记发布前复检三路+typo：结论被推翻/校对未解决时不得标记已发布
+    _chapter = await db.col("chapters").find_one({"_id": rec.get("chapter_id")})
+    if _chapter is not None:
+        _errors = await _recheck_chapter(db, _chapter)
+        if _errors:
+            raise ValueError("标记发布前复检未通过：" + "；".join(_errors))
     when = parse_dt(payload.get("published_at")) or now()
     res = await db.col("publishing_records").update_one(
         {"_id": record_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
@@ -353,7 +433,7 @@ async def mark_published(db: Database, record_id: str, payload: dict) -> dict:
         if task and task.get("status") == "PUBLISH_PENDING":
             await db.transition_task(task, "PUBLISHED", "人工发布完成，回填发布结果")
     # 若任务内全部记录已发布，更新任务状态
-    job = await db.col("publishing_jobs").find_one({"_id": rec["job_id"]})
+    job = await db.col("publishing_jobs").find_one({"_id": rec.get("job_id")})
     if job:
         remaining = await db.col("publishing_records").count_documents({"job_id": rec["job_id"], "status": {"$ne": "PUBLISHED"}})
         if remaining == 0:

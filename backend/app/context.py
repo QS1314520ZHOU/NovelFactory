@@ -7,10 +7,18 @@ from .db import Database
 from .utils import safe_json_dumps
 
 
-async def latest_memories(db: Database, project_id: str, limit: int = 8) -> list[dict]:
-    """每个章节取最新版本记忆，按章节号升序返回最近 limit 章。"""
+async def latest_memories(db: Database, project_id: str, limit: int = 8,
+                          before_chapter: int | None = None) -> list[dict]:
+    """每个章节取最新版本记忆，按章节号升序返回最近 limit 章。
+
+    before_chapter 给定时只取该章之前的记忆：重产旧章时未来章节记忆
+    不得泄漏进上下文（人物/剧情会提前知道未来）。
+    """
+    match: dict = {"project_id": project_id}
+    if before_chapter is not None:
+        match["chapter_number"] = {"$lt": int(before_chapter)}
     rows = await db.col("story_memories").aggregate([
-        {"$match": {"project_id": project_id}},
+        {"$match": match},
         {"$sort": {"chapter_number": -1, "version": -1}},
         {"$group": {"_id": "$chapter_number", "doc": {"$first": "$$ROOT"}}},
         {"$sort": {"_id": -1}},
@@ -32,8 +40,11 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
         _list(db.col("plot_arcs").find({"project_id": project_id})),
         db.col("chapter_plans").find_one({"project_id": project_id, "chapter_number": chapter_number}),
         _list(db.col("foreshadows").find(
-            {"project_id": project_id, "status": {"$ne": "resolved"}}).sort("planted_chapter", 1).limit(50)),
-        latest_memories(db, project_id, limit=8),
+            {"project_id": project_id, "status": {"$ne": "resolved"},
+             "$or": [{"planted_chapter": {"$lt": chapter_number}},
+                     {"planted_chapter": None},
+                     {"planted_chapter": {"$exists": False}}]}).sort("planted_chapter", 1).limit(200)),
+        latest_memories(db, project_id, limit=8, before_chapter=chapter_number),
         _list(db.col("chapters").find(
             {"project_id": project_id, "chapter_number": {"$lt": chapter_number},
              "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}},
@@ -45,23 +56,68 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
     prev_chapters.sort(key=lambda c: c["chapter_number"])
     prev = prev_chapters[-1] if prev_chapters else None
     prev_tail = (prev or {}).get("content", "")[-900:]
+    prev_opening = (prev or {}).get("content", "")[:900]
     recent_summaries = [{"chapter_number": c["chapter_number"], "title": c.get("title", ""), "summary": c.get("summary", "")}
                         for c in prev_chapters]
     recent_events.reverse()
+    focus_names = set()
+    if plan:
+        for n in plan.get("character_focus") or []:
+            focus_names.add(str(n))
+        for sc in plan.get("scenes") or []:
+            if isinstance(sc, dict):
+                for n in sc.get("characters") or []:
+                    focus_names.add(str(n))
     char_states = []
     for c in characters:
         st = c.get("current_state") or {}
+        knowledge = [str(k) for k in (st.get("knowledge") or [])]
         char_states.append({
             "name": c["name"], "role": c.get("role"), "personality": c.get("personality"),
             "speech_style": c.get("speech_style"), "motivation": c.get("motivation"),
+            "age": st.get("age") or c.get("age", ""),
+            "identity": st.get("identity") or c.get("identity", ""),
+            "abilities": st.get("abilities") or c.get("abilities", ""),
+            "inventory": st.get("inventory", []),
+            "injury": st.get("injury", ""),
             "location": st.get("location", ""), "condition": st.get("condition", "正常"),
             "goal": st.get("goal", ""), "state_summary": st.get("summary", ""),
-            "knowledge": st.get("knowledge", []), "last_updated_chapter": c.get("last_updated_chapter"),
+            # knowledge 最新优先：最近得知的信息排前面，截断时保最新
+            "knowledge": list(reversed(knowledge)),
+            "last_updated_chapter": c.get("last_updated_chapter"),
+            "importance": c.get("importance", 5),
+            "in_current_plan": c["name"] in focus_names,
         })
+
+    def _char_priority(c: dict):
+        import re as _re
+        dead = bool(_re.search(r"死亡|已死|阵亡|身亡",
+                               f"{c.get('condition', '')} {c.get('state_summary', '')}"))
+        return (0 if c.get("in_current_plan") else 1,
+                0 if dead else 1,
+                0 if c.get("role") == "主角" else 1,
+                -int(c.get("importance") or 5))
+    char_states.sort(key=_char_priority)
     facts: list[str] = []
     unresolved: list[str] = []
     _seen_f: set[str] = set()
     _seen_u: set[str] = set()
+    # bible facts 读回：长期事实常驻（带章号的只取本章之前，防未来泄漏；
+    # 存量无章号事实视为既定设定读回）
+    bible_facts: list[str] = []
+    for rec in bible.get("fact_records") or []:
+        if isinstance(rec, dict) and rec.get("fact"):
+            ch = rec.get("chapter")
+            if isinstance(ch, int) and ch >= chapter_number:
+                continue
+            bible_facts.append(str(rec["fact"]))
+    for f in bible.get("facts") or []:
+        if str(f) not in bible_facts:
+            bible_facts.append(str(f))
+    for f in bible_facts:
+        if f not in _seen_f:
+            _seen_f.add(f)
+            facts.append(f)
     for m in memories:
         for f in m.get("facts") or []:
             if f not in _seen_f:
@@ -71,6 +127,55 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
             if u not in _seen_u:
                 _seen_u.add(u)
                 unresolved.append(u)
+    for u in bible.get("unresolved_conflicts") or []:
+        if str(u) not in _seen_u:
+            _seen_u.add(str(u))
+            unresolved.append(str(u))
+    # 关键事实选取（分层压缩）：死亡/身份/秘密/得失/突破等高权重 + 最近事实常驻，
+    # 其余事实只进普通事实段按预算截尾，关键事实不被长篇历史挤掉。
+    import re as _re2
+    _key_pat = _re2.compile(
+        r"死亡|已死|身亡|秘密|真相|身份|获得|失去|突破|晋升|结婚|订婚|仇|"
+        r"背叛|失踪|被囚|重伤|昏迷|觉醒|传承|神器|钥匙|地图|约定|誓言")
+    key_facts = [f for f in facts if _key_pat.search(str(f))][-20:]
+    for f in facts[-8:]:
+        if f not in key_facts:
+            key_facts.append(f)
+    # 卷摘要分层：当前卷与已完卷摘要压缩读回
+    volumes = (project or {}).get("volumes") or []
+    volume_summaries = []
+    for v in volumes if isinstance(volumes, list) else []:
+        if not isinstance(v, dict) or not v.get("summary"):
+            continue
+        start = v.get("start_chapter") or 0
+        if isinstance(start, int) and start > chapter_number:
+            continue  # 未来卷不泄漏
+        volume_summaries.append({
+            "number": v.get("number"), "title": v.get("title", ""),
+            "start_chapter": start, "end_chapter": v.get("end_chapter"),
+            "summary": str(v.get("summary"))[:300]})
+    # 伏笔最新+最旧混合：最旧防遗忘回收、最新保衔接；超期（埋下 >50 章未回收
+    # 或超过计划回收章）单独标记提醒
+    fs_sorted = sorted(foreshadows, key=lambda f: f.get("planted_chapter") or 0)
+    picked_fs: list[dict] = []
+    seen_fs: set = set()
+    for f in fs_sorted[:6] + list(reversed(fs_sorted[-6:])):
+        if f.get("_id") not in seen_fs:
+            seen_fs.add(f.get("_id"))
+            picked_fs.append(f)
+    foreshadow_out = []
+    for f in picked_fs:
+        planted = f.get("planted_chapter")
+        planned = f.get("planned_payoff_chapter")
+        overdue = bool(
+            (isinstance(planted, int) and chapter_number - planted > 50)
+            or (isinstance(planned, int) and chapter_number > planned))
+        foreshadow_out.append({
+            "title": f.get("title"), "description": f.get("description"),
+            "status": f.get("status"), "planted_chapter": planted,
+            "planned_payoff_chapter": planned, "overdue": overdue,
+            "age_chapters": (chapter_number - planted
+                             if isinstance(planted, int) else None)})
     return {
         "project_id": project_id,
         "project_name": (project or {}).get("name"),
@@ -83,16 +188,21 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
             "organizations": bible.get("organizations", []),
             "history": bible.get("history", []),
             "power_system": bible.get("power_system", ""),
+            "facts": bible_facts,
             "unresolved_conflicts": bible.get("unresolved_conflicts", []),
         },
         "characters": char_states,
         "relations": [{"from": r.get("from_name"), "to": r.get("to_name"), "relation": r.get("relation"),
-                       "description": r.get("description")} for r in relations],
+                       "description": r.get("description")} for r in relations
+                      if not (isinstance(r.get("since_chapter"), int)
+                              and r["since_chapter"] >= chapter_number
+                              and r["since_chapter"] > 0)],
         "arcs": [{"arc_type": a.get("arc_type"), "title": a.get("title"), "description": a.get("description"),
                   "progress": a.get("progress"), "status": a.get("status")} for a in arcs],
         "chapter_plan": _strip_plan(plan) if plan else None,
-        "foreshadows": [{"title": f.get("title"), "description": f.get("description"), "status": f.get("status"),
-                         "planted_chapter": f.get("planted_chapter")} for f in foreshadows],
+        "foreshadows": foreshadow_out,
+        "key_facts": key_facts,
+        "volume_summaries": volume_summaries,
         "memories": [{"chapter_number": m["chapter_number"], "version": m.get("version"),
                       "summary": m.get("summary"), "facts": m.get("facts", [])} for m in memories],
         "recent_summaries": recent_summaries,
@@ -100,6 +210,7 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
         "facts": facts,
         "unresolved_conflicts": unresolved,
         "previous_chapter_tail": prev_tail,
+        "previous_chapter_opening": prev_opening,
         "previous_chapter_number": (prev or {}).get("chapter_number"),
         "chapter_number": chapter_number,
     }
@@ -129,7 +240,8 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
     plan = ctx.get("chapter_plan") or {}
     if profile == "slim":
         chars = "；".join(f"{c['name']}（{c.get('condition', '')}）" for c in ctx.get("characters", [])[:12])
-        rules = "；".join((r.get("description") if isinstance(r, dict) else str(r))
+        rules = "；".join(str(r.get("description") or r.get("name") or "")
+                          if isinstance(r, dict) else str(r)
                           for r in (b.get("rules") or [])[:4])
         lines = [f"【作品】{ctx.get('project_name')}（第{ctx.get('chapter_number')}章）"]
         if rules:
@@ -143,9 +255,11 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
 
     # 各段预算（总和约 max_chars；计划/人物保底）
     # 总和 = 9000 = max_chars 默认值，全段写满也不超限
-    budgets = {"head": 200, "style": 300, "outline": 700, "world": 700,
-               "characters": 2000, "relations": 400, "foreshadows": 400,
-               "facts": 800, "summaries": 600, "prev_tail": 900, "plan": 2000}
+    budgets = {"head": 200, "style": 300, "outline": 500, "world": 800,
+               "characters": 2000, "relations": 300, "foreshadows": 500,
+               "key_facts": 700, "facts": 500, "summaries": 400,
+               "events": 400, "arcs": 300, "unresolved": 300,
+               "volumes": 400, "prev_tail": 700, "plan": 1600}
     scale = max_chars / 9000 if max_chars != 9000 else 1.0
     budgets = {k: max(120, int(v * scale)) for k, v in budgets.items()}
 
@@ -155,28 +269,78 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
         sections["style"] = "【文风要求】" + str(ctx["style_guide"])
     if ctx.get("total_outline"):
         sections["outline"] = "【总体大纲】" + str(ctx["total_outline"])
-    rules = "；".join((r.get("description") if isinstance(r, dict) else str(r))
+    rules = "；".join(str(r.get("description") or r.get("name") or "")
+                      if isinstance(r, dict) else str(r)
                       for r in (b.get("rules") or [])[:8])
     sections["world"] = ("【世界观规则】" + rules + "\n【世界背景】"
-                         + str(b.get("world_background") or ""))
+                         + str(b.get("world_background") or "")
+                         + ("\n【力量体系】" + str(b.get("power_system"))
+                            if b.get("power_system") else ""))
+    # 人物段：本章相关/死者/主角在前且完整，其余紧凑一行；
+    # 预算截断从尾部砍紧凑行，死者状态与本章人物不被截掉
+    import re as _re3
     char_lines = ["【人物当前状态（以此为准）】"]
     for c in ctx.get("characters", []):
-        char_lines.append(
-            f"- {c['name']}（{c.get('role', '')}）：位置={c.get('location', '')}；状态={c.get('condition', '')}；"
-            f"目标={c.get('goal', '')}；性格={c.get('personality', '')}；语言风格={c.get('speech_style', '')}；"
-            f"最近更新=第{c.get('last_updated_chapter')}章")
-        if c.get("knowledge"):
-            char_lines.append(f"  已知信息：{'；'.join(str(k) for k in c['knowledge'][:6])}")
+        dead = bool(_re3.search(r"死亡|已死|阵亡|身亡",
+                                f"{c.get('condition', '')} {c.get('state_summary', '')}"))
+        full = c.get("in_current_plan") or dead or c.get("role") == "主角"
+        if full:
+            extra = []
+            if c.get("age"):
+                extra.append(f"年龄={c['age']}")
+            if c.get("identity"):
+                extra.append(f"身份={c['identity']}")
+            if c.get("abilities"):
+                extra.append(f"能力={c['abilities']}")
+            if c.get("inventory"):
+                inv = c["inventory"]
+                extra.append("物品=" + ("；".join(str(x) for x in inv[:6])
+                                        if isinstance(inv, list) else str(inv)))
+            if c.get("injury"):
+                extra.append(f"伤势={c['injury']}")
+            char_lines.append(
+                f"- {c['name']}（{c.get('role', '')}）：位置={c.get('location', '')}；状态={c.get('condition', '')}；"
+                f"目标={c.get('goal', '')}；性格={c.get('personality', '')}；语言风格={c.get('speech_style', '')}；"
+                + ("；".join(extra) + "；" if extra else "")
+                + f"最近更新=第{c.get('last_updated_chapter')}章")
+            if c.get("knowledge"):
+                # knowledge 已最新优先
+                char_lines.append(f"  已知信息（最新在前）：{'；'.join(str(k) for k in c['knowledge'][:6])}")
+        else:
+            char_lines.append(
+                f"- {c['name']}（{c.get('role', '')}）：状态={c.get('condition', '')}；"
+                f"位置={c.get('location', '')}；身份={c.get('identity', '')}")
     sections["characters"] = "\n".join(char_lines)
     if ctx.get("relations"):
         sections["relations"] = "【人物关系】" + "；".join(
             f"{r['from']}-{r['to']}:{r['relation']}" for r in ctx["relations"])
     if ctx.get("foreshadows"):
-        sections["foreshadows"] = "【未回收伏笔】" + "；".join(
-            f"{f['title']}（{f['status']}，第{f['planted_chapter']}章埋下）"
-            for f in ctx["foreshadows"][:8])
+        sections["foreshadows"] = "【未回收伏笔（最旧+最新）】" + "；".join(
+            f"{f['title']}（{f['status']}，第{f['planted_chapter']}章埋下"
+            + (f"，已超期 {f.get('age_chapters')} 章未回收，请尽快回收或推进"
+               if f.get("overdue") else "") + "）"
+            for f in ctx["foreshadows"][:12])
+    if ctx.get("key_facts"):
+        sections["key_facts"] = "【关键事实（常驻）】" + "；".join(
+            str(f) for f in ctx["key_facts"][-20:])
     if ctx.get("facts"):
-        sections["facts"] = "【已发生事实】" + "；".join(ctx["facts"][-25:])
+        sections["facts"] = "【已发生事实】" + "；".join(
+            str(f) for f in ctx["facts"][-25:])
+    if ctx.get("unresolved_conflicts"):
+        sections["unresolved"] = "【未解决冲突】" + "；".join(
+            str(u) for u in ctx["unresolved_conflicts"][-10:])
+    if ctx.get("arcs"):
+        sections["arcs"] = "【剧情弧】" + "；".join(
+            f"{a.get('title')}（{a.get('arc_type')}，进度{a.get('progress')}，{a.get('status')}）：{a.get('description') or ''}"
+            for a in ctx["arcs"][:6])
+    if ctx.get("recent_events"):
+        sections["events"] = "【近期事件】" + "；".join(
+            f"第{e.get('chapter_number')}章：{e.get('event')}"
+            for e in ctx["recent_events"][-10:])
+    if ctx.get("volume_summaries"):
+        sections["volumes"] = "【卷摘要】" + "；".join(
+            f"第{v.get('number')}卷《{v.get('title')}》：{v.get('summary')}"
+            for v in ctx["volume_summaries"][-4:])
     if ctx.get("recent_summaries"):
         sections["summaries"] = "【前文章节摘要】" + "；".join(
             f"第{s['chapter_number']}章《{s['title']}》：{s['summary']}" for s in ctx["recent_summaries"])
@@ -196,12 +360,13 @@ def context_as_prompt(ctx: dict, max_chars: int = 9000, profile: str = "full") -
         sections["plan"] = "【本章计划】\n" + "\n".join(plan_lines)
 
     order = ["head", "style", "outline", "world", "characters", "relations",
-             "foreshadows", "facts", "summaries", "prev_tail", "plan"]
+             "arcs", "foreshadows", "key_facts", "unresolved", "volumes",
+             "facts", "events", "summaries", "prev_tail", "plan"]
     clipped = {}
     for k in order:
         if not sections.get(k):
             continue
-        if k in ("facts", "prev_tail", "summaries"):
+        if k in ("facts", "prev_tail", "summaries", "events"):
             head, _, body = sections[k].partition("】")
             clipped[k] = head + "】" + _clip_tail(body, budgets[k] - len(head) - 1)
         else:

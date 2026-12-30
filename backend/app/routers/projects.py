@@ -219,9 +219,22 @@ async def delete_project(project_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=409, detail="项目已有章节，禁止删除；请将状态改为“已归档”")
     if await db.col("agent_tasks").count_documents({"project_id": project_id, "status": {"$in": ACTIVE_TASK_STATES}}) > 0:
         raise HTTPException(status_code=409, detail="项目存在进行中的任务，不能删除")
+    # 级联删除项目全部关联数据，不留孤儿（有章节/活跃任务已在上面拒绝）
+    cascade = ["story_bibles", "characters", "character_relations", "plot_arcs",
+               "chapter_plans", "chapter_versions", "story_memories",
+               "foreshadows", "story_events", "agent_tasks", "agent_runs",
+               "reviews", "originality_checks", "compliance_checks",
+               "publishing_jobs", "publishing_records", "performance_metrics",
+               "topic_candidates", "chapter_splits", "task_logs"]
+    removed: dict[str, int] = {}
+    for col in cascade:
+        res = await db.col(col).delete_many({"project_id": project_id})
+        if res.deleted_count:
+            removed[col] = res.deleted_count
     await db.col("projects").delete_one({"_id": project_id})
-    await db.log("project", f"删除空项目《{p.get('name')}》", level="WARNING", project_id=project_id)
-    return ok(None, "项目已删除")
+    await db.log("project", f"删除项目《{p.get('name')}》并级联清理关联数据",
+                 level="WARNING", project_id=project_id, removed=removed)
+    return ok({"removed": removed}, "项目已删除")
 
 
 @router.get("/{project_id}/overview")
@@ -291,6 +304,22 @@ async def auto_plan(project_id: str, db: Database = Depends(get_db)):
         "status": {"$in": ACTIVE_TASK_STATES}})
     if existing:
         return ok({"task": serialize(existing), "deduplicated": True}, "策划任务已在队列中")
+    # 失败的策划任务重排：重置为 PENDING 从断点继续，不被幂等键永久挡住
+    failed = await db.col("agent_tasks").find_one({
+        "project_id": project_id, "task_type": "plan_novel",
+        "idempotency_key": "plan_novel", "status": "FAILED"})
+    if failed:
+        ok_reset = await db.transition_task(
+            failed, "PENDING", "策划失败后重新排队",
+            extra_set={"attempts": 0, "error": None, "finished_at": None,
+                       "locked_by": None, "execution_token": None,
+                       "lease_expires_at": None, "cancel_requested": False,
+                       "paused": False},
+            expect={"status": "FAILED"})
+        if ok_reset:
+            task = await db.col("agent_tasks").find_one({"_id": failed["_id"]})
+            return ok({"task": serialize(task), "deduplicated": False},
+                      "策划任务已重新排队")
     task, _ = await enqueue_task(db, project_id, "plan_novel", {}, priority=8, idempotency_key="plan_novel")
     return ok({"task": serialize(task), "deduplicated": False}, "策划任务已创建")
 

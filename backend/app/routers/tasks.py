@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
-from ..production import cancel_split_children, enqueue_task
+from ..production import cancel_split_children, enqueue_task, validate_task_payload
 from ..utils import now, page_args, paged, serialize, status_cn
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -63,7 +63,14 @@ async def create_task(payload: TaskCreate, db: Database = Depends(get_db)):
         raise HTTPException(status_code=400, detail="该任务类型需要指定项目")
     if payload.project_id and not await db.col("projects").find_one({"_id": payload.project_id}):
         raise HTTPException(status_code=404, detail="项目不存在")
-    task, created = await enqueue_task(db, payload.project_id, payload.task_type, payload.payload,
+    try:
+        clean_payload = validate_task_payload(payload.task_type, payload.payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not isinstance(payload.priority, int) or isinstance(payload.priority, bool) \
+            or not -100 <= payload.priority <= 1000:
+        raise HTTPException(status_code=400, detail="priority 需在 -100 到 1000 之间")
+    task, created = await enqueue_task(db, payload.project_id, payload.task_type, clean_payload,
                                        priority=payload.priority, idempotency_key=payload.idempotency_key)
     return ok({"task": serialize(task), "created": created}, "任务已创建" if created else "已存在相同幂等键任务")
 
@@ -177,6 +184,15 @@ async def cancel_task(task_id: str, db: Database = Depends(get_db)):
             expect={"status": "PENDING"})
         if done:
             await cancel_split_children(db, task_id)
+            # 取消后章节收尾：未归档/未隔离章节置 FAILED
+            if t.get("task_type") == "write_chapter":
+                await db.col("chapters").update_one(
+                    {"project_id": t.get("project_id"),
+                     "chapter_number": (t.get("payload") or {}).get("chapter_number"),
+                     "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING",
+                                         "PUBLISHED", "QUARANTINED"]}},
+                    {"$set": {"status": "FAILED", "publish_status": "blocked",
+                              "updated_at": now()}})
         if not done:
             # 刚被 worker 领取：改走标志位，检查点生效
             await db.col("agent_tasks").update_one(

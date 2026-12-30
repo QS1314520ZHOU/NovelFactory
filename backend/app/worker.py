@@ -57,9 +57,14 @@ class Worker:
             # CAS：仅当状态与租约仍是查到的旧值才回收，防多 worker 重复回收
             expect = {"status": t.get("status"), "lease_expires_at": t.get("lease_expires_at")}
             if t.get("cancel_requested"):
-                await self.db.transition_task(t, "FAILED", "用户取消任务（租约回收时确认）", extra_set={
+                ok = await self.db.transition_task(t, "FAILED", "用户取消任务（租约回收时确认）", extra_set={
                     "locked_by": None, "execution_token": None, "lease_expires_at": None, "error": "用户取消任务",
                     "finished_at": now()}, expect=expect)
+                if ok:
+                    await production.cancel_split_children(self.db, t["_id"])
+                    if t.get("task_type") == "write_chapter":
+                        await self._fail_chapter_side_effects(
+                            t, "任务被用户取消，自动续写停止")
                 continue
             if int(t.get("attempts", 0)) >= int(t.get("max_attempts", 3)):
                 ok = await self.db.transition_task(t, "FAILED", "任务租约超时且已达到最大尝试次数", extra_set={
@@ -68,13 +73,8 @@ class Worker:
                 if not ok:
                     continue
                 if t.get("task_type") == "write_chapter":
-                    await self.db.col("chapters").update_one(
-                        {"project_id": t.get("project_id"), "chapter_number": (t.get("payload") or {}).get("chapter_number"),
-                         "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
-                        {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
-                    await production.stop_auto_continue(
-                        self.db, t.get("project_id"),
-                        f"第{(t.get('payload') or {}).get('chapter_number')}章执行中断且超过最大尝试次数，自动续写停止，需人工处理")
+                    await self._fail_chapter_side_effects(
+                        t, f"第{(t.get('payload') or {}).get('chapter_number')}章执行中断且超过最大尝试次数，自动续写停止，需人工处理")
             else:
                 ok = await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
                     "locked_by": None, "execution_token": None, "lease_expires_at": None,
@@ -112,10 +112,24 @@ class Worker:
             pid = cand.get("project_id")
             if pid is not None and per_project.get(pid, 0) >= project_limit:
                 continue
+            # claim 前查 max_attempts：已达上限的 PENDING 直接终结，不再领取
+            if int(cand.get("attempts") or 0) >= int(cand.get("max_attempts") or 3):
+                ok = await self.db.transition_task(
+                    cand, "FAILED", "任务已达到最大尝试次数",
+                    extra_set={"error": "已达到最大尝试次数", "finished_at": now(),
+                               "locked_by": None, "execution_token": None,
+                               "lease_expires_at": None},
+                    expect={"status": "PENDING"})
+                if ok and cand.get("task_type") == "write_chapter":
+                    await self._fail_chapter_side_effects(
+                        cand, "任务已达到最大尝试次数，自动续写停止，需人工处理")
+                continue
             token = new_id("exec_")
             updated = await self.db.col("agent_tasks").find_one_and_update(
                 {"_id": cand["_id"], "status": "PENDING", "paused": False,
-                 "cancel_requested": False},
+                 "cancel_requested": False,
+                 "$expr": {"$lt": [{"$ifNull": ["$attempts", 0]},
+                                    {"$ifNull": ["$max_attempts", 3]}]}},
                 {"$set": {"status": "RUNNING", "locked_by": self.worker_id,
                           "execution_token": token,
                           "lease_expires_at": now() + timedelta(seconds=lease),
@@ -329,6 +343,9 @@ class Worker:
                     expect=expect)
                 if ok:
                     await production.cancel_split_children(self.db, task_id)
+                    if task_type == "write_chapter":
+                        await self._fail_chapter_side_effects(
+                            task, "任务被用户取消，自动续写停止")
             return {"cancelled": True}
         except production.LeaseLost:
             logger.warning("task %s lease lost, aborting stale execution", task_id)

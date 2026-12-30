@@ -251,11 +251,30 @@ async def resolve_compliance(check_id: str, payload: ResolveIn, db: Database = D
     r = await db.col("compliance_checks").find_one({"_id": check_id})
     if not r:
         raise HTTPException(status_code=404, detail="合规检查记录不存在")
+    if payload.action not in ("confirm_quarantine", "release_requires_rewrite",
+                              "release", "note"):
+        raise HTTPException(status_code=400, detail="未知处理动作")
     res = await db.col("compliance_checks").update_one({"_id": check_id}, {"$set": {
         "resolution": {"note": payload.resolution, "action": payload.action, "resolved_at": now()},
         "updated_at": now()}})
     if res.matched_count == 0:
         raise HTTPException(status_code=404, detail="合规检查记录不存在")
+    if payload.action in ("release_requires_rewrite", "release"):
+        # 释放隔离路径：章节/任务由 QUARANTINED 转 FAILED 待改写重产，
+        # 不直接放行发布（改写后须重新走三路审查）
+        await db.col("chapters").update_one(
+            {"_id": r.get("chapter_id"), "status": "QUARANTINED"},
+            {"$set": {"status": "FAILED", "publish_status": "blocked",
+                      "updated_at": now()}})
+        task = await db.col("agent_tasks").find_one(
+            {"project_id": r.get("project_id"), "task_type": "write_chapter",
+             "payload.chapter_number": r.get("chapter_number"),
+             "status": "QUARANTINED"})
+        if task:
+            await db.transition_task(
+                task, "FAILED", "合规隔离已人工释放，待改写后重新生产",
+                extra_set={"error": "合规隔离已释放，待改写", "finished_at": now()},
+                expect={"status": "QUARANTINED"})
     await db.log("compliance", f"记录合规问题处理结果：{payload.action} - {payload.resolution[:80]}",
                  project_id=r.get("project_id"), check_id=check_id)
     return ok(serialize(await db.col("compliance_checks").find_one({"_id": check_id})), "处理结果已记录")

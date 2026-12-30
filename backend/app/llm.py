@@ -106,13 +106,19 @@ def _usage_from_payload(data: Any) -> dict | None:
         u = err.get("usage") if isinstance(err, dict) else None
     if not isinstance(u, dict):
         return None
-    try:
-        prompt = int(u.get("prompt_tokens", u.get("input_tokens", 0)) or 0) \
-            + int(u.get("cache_creation_input_tokens", 0) or 0) \
-            + int(u.get("cache_read_input_tokens", 0) or 0)
-        completion = int(u.get("completion_tokens", u.get("output_tokens", 0)) or 0)
-    except (TypeError, ValueError):
-        return None
+    def _n(v) -> int:
+        if v is None or isinstance(v, bool):
+            return 0
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0
+        import math as _m
+        return int(f) if _m.isfinite(f) and f > 0 else 0
+    prompt = _n(u.get("prompt_tokens", u.get("input_tokens"))) \
+        + _n(u.get("cache_creation_input_tokens")) \
+        + _n(u.get("cache_read_input_tokens"))
+    completion = _n(u.get("completion_tokens", u.get("output_tokens")))
     if prompt <= 0 and completion <= 0:
         return None
     return {"prompt_tokens": prompt, "completion_tokens": completion}
@@ -267,15 +273,13 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
             data = _json_or_none(resp_text)
             if not isinstance(data, dict):
                 raise LLMError("模型响应不是合法 JSON 对象")
-            content = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
-            tool_uses = [b for b in data.get("content", []) if b.get("type") == "tool_use"]
+            _blocks = data.get("content") if isinstance(data.get("content"), list) else []
+            content = "".join(str(b.get("text") or "") for b in _blocks
+                              if isinstance(b, dict) and b.get("type") == "text")
+            tool_uses = [b for b in _blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
             if not content and tool_uses:
                 content = json.dumps({"tool_calls": tool_uses}, ensure_ascii=False)
-            u = data.get("usage", {})
-            usage = {"prompt_tokens": int(u.get("input_tokens", 0))
-                     + int(u.get("cache_creation_input_tokens", 0))
-                     + int(u.get("cache_read_input_tokens", 0)),
-                     "completion_tokens": int(u.get("output_tokens", 0))}
+            usage = _usage_from_payload(data) or {"prompt_tokens": 0, "completion_tokens": 0}
             return content, usage, data
         # OpenAI 兼容（OpenAI / Qwen / MiMo / 其他）
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
@@ -325,14 +329,14 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         choices = data.get("choices") or []
         if not choices:
             raise LLMError("响应中没有 choices", usage=_usage_from_payload(data))
-        msg = choices[0].get("message") or {}
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+        msg = msg if isinstance(msg, dict) else {}
         content = msg.get("content")
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if content is None and msg.get("tool_calls"):
             content = json.dumps({"tool_calls": msg["tool_calls"]}, ensure_ascii=False)
-        u = data.get("usage") or {}
-        usage = {"prompt_tokens": int(u.get("prompt_tokens", 0)), "completion_tokens": int(u.get("completion_tokens", 0))}
+        usage = _usage_from_payload(data) or {"prompt_tokens": 0, "completion_tokens": 0}
         return content or "", usage, data
 
 
@@ -416,7 +420,6 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
         prompt_chars += len(json.dumps(tools, ensure_ascii=False))
     # 中文约 1 字/token 以上，按 chars/1 估；取链上最贵模型（软上限，见文档）
     estimate = max((_cost(c, prompt_chars, int(max_tokens)) for c in chain), default=0.0)
-    await _check_budget(db, project_id, estimate_cost=estimate)
     # 单任务调用上限（含失败尝试）：按 model_usage 已记录次数计数
     call_limit = int(settings.get("max_llm_calls_per_task") or 0)
     errors: list[str] = []
@@ -429,6 +432,10 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
         model_max = int(cfg.get("max_output_tokens") or 0)
         use_max_tokens = min(int(max_tokens), model_max) if model_max > 0 else int(max_tokens)
         for attempt in range(max_retries + 1):
+            # 预算每 attempt 复查：重试/切备用模型前已花费可能已达上限
+            await _check_budget(
+                db, project_id,
+                estimate_cost=_cost(cfg, prompt_chars, use_max_tokens))
             if not await _reserve_call(task_id, call_limit, db):
                 raise CallLimitExceeded(
                     f"单任务 LLM 调用已达上限 {call_limit} 次（max_llm_calls_per_task），停止继续调用")
@@ -571,6 +578,11 @@ async def probe_model(db: Database, cfg: dict) -> dict:
                 "error": f"base_url 校验失败：{e}"}
     result: dict[str, Any] = {"supports_json_mode": False, "supports_tool_calls": False,
                               "supports_streaming": False, "reachable": False, "latency_ms": None, "error": None}
+    try:
+        await _check_budget(db, None, estimate_cost=_cost(cfg, 200, 200))
+    except BudgetExceeded as e:
+        result["error"] = f"费用预算已达上限，探测未执行：{e}"
+        return result
     started = time.perf_counter()
     try:
         content, usage, _ = await _do_request(
@@ -678,6 +690,11 @@ async def health_check(db: Database, cfg: dict) -> dict:
     base = (cfg.get("base_url") or "").rstrip("/")
     ok = False
     err = None
+    try:
+        await _check_budget(db, None, estimate_cost=_cost(cfg, 50, 50))
+    except BudgetExceeded as e:
+        return {"healthy": False, "error": f"费用预算已达上限，健康检查未执行：{e}",
+                "checked_at": iso(now())}
     try:
         await asyncio.to_thread(validate_model_base_url, cfg.get("base_url") or "",
                                 resolve_dns=True)

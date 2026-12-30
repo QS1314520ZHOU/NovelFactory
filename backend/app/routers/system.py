@@ -730,6 +730,55 @@ async def create_backup(db: Database = Depends(get_db)):
     return ok(res, "备份已创建")
 
 
+class RestoreIn(BaseModel):
+    filename: str
+    confirm: bool = False
+
+
+@router.post("/system/backups/restore")
+async def restore_backup(payload: RestoreIn, db: Database = Depends(get_db)):
+    """正式恢复入口：整库替换（manifest 校验 + staging + 回滚保护）。"""
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="恢复将整库替换现有数据，必须 confirm=true")
+    name = payload.filename.strip()
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        raise HTTPException(status_code=400, detail="备份文件名不合法")
+    from ..db import restore_database
+    try:
+        res = await restore_database(db, config.BACKUP_DIR / name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await db.log("backup", f"数据库已从备份恢复：{name}（{res['documents']} 条文档）",
+                 level="WARNING")
+    return ok(res, "数据库已恢复")
+
+
+@router.post("/system/secret/rotate")
+async def rotate_secret(db: Database = Depends(get_db)):
+    """密钥轮换重加密：把全部模型 api_key_enc 重加密为当前第一把主密钥。
+
+    轮换流程：NF_SECRET_KEY 设为「新key,旧key」重启 -> 调本接口 ->
+    确认后去掉旧 key。MultiFernet 解密兼容旧 key，rotate 后只剩新 key。
+    """
+    from ..security import rotate_secret_value
+    rotated = 0
+    async for m in db.col("model_configs").find({}):
+        enc = m.get("api_key_enc")
+        if not enc:
+            continue
+        try:
+            new_enc = rotate_secret_value(enc)
+        except Exception:
+            raise HTTPException(status_code=400,
+                                detail=f"模型「{m.get('name')}」密钥无法解密，轮换中止")
+        await db.col("model_configs").update_one(
+            {"_id": m["_id"], "api_key_enc": enc},
+            {"$set": {"api_key_enc": new_enc, "updated_at": now()}})
+        rotated += 1
+    await db.log("security", f"密钥轮换重加密完成：{rotated} 个模型密钥", level="WARNING")
+    return ok({"rotated": rotated}, "密钥轮换重加密完成")
+
+
 @router.get("/system/backups")
 async def list_backups():
     files = []

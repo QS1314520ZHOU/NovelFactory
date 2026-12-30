@@ -8,7 +8,9 @@ from typing import Any
 
 from pymongo.errors import DuplicateKeyError
 
-from .checks import merge_issues, normalize_bool, normalize_issues, normalize_risk
+from .checks import (ReviewValidationError, merge_issues, normalize_bool,
+                     normalize_issues, normalize_risk, strict_risk,
+                     validate_review_issues, verify_evidence)
 from .context import context_as_prompt
 from .db import Database
 from .llm import LLMJsonError, call_json, call_llm
@@ -590,9 +592,20 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
                       + draft[-6000:])
     else:
         draft_view = draft
-    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n【审稿意见（第{round_no}轮返工）】\n"
-            + safe_json_dumps(issues, ensure_ascii=False)[:4000]
-            + "\n请输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
+    # 审稿意见逐条编号、全量传入不截断（截断会丢问题导致返工漏改）；
+    # 只保留必要字段压缩体积，条数再多也不丢。
+    compact = [{"no": i + 1, "type": it.get("type"), "severity": it.get("severity"),
+                "evidence": it.get("evidence"), "location": it.get("location"),
+                "suggestion": it.get("suggestion"),
+                **({"original": it.get("original"), "replacement": it.get("replacement")}
+                   if it.get("original") else {})}
+               for i, it in enumerate(issues or []) if isinstance(it, dict)]
+    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n"
+            f"【审稿意见（第{round_no}轮返工，共 {len(compact)} 条，须逐条关闭）】\n"
+            + safe_json_dumps(compact, ensure_ascii=False)
+            + "\n请逐条解决以上每一条审稿意见（尤其 critical/major 与错别字），"
+              "修订稿中不得再出现意见 evidence 指出的原文问题；"
+              "输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
     fallback = (ctx.get("chapter_plan") or {}).get("title") or f"第{ctx['chapter_number']}章"
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_revise", system=system, user=user, ctx=ctx, task_id=task_id,
@@ -702,19 +715,31 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
                 key in raw_scores and not isinstance(raw_scores[key], bool)
                 and isinstance(raw_scores[key], (int, float))
                 and math.isfinite(float(raw_scores[key]))
+                and 0 <= float(raw_scores[key]) <= 100
                 for key, _ in QUALITY_DIMS)
+            chunk_issues = None
+            if valid:
+                try:
+                    # 畸形 issues/未知 severity fail-closed 重试，不降级放行
+                    chunk_issues = validate_review_issues(
+                        candidate.get("issues"), field="issues")
+                except ReviewValidationError:
+                    valid = False
             if valid:
                 parsed = candidate
+                parsed["_validated_issues"] = verify_evidence(chunk_issues, chunk)
                 break
-            user = user + ("\n上一次输出 scores 缺失或包含非数值/非有限值。"
-                           "请重新输出完整 JSON，scores 六个维度都必须是 0-100 的数字。")
+            user = user + ("\n上一次输出无效（scores 缺失/非数值/越界，或 issues 畸形/"
+                           "severity 未知）。请重新输出完整 JSON：scores 六维度 0-100 数字，"
+                           "issues 为数组且每条 severity 只能是 critical/major/minor，"
+                           "evidence 必须逐字引用原文。")
         if parsed is None:
-            raise LLMJsonError("质量审查 scores 无效（缺维度或非有限数值），拒绝按 0 分判定")
+            raise LLMJsonError("质量审查输出无效（scores/issues 畸形或 severity 未知），拒绝猜测判定")
         weight = max(1, len(chunk))
         total_weight += weight
         for key, _label in QUALITY_DIMS:
             weighted[key] += max(0.0, min(100.0, float(parsed["scores"][key]))) * weight
-        all_issues.extend(normalize_issues(parsed.get("issues")))
+        all_issues.extend(parsed.get("_validated_issues") or [])
         if parsed.get("summary"):
             summaries.append(str(parsed["summary"]))
     scores = {key: round(weighted[key] / total_weight, 1) for key, _ in QUALITY_DIMS}
@@ -752,14 +777,36 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
                 + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{chunk}\n"
                 f"【系统相似度初筛（8-gram 片段重合）】{safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]}\n"
                 f"【已知来源引用记录】{safe_json_dumps((sources or [])[:10], ensure_ascii=False)[:800]}\n请输出原创性审查 JSON。")
-        res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
-                              user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
-        last_res = res
-        parsed = res["parsed"] if isinstance(res["parsed"], dict) else {}
-        risks.append(normalize_risk(parsed.get("risk_level")))
-        if isinstance(parsed.get("similarities"), list):
-            similarities.extend(parsed["similarities"])
-        all_issues.extend(normalize_issues(parsed.get("issues")))
+        parsed = None
+        chunk_issues: list[dict] = []
+        for attempt in range(2):
+            res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
+                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
+            last_res = res
+            candidate = res["parsed"] if isinstance(res["parsed"], dict) else {}
+            try:
+                # 坏结构 fail-closed：risk 未知/issues 畸形/similarities 非列表一律重试后抛错
+                if strict_risk(candidate.get("risk_level")) is None:
+                    raise ReviewValidationError(
+                        f"risk_level 未知：{candidate.get('risk_level')!r}")
+                chunk_issues = validate_review_issues(
+                    candidate.get("issues"), field="issues")
+                if not isinstance(candidate.get("similarities"), list):
+                    raise ReviewValidationError("similarities 不是列表")
+                if any(not isinstance(x, dict) for x in candidate["similarities"]):
+                    raise ReviewValidationError("similarities 含非对象条目")
+            except ReviewValidationError:
+                user = user + ("\n上一次输出结构无效。请重新输出：risk_level 只能是低/中/高，"
+                               "issues/similarities 为数组，severity 只能是 critical/major/minor，"
+                               "evidence 必须逐字引用原文。")
+                continue
+            parsed = candidate
+            break
+        if parsed is None:
+            raise LLMJsonError("原创性审查输出结构无效（risk/issues 畸形），拒绝猜测判定")
+        risks.append(strict_risk(parsed.get("risk_level")))
+        similarities.extend(parsed["similarities"])
+        all_issues.extend(verify_evidence(chunk_issues, chunk))
         if parsed.get("summary"):
             summaries.append(str(parsed["summary"]))
     risk = _max_risk(risks)
@@ -802,15 +849,29 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
             candidate = res["parsed"] if isinstance(res["parsed"], dict) else {}
             # passed 归一化：字符串 "false" 不得被 bool() 判为 True；无法判定重试
             passed = normalize_bool(candidate.get("passed"))
+            try:
+                if strict_risk(candidate.get("risk_level")) is None:
+                    raise ReviewValidationError(
+                        f"risk_level 未知：{candidate.get('risk_level')!r}")
+                chunk_violations = validate_review_issues(
+                    candidate.get("violations"), field="violations")
+            except ReviewValidationError:
+                passed = None
+                chunk_violations = []
             if passed is not None:
                 parsed = candidate
+                parsed["_validated_violations"] = verify_evidence(
+                    chunk_violations, chunk)
                 break
-            user = user + "\n上一次输出 passed 不是布尔值。请重新输出，passed 必须是 true 或 false。"
+            user = user + ("\n上一次输出无效（passed 非布尔、risk_level 未知或 violations 畸形/"
+                           "severity 未知）。请重新输出：passed 必须是 true/false，"
+                           "risk_level 只能是无/低/中/高，severity 只能是 critical/major/minor，"
+                           "evidence 必须逐字引用原文。")
         if parsed is None:
-            raise LLMJsonError("合规审查 passed 无法判定（非布尔值），拒绝猜测通过与否")
-        risk = normalize_risk(parsed.get("risk_level"))
+            raise LLMJsonError("合规审查输出无效（passed/risk/violations 畸形），拒绝猜测通过与否")
+        risk = strict_risk(parsed.get("risk_level"))
         risks.append(risk)
-        violations = normalize_issues(parsed.get("violations"))
+        violations = parsed.get("_validated_violations") or []
         all_violations.extend(violations)
         # 风险高或存在 critical/major 违规时强制不通过，不信模型自报 passed
         if risk == "高" or any(v.get("severity") in ("critical", "major") for v in violations):
@@ -832,8 +893,10 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
 
 # ============ 记忆管理 ============
 _MEMORY_FIELDS = ("characters_appearing", "events", "character_changes", "timeline",
-                  "foreshadow_changes", "facts", "unresolved_conflicts")
-_CHANGE_FIELDS = {"location", "condition", "goal", "knowledge", "relation"}
+                  "foreshadow_changes", "facts", "unresolved_conflicts",
+                  "new_characters")
+_CHANGE_FIELDS = {"location", "condition", "goal", "knowledge", "relation",
+                  "ability", "inventory", "injury", "age", "identity"}
 _FORESHADOW_ACTIONS = {"plant", "advance", "resolve", "payoff"}
 
 
@@ -895,6 +958,21 @@ def validate_memory(parsed) -> dict:
         foreshadows.append({"title": str(f["title"]).strip(), "action": action,
                             "description": str(f.get("description") or "")})
     out["foreshadow_changes"] = foreshadows
+    new_chars = []
+    for c in out.get("new_characters") or []:
+        if isinstance(c, str) and c.strip():
+            new_chars.append({"name": c.strip(), "role": "配角", "identity": "",
+                              "personality": "", "motivation": ""})
+        elif isinstance(c, dict) and str(c.get("name") or "").strip():
+            new_chars.append({
+                "name": str(c["name"]).strip()[:30],
+                "role": str(c.get("role") or "配角")[:20],
+                "identity": str(c.get("identity") or "")[:200],
+                "personality": str(c.get("personality") or "")[:200],
+                "motivation": str(c.get("motivation") or "")[:200]})
+        else:
+            raise ValueError("memory.new_characters 含无效条目")
+    out["new_characters"] = new_chars
     return out
 
 
@@ -918,12 +996,15 @@ def _merge_memory(parts: list[dict]) -> dict:
 async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None) -> dict:
     system = S("memory_extract", "记忆管理 Agent，从已通过审查的章节中提取结构化事实并更新长期记忆",
         '{"summary":str,"characters_appearing":[str],'
+        '"new_characters":[{"name":str,"role":str,"identity":str,"personality":str,"motivation":str}],'
         '"events":[{"event":str,"event_type":"主线|支线|人物|伏笔|其他","characters":[str]}],'
-        '"character_changes":[{"character":str,"field":"location|condition|goal|knowledge|relation","from":str,"to":str,"reason":str}],'
+        '"character_changes":[{"character":str,"field":"location|condition|goal|knowledge|relation|ability|inventory|injury|age|identity","from":str,"to":str,"reason":str}],'
         '"timeline":[{"time_marker":str,"event":str}],'
         '"foreshadow_changes":[{"title":str,"action":"plant|advance|resolve","description":str}],'
         '"facts":[str],"unresolved_conflicts":[str]}',
-        "只提取正文中明确发生的事实；character_changes 必须如实反映本章结束时人物状态变化（例如受伤、失去物品、得知秘密、位置变化）。")
+        "只提取正文中明确发生的事实；character_changes 必须如实反映本章结束时人物状态变化"
+        "（位置/状态/目标/已知信息/关系/能力增减/物品得失/伤势/年龄/身份变化，condition 只写单一状态、"
+        "伤势用 injury 单独记录不要互相覆盖）；本章新出场且此前未建档的人物填入 new_characters。")
     chunks = _text_chunks(text, 9000)
     parts: list[dict] = []
     last_res: dict = {}
@@ -942,7 +1023,7 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
             except ValueError as e:
                 user = user + (f"\n上一次输出结构无效（{e}）。请严格按给定 JSON 结构重新输出，"
                                "列表字段必须是数组，character_changes.field 只能是 "
-                               "location/condition/goal/knowledge/relation。")
+                               "location/condition/goal/knowledge/relation/ability/inventory/injury/age/identity。")
         if validated is None:
             raise LLMJsonError("记忆提取输出结构无效，拒绝落坏库")
         parts.append(validated)

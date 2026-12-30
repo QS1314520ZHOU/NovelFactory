@@ -217,9 +217,14 @@ def test_quality_convergence_rules():
     r = evaluate_quality(scores=scores, total=total, pass_score=85,
                          issues=[], det_issues=[])
     assert r["passed"] is False and r["dimension_fail"] is True
-    assert r["low_dimensions"] == [{"dimension": "coherence", "score": 30.0}]
-    # 维度恰好等于下限 50 通过护栏
+    assert r["low_dimensions"] == [{"dimension": "coherence", "score": 30.0, "floor": 65.0}]
+    # 连贯维度下限已提高到 65（二阶段审计）：50 不再通过，恰好 65 通过护栏
     scores = _scores(95, coherence=50)
+    total = round(sum(scores.values()) / 6, 1)
+    r = evaluate_quality(scores=scores, total=total, pass_score=85,
+                         issues=[], det_issues=[])
+    assert r["passed"] is False and r["dimension_fail"] is True
+    scores = _scores(95, coherence=65)
     total = round(sum(scores.values()) / 6, 1)
     r = evaluate_quality(scores=scores, total=total, pass_score=85,
                          issues=[], det_issues=[])

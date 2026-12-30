@@ -43,6 +43,9 @@ async def _backup_loop(db: Database) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from .security import validate_secret_key, install_log_redaction
+    validate_secret_key()  # 密钥文件/环境密钥启动校验，坏密钥拒绝启动
+    install_log_redaction()
     db = Database(config.MONGODB_URI, config.DB_NAME)
     await db.init_indexes()
     await ensure_preset_sources(db)
@@ -82,10 +85,24 @@ async def limit_request_body(request: Request, call_next):
             try:
                 too_big = int(length) > MAX_REQUEST_BODY_BYTES
             except ValueError:
-                too_big = False
-        else:
-            body = await request.body()  # Starlette 缓存后下游仍可读
-            too_big = len(body) > MAX_REQUEST_BODY_BYTES
+                too_big = True  # 畸形 Content-Length fail-closed
+        if not too_big:
+            # chunked/无长度声明：流式累计，超限即停读（不先全量载入内存）。
+            # Starlette 会缓存已读 body 供下游使用；超限直接 413 不进业务层。
+            total = 0
+            chunks: list[bytes] = []
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_REQUEST_BODY_BYTES:
+                    too_big = True
+                    break
+                chunks.append(chunk)
+            if not too_big:
+                body = b"".join(chunks)
+                request._body = body  # noqa: SLF001 - 供下游 request.body()/json() 复用
+                async def _receive():
+                    return {"type": "http.request", "body": body, "more_body": False}
+                request._receive = _receive  # noqa: SLF001
         if too_big:
             return JSONResponse(status_code=413, content={
                 "success": False, "error": {"code": 413,

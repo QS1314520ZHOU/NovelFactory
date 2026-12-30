@@ -761,11 +761,16 @@ async def run_market_research(
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
 
-    # 清理崩溃遗留的超时运行锁，避免自动研究永久停摆。
+    # 清理崩溃遗留的僵尸锁：心跳超过 30 分钟未更新（或无心跳且启动超 2 小时）
+    stale_hb = started - timedelta(minutes=30)
     stale_before = started - timedelta(hours=2)
     await db.col("market_research_runs").update_many(
-        {"status": "running", "started_at": {"$lt": stale_before}},
-        {"$set": {"status": "failed", "error": "运行超时中断，已释放研究锁",
+        {"status": "running",
+         "$or": [{"heartbeat_at": {"$lt": stale_hb}},
+                 {"heartbeat_at": None, "started_at": {"$lt": stale_before}},
+                 {"heartbeat_at": {"$exists": False},
+                  "started_at": {"$lt": stale_before}}]},
+        {"$set": {"status": "failed", "error": "运行超时中断（心跳停止），已释放研究锁",
                   "finished_at": started, "updated_at": now()},
          "$unset": {"active_key": ""}})
 
@@ -788,6 +793,7 @@ async def run_market_research(
         "topic_batch_id": None,
         "topic_candidate_ids": [],
         "error": "",
+        "heartbeat_at": started,
         "created_at": now(),
         "updated_at": now(),
     }
@@ -816,6 +822,9 @@ async def run_market_research(
         for index, source in enumerate(sources):
             if index and source_delay_seconds > 0:
                 await asyncio.sleep(source_delay_seconds)  # 来源间限速
+            await db.col("market_research_runs").update_one(
+                {"_id": run_id, "status": "running"},
+                {"$set": {"heartbeat_at": now(), "updated_at": now()}})
             source_results.append(await _collect_source(
                 db, source, run_id=run_id, collected_at=started,
                 focus_keywords=focus, fetcher=fetch))
@@ -843,6 +852,9 @@ async def run_market_research(
             force_generate or inserted > 0 or not has_report)
         if should_generate:
             try:
+                await db.col("market_research_runs").update_one(
+                    {"_id": run_id, "status": "running"},
+                    {"$set": {"heartbeat_at": now(), "updated_at": now()}})
                 report_doc = await _create_report(
                     db, entries, focus_keywords=focus, run_id=run_id)
                 report_id = report_doc["_id"]
@@ -937,7 +949,13 @@ async def maybe_run_due_market_research(
     latest = await db.col("market_research_runs").find_one(
         {}, sort=[("started_at", -1)])
     if latest and latest.get("status") == "running":
-        return None
+        hb = latest.get("heartbeat_at") or latest.get("started_at")
+        if isinstance(hb, datetime):
+            if hb.tzinfo is None:
+                hb = hb.replace(tzinfo=timezone.utc)
+            if current - hb <= timedelta(minutes=30):
+                return None  # 仍在正常运行
+        # 僵尸锁：交给 run_market_research 清理后重新运行，不永久停摆
     last_attempt = latest.get("started_at") if latest else None
     if isinstance(last_attempt, datetime):
         if last_attempt.tzinfo is None:

@@ -197,6 +197,15 @@ async def test_publish_package_grouped_by_volume(api):
         await db.col("compliance_checks").insert_one({
             "_id": comp_id, "project_id": pid, "chapter_id": cid, "passed": True,
             "version_number": 1, "created_at": now(), "updated_at": now()})
+        # 发布包复检三路（二阶段审计）：质量/原创通过记录须齐全
+        await db.col("reviews").insert_one({
+            "_id": new_id("rev_"), "project_id": pid, "chapter_id": cid,
+            "chapter_number": n, "passed": True, "version_number": 1,
+            "total": 90, "issues": [], "created_at": now()})
+        await db.col("originality_checks").insert_one({
+            "_id": new_id("orig_"), "project_id": pid, "chapter_id": cid,
+            "chapter_number": n, "passed": True, "version_number": 1,
+            "risk_level": "低", "issues": [], "created_at": now()})
         await db.col("chapters").insert_one({
             "_id": cid, "project_id": pid, "chapter_number": n,
             "title": f"章节标题{n}", "content": "\n\n".join(f"第{n}章第{i}段" + chr(0x4e00 + n * 100 + i) * 380 for i in range(6)), "word_count": 2400,

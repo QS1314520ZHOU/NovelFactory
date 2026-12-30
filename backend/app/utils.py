@@ -90,8 +90,16 @@ def serialize(doc: Any) -> Any:
     if isinstance(doc, dict):
         out = {}
         for k, v in doc.items():
-            if k in ("shingle_hashes", "shingle_backfilled", "applied_memory_ids"):
-                continue  # 内部字段不下发（哈希数组每章可达上百 KB）
+            if k in ("shingle_hashes", "shingle_backfilled", "applied_memory_ids",
+                     "execution_token", "api_key_enc", "_plain_key"):
+                continue  # 内部/敏感字段不下发
+            if k == "checkpoint" and isinstance(v, dict):
+                # 只下发检查点摘要，不回全文（正文/pending_issues 等体积大且含内部状态）
+                out["checkpoint"] = {ck: serialize(v.get(ck)) for ck in
+                            ("stage", "round", "rework_count", "current_version_number",
+                             "current_title", "memory_version", "split_to_chapter")
+                            if v.get(ck) is not None}
+                continue
             key = "id" if k == "_id" else k
             out[key] = serialize(v)
         return out

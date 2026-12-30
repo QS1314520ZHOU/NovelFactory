@@ -140,14 +140,37 @@ def _typo_issue(original: str, replacement: str, text: str, idx: int) -> dict:
             "suggestion": f"「{original}」→「{replacement}」"}
 
 
-def check_typos(text: str) -> list[dict]:
-    """常见错别字/的得地误用/重复字确定性初筛（minor，喂校对修正/返工）。"""
+def _protected_spans(body: str, protected_terms) -> list[tuple[int, int]]:
+    spans = []
+    for term in protected_terms or []:
+        t = str(term or "").strip()
+        if len(t) < 2:
+            continue
+        start = 0
+        while True:
+            idx = body.find(t, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(t)))
+            start = idx + len(t)
+    return spans
+
+
+def check_typos(text: str, protected_terms=None) -> list[dict]:
+    """常见错别字/的得地误用/重复字确定性初筛（minor，喂校对修正/返工）。
+
+    protected_terms 为人物/地点/术语表：命中落在专名区间内不报，
+    防把人名地名自创术语当错别字自动改坏。
+    """
     body = text or ""
+    protected = _protected_spans(body, protected_terms)
     issues: list[dict] = []
     seen_spans: list[tuple[int, int]] = []
 
     def _add(original: str, replacement: str, idx: int) -> None:
         span = (idx, idx + len(original))
+        if any(span[0] < e and s < span[1] for s, e in protected):
+            return  # 专名保护：不报、不自动改
         if any(span[0] < e and s < span[1] for s, e in seen_spans):
             return
         seen_spans.append(span)
@@ -169,6 +192,9 @@ def check_typos(text: str) -> list[dict]:
             idx = body.find(wrong, start)
             if idx < 0:
                 break
+            if any(idx < e and s < idx + len(wrong) for s, e in protected):
+                start = idx + len(wrong)
+                continue
             window = body[max(0, idx - 12):idx + len(wrong) + 12]
             if re.search(ctx_pat, window):
                 _add(wrong, right, idx)
@@ -251,7 +277,8 @@ def parse_typo_fix(issue: dict) -> tuple[str, str] | None:
     return original, replacement
 
 
-def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], list[dict]]:
+def apply_typo_fixes(text: str, issues: list[dict],
+                     protected_terms=None) -> tuple[str, list[dict], list[dict]]:
     """轻量校对修正：只替换能在正文唯一定位的 typo，其余留痕不改。
 
     返回 (新正文, 已修正记录, 未修正记录含原因)。不编造替换：
@@ -272,6 +299,12 @@ def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], li
             skipped.append({"issue": issue, "reason": "改法无法解析，未自动修正，需人工校对"})
             continue
         original, replacement = fix
+        # 专名保护：原文片段本身是/包含专名，或替换会改动专名，一律不自动改
+        _terms = [str(t).strip() for t in (protected_terms or []) if len(str(t).strip()) >= 2]
+        if any(t in original or original in t for t in _terms):
+            skipped.append({"original": original, "replacement": replacement,
+                            "reason": "涉及人物/地点/术语专名，未自动修正，需人工校对"})
+            continue
         if (original, replacement) in seen_fix:
             continue  # 同一修正重复上报只处理一次
         seen_fix.add((original, replacement))
@@ -302,12 +335,17 @@ def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], li
 
 
 def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0,
-                       word_count_tolerance_ratio: float = 1.15) -> dict:
+                       word_count_tolerance_ratio: float = 1.15,
+                       protected_terms=None, protagonist_names=None,
+                       include_reader_checks: bool = False) -> dict:
     wc = count_cjk_words(text)
     dup_paras = duplicate_paragraphs(text)
     rep_sents = repeated_sentences(text)
     profile = language_profile(text)
-    issues: list[dict] = check_opening_completeness(text) + check_typos(text)
+    issues: list[dict] = check_opening_completeness(text) + check_typos(
+        text, protected_terms=protected_terms)
+    if include_reader_checks:
+        issues += reader_experience_checks(text, protagonist_names=protagonist_names)
     if wc < word_count_min:
         issues.append({"type": "内容完整性", "severity": "major",
                        "evidence": f"全章仅 {wc} 字（要求不少于 {word_count_min} 字）",
@@ -356,11 +394,18 @@ def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max:
             "profile": profile, "issues": issues}
 
 
-def check_duplicate_opening(text: str, prev_text: str) -> list[dict]:
-    """与上一章开头/结尾过度雷同检测。"""
+def check_duplicate_opening(text: str, prev_text: str,
+                            prev_opening: str | None = None) -> list[dict]:
+    """与上一章开头/结尾过度雷同检测。
+
+    prev_opening 须传上一章开头原文（只传结尾 tail 时开头比对无从谈起）；
+    未传时退化为用 prev_text 首段（兼容旧调用）。
+    """
     issues = []
     cur_p = split_paragraphs(text)
     prev_p = split_paragraphs(prev_text or "")
+    if prev_opening:
+        prev_p = split_paragraphs(prev_opening)[:1] + prev_p
     if cur_p and prev_p:
         a = shingles(cur_p[0], 6)
         b = shingles(prev_p[0], 6)
@@ -410,8 +455,9 @@ def _direct_action_sentences(text: str, name: str) -> tuple[list[str], list[str]
             continue
         if not any(p.search(sent) for p in patterns):
             continue
-        context = (sentences[i - 1] if i > 0 else "") + sent
-        if _MEMORY_CONTEXT.search(context):
+        # 豁免只认同句内的回忆/梦境标记：上一句写回忆、本句人物直接行动
+        # 仍是矛盾，不能借邻句豁免
+        if _MEMORY_CONTEXT.search(sent):
             continue
         if re.search(r"仿佛|似乎|好像|宛如|如同|错觉|看错", sent):
             ambiguous.append(sent)
@@ -483,7 +529,7 @@ def detect_contradictions(text: str, ctx: dict) -> list[dict]:
             for m in re.finditer(r"第([一二三四五六七八九十百两\d]+)天", sent):
                 d = _cn_to_int(m.group(1))
                 if d is not None and d < latest and not _MEMORY_CONTEXT.search(sent):
-                    issues.append({"type": "时间线矛盾", "severity": "minor",
+                    issues.append({"type": "时间线矛盾", "severity": "major",
                                    "evidence": f"正文写「第{d}天」，而前文时间线已推进到「第{latest}天」",
                                    "location": "正文时间描述",
                                    "suggestion": "核对时间线，统一为最新时间锚点或补充倒叙说明"})
@@ -537,14 +583,17 @@ def originality_similarity(text: str, compare_docs: list[dict],
 
 
 def merge_issues(*lists: list[dict]) -> list[dict]:
+    """合并问题列表：只去完全相同条目，不丢同类型/同证据前缀的不同问题。"""
     out = []
     seen = set()
     for lst in lists:
         for it in lst or []:
-            if is_typo_issue(it) and it.get("original"):
-                key = ("typo", it.get("original"), it.get("replacement"))
-            else:
-                key = (it.get("type"), str(it.get("evidence"))[:40], it.get("location"))
+            if not isinstance(it, dict):
+                continue
+            key = (it.get("type"), it.get("category"), it.get("severity"),
+                   str(it.get("evidence") or ""), str(it.get("location") or ""),
+                   str(it.get("suggestion") or ""), str(it.get("original") or ""),
+                   str(it.get("replacement") or ""))
             if key in seen:
                 continue
             seen.add(key)
@@ -597,3 +646,223 @@ def normalize_bool(value) -> bool | None:
     if v in ("false", "no", "n", "0", "否", "不通过", "不合格"):
         return False
     return None
+
+
+# ============ 审稿输出严格校验与 evidence 验真 ============
+class ReviewValidationError(ValueError):
+    """审稿模型输出畸形（未知 severity/risk、issues 非列表等）：fail-closed。"""
+
+
+def strict_severity(value) -> str | None:
+    """严格 severity：只认已知值，未知返回 None（不静默降 minor）。"""
+    v = str(value or "").strip().lower()
+    return _SEVERITY_MAP.get(v)
+
+
+def strict_risk(value) -> str | None:
+    v = str(value or "").strip().lower().removesuffix("风险").strip()
+    return _RISK_MAP.get(v)
+
+
+def validate_review_issues(raw, *, field: str = "issues") -> list[dict]:
+    """校验审稿 issues/violations 结构；畸形抛 ReviewValidationError。
+
+    fail-closed：未知 severity、非 dict 条目、evidence 非字符串等一律
+    视为模型输出无效，由调用方重试/抛错，绝不降级放行。
+    """
+    if raw is None:
+        raise ReviewValidationError(f"{field} 缺失")
+    if not isinstance(raw, list):
+        raise ReviewValidationError(f"{field} 不是列表")
+    out = []
+    for i, it in enumerate(raw):
+        if not isinstance(it, dict):
+            raise ReviewValidationError(f"{field}[{i}] 不是对象")
+        sev = strict_severity(it.get("severity"))
+        if sev is None:
+            raise ReviewValidationError(
+                f"{field}[{i}].severity 未知：{it.get('severity')!r}")
+        for k in ("evidence", "suggestion", "location", "type", "category", "reason"):
+            if k in it and it[k] is not None and not isinstance(it[k], str):
+                raise ReviewValidationError(f"{field}[{i}].{k} 不是字符串")
+        out.append({**it, "severity": sev})
+    return out
+
+
+def _normalize_for_evidence(s: str) -> str:
+    return re.sub(r"[\s　]+", "", str(s or ""))
+
+
+def verify_evidence(issues: list[dict], text: str) -> list[dict]:
+    """evidence 验真：原文子串（容忍空白差异）才算有证据。
+
+    每条标注 evidence_verified 与 evidence_offset（精确子串位置，
+    仅空白差异命中时 offset 为规范化文本中的位置、evidence_offset_exact=False）。
+    无证据的 major/critical 不计入封顶/硬阻断计数（防模型编造证据误杀），
+    但条目保留留痕。
+    """
+    body = text or ""
+    norm_body = _normalize_for_evidence(body)
+    out = []
+    for it in issues or []:
+        item = dict(it)
+        ev = str(item.get("evidence") or "").strip()
+        # typo 类以 original 定位为准
+        probe = str(item.get("original") or "").strip() if is_typo_issue(item) else ev
+        idx = body.find(probe) if probe else -1
+        if idx >= 0:
+            item["evidence_verified"] = True
+            item["evidence_offset"] = idx
+            item["evidence_offset_exact"] = True
+        elif probe and len(_normalize_for_evidence(probe)) >= 4:
+            nidx = norm_body.find(_normalize_for_evidence(probe))
+            item["evidence_verified"] = nidx >= 0
+            item["evidence_offset"] = nidx if nidx >= 0 else None
+            item["evidence_offset_exact"] = False
+        else:
+            item["evidence_verified"] = False
+            item["evidence_offset"] = None
+            item["evidence_offset_exact"] = False
+        out.append(item)
+    return out
+
+
+def evidenced_major_count(issues: list[dict]) -> int:
+    return sum(1 for i in issues or []
+               if i.get("severity") == "major" and i.get("evidence_verified"))
+
+
+# ============ 原创局部相似（滑窗 + 最长重合） ============
+def _normalize_sim(s: str) -> str:
+    return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", str(s or ""))
+
+
+def longest_common_run(a: str, b: str, k: int = 12) -> int:
+    """两文本规范化后最长连续重合字符数（k-gram 定位 + 双向扩展）。"""
+    na, nb = _normalize_sim(a), _normalize_sim(b)
+    if len(na) < k or len(nb) < k:
+        return 0
+    pos: dict[str, list[int]] = {}
+    for i in range(len(nb) - k + 1):
+        pos.setdefault(nb[i:i + k], []).append(i)
+    best = 0
+    seen_pairs = set()
+    for i in range(len(na) - k + 1):
+        for j in pos.get(na[i:i + k], [])[:8]:
+            # 向左扩展到起点，避免同一重合段重复计算
+            x, y = i, j
+            while x > 0 and y > 0 and na[x - 1] == nb[y - 1]:
+                x -= 1
+                y -= 1
+            if (x, y) in seen_pairs:
+                continue
+            seen_pairs.add((x, y))
+            length = 0
+            while x + length < len(na) and y + length < len(nb) \
+                    and na[x + length] == nb[y + length]:
+                length += 1
+            best = max(best, length)
+    return best
+
+
+def local_similarity(text: str, other_text: str, *, window: int = 240,
+                     step: int = 120) -> dict:
+    """局部相似：滑窗 8-gram 包含度峰值 + 最长连续重合。
+
+    全章平均相似度低也可能整段照抄一节；窗口峰值/长重合能抓住局部抄袭，
+    阈值判定在 production.evaluate_originality 侧。
+    """
+    body = text or ""
+    other_hashes = set(shingle_hashes(other_text or "", 8))
+    peak = 0.0
+    peak_window = ""
+    if other_hashes and len(body) >= 80:
+        starts = list(range(0, max(1, len(body) - window + 1), step))
+        if not starts or starts[-1] != max(0, len(body) - window):
+            starts.append(max(0, len(body) - window))
+        for st in starts:
+            seg = body[st:st + window]
+            seg_hashes = set(shingle_hashes(seg, 8))
+            if not seg_hashes:
+                continue
+            score = len(seg_hashes & other_hashes) / len(seg_hashes)
+            if score > peak:
+                peak, peak_window = score, seg[:60]
+    return {"window_peak": round(peak, 3), "window_evidence": peak_window,
+            "longest_run": longest_common_run(body, other_text or "")}
+
+
+# ============ 读者体验确定性检查 ============
+_CONFLICT_MARKERS = re.compile(
+    r"突然|忽然|却|竟|没想到|危机|危险|追|逃|打|杀|争|吵|质问|逼|拦|"
+    r"发现|秘密|真相|决定|选择|拒绝|答应|威胁|警告|敲门|脚步|来人|出事|"
+    r"[？?]|“[^”]{2,}”")
+_ACTION_MARKERS = re.compile(
+    r"走|跑|冲|站|坐|抬|推|拉|拿|放|转身|开口|说道|问道|喊|笑|哭|点头|"
+    r"摇头|伸手|握|打|躲|追|停|看向|望向|决定|答应|拒绝")
+_HOOK_MARKERS = re.compile(
+    r"突然|忽然|却|竟|没想到|门外|脚步|敲门|来人|秘密|真相|危机|危险|"
+    r"明日|明天|等着|还没|未完|……|—|[？?]|“[^”]{2,}”")
+_FILLER_MARKERS = ["心中暗道", "不由得", "仿佛", "似乎", "好像", "宛如",
+                   "一股莫名的", "说不出的", "不禁", "默默地", "静静地"]
+
+
+def reader_experience_checks(text: str, protagonist_names=None) -> list[dict]:
+    """读者体验确定性检查：开篇冲突/推进停滞/章末钩子/主角行动/注水。
+
+    单项弱信号只记 minor 留痕；>=3 项同时命中汇总为 major 阻断返工。
+    阈值刻意保守（多信号才阻断），防误伤正常章节。
+    """
+    body = (text or "").strip()
+    wc = count_cjk_words(body)
+    if wc < 800:
+        return []  # 短章由字数检查处理，不叠加读者体验误报
+    signals: list[dict] = []
+
+    def _sig(kind: str, evidence: str, suggestion: str):
+        signals.append({"type": "读者体验", "category": "reader_experience",
+                        "severity": "minor", "evidence": evidence[:80],
+                        "location": kind, "suggestion": suggestion,
+                        "evidence_verified": True})
+
+    opening = body[:600]
+    if not _CONFLICT_MARKERS.search(opening):
+        _sig("开篇冲突", opening[:60],
+             "开篇 600 字内缺少冲突/悬念/对话信号，请尽早抛出矛盾或钩子")
+    paras = split_paragraphs(body)
+    if len(paras) >= 12:
+        mid = paras[len(paras) // 3: 2 * len(paras) // 3] or paras
+        stagnant = [p for p in mid
+                    if not _ACTION_MARKERS.search(p) and "“" not in p]
+        if mid and len(stagnant) / len(mid) >= 0.75:
+            _sig("推进停滞", stagnant[0][:60] if stagnant else "",
+                 "中段大面积无动作无对话，剧情推进停滞，请增加事件/冲突推进")
+    ending = body[-400:]
+    if not _HOOK_MARKERS.search(ending):
+        _sig("章末钩子", ending[-60:],
+             "章末缺少钩子/悬念信号，请以未决冲突、反转或新信息收尾")
+    names = [str(n).strip() for n in (protagonist_names or []) if str(n).strip()]
+    if names:
+        acted = False
+        for name in names:
+            direct, _amb = _direct_action_sentences(body, name)
+            if len(direct) >= 2:
+                acted = True
+                break
+        mentions = sum(body.count(n) for n in names)
+        if not acted and mentions < 5:
+            _sig("主角行动", f"主角（{'/'.join(names)}）全章提及 {mentions} 次且缺少主动行动句",
+                 "主角缺少主动行动/抉择，请让主角推动本章关键事件")
+    filler = sum(body.count(f) for f in _FILLER_MARKERS)
+    if wc and filler / max(1, wc / 1000) >= 14:
+        _sig("注水", f"套话/填充词 {filler} 处（约 {filler / max(1, wc / 1000):.1f}/千字）",
+             "填充性套话密度过高，请删减空洞抒情与重复心理描写")
+    if len(signals) >= 3:
+        kinds = "、".join(s["location"] for s in signals)
+        signals.append({
+            "type": "读者体验", "category": "reader_experience",
+            "severity": "major", "evidence_verified": True,
+            "evidence": f"读者体验多项弱信号同时命中：{kinds}",
+            "location": "全章",
+            "suggestion": "开篇/推进/钩子/主角行动/注水多项不达标，请整体返工提升可读性"})
+    return signals

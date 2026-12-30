@@ -36,6 +36,7 @@ def api_token() -> str:
     """每次请求时读环境变量，便于测试与热轮换；未设置返回空串（不启用令牌）。"""
     return os.environ.get("NF_API_TOKEN", "").strip()
 
+
 # 默认业务参数（可在系统配置中覆盖）
 DEFAULT_SETTINGS: dict = {
     "worker_concurrency": 2,

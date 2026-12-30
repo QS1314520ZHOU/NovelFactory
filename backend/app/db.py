@@ -13,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from . import config
 from .security import redact, redact_value
-from .utils import new_id, now, status_cn
+from .utils import iso, new_id, now, status_cn
 
 logger = logging.getLogger("novelfactory.db")
 
@@ -61,6 +61,57 @@ class _CollectionProxy:
 
     def __getattr__(self, name):
         return getattr(self._col, name)
+
+
+_SETTING_RANGES = {
+    "worker_concurrency": (1, 16), "project_concurrency": (1, 8),
+    "task_lease_seconds": (1, 7200), "task_timeout_seconds": (1, 7200),
+    "max_rework_rounds": (0, 5), "quality_pass_score": (50, 100),
+    "quality_dimension_floor": (0, 100), "word_count_min": (100, 20000),
+    "rework_word_count_min": (100, 20000), "word_count_max": (500, 30000),
+    "max_llm_calls_per_task": (1, 500), "default_max_tokens": (256, 128000),
+    "backup_interval_minutes": (30, 10080), "market_auto_interval_hours": (1, 720),
+    "initial_plan_chapters": (0, 1000),
+    "word_count_tolerance_ratio": (1.0, 1.5), "word_count_split_ratio": (1.2, 3.0),
+    "originality_internal_threshold": (0.0, 1.0),
+    "originality_cross_threshold": (0.0, 1.0),
+    "global_cost_limit": (0.0, 1e9), "default_temperature": (0.0, 2.0),
+}
+
+
+def _clamp_settings(merged: dict) -> dict:
+    """设置类型钳制：库中脏值（类型错/越界/NaN）回退默认或钳到范围，
+    不让坏设置打崩 worker/生产链路。"""
+    import math as _math
+    out = dict(merged)
+    for key, default in config.DEFAULT_SETTINGS.items():
+        v = out.get(key, default)
+        if isinstance(default, bool):
+            out[key] = v if isinstance(v, bool) else default
+        elif isinstance(default, int):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not _math.isfinite(float(v)):
+                out[key] = default
+            else:
+                lo, hi = _SETTING_RANGES.get(key, (-10**9, 10**9))
+                out[key] = max(lo, min(hi, int(v)))
+        elif isinstance(default, float):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not _math.isfinite(float(v)):
+                out[key] = default
+            else:
+                lo, hi = _SETTING_RANGES.get(key, (0.0, 1e9))
+                out[key] = max(lo, min(hi, float(v)))
+        elif isinstance(default, list):
+            out[key] = [str(x)[:30] for x in v if str(x).strip()][:20] \
+                if isinstance(v, list) else list(default)
+        elif isinstance(default, dict):
+            out[key] = v if isinstance(v, dict) else dict(default)
+        elif isinstance(default, str):
+            out[key] = v if isinstance(v, str) else default
+    if out.get("word_count_max", 0) < out.get("word_count_min", 0):
+        out["word_count_max"] = out["word_count_min"]
+    return out
 
 
 class Database:
@@ -209,6 +260,7 @@ class Database:
             logger.exception("read system_settings failed, using defaults without caching")
             merged["auto_publish_enabled"] = False
             return merged
+        merged = _clamp_settings(merged)
         merged["auto_publish_enabled"] = False
         self._settings_cache = merged
         self._settings_cache_at = time.monotonic()
@@ -253,6 +305,14 @@ class Database:
         tid = task_id or (task or {}).get("_id")
         pid = project_id or (task or {}).get("project_id")
         from_status = (task or {}).get("status")
+        if tid:
+            fresh = await self.db["agent_tasks"].find_one({"_id": tid}, {"status": 1, "project_id": 1})
+            if fresh:
+                from_status = fresh.get("status")  # 日志以库中真实状态为准
+                pid = pid or fresh.get("project_id")
+                # PUBLISHED 为终态：不得流转到其他状态（防已发布被降级）
+                if from_status == "PUBLISHED" and to_status != "PUBLISHED":
+                    return False
         timestamp = now()
         update = {"status": to_status, "updated_at": timestamp}
         if extra_set:
@@ -263,8 +323,8 @@ class Database:
             if inc:
                 doc["$inc"] = inc
             res = await self.db["agent_tasks"].update_one(query, doc)
-            if expect and res.matched_count == 0:
-                return False
+            if res.matched_count == 0:
+                return False  # 未真正流转不写日志（expect 不符/任务不存在）
         await self.db["task_logs"].insert_one({
             "_id": new_id("tlog_"), "task_id": tid, "project_id": pid, "from_status": from_status,
             "to_status": to_status, "reason": reason, "created_at": timestamp,
@@ -278,64 +338,212 @@ class Database:
 
 
 _backup_lock = asyncio.Lock()
+BACKUP_FORMAT = "novel_factory_backup_v2"
+BACKUP_KEEP_DEFAULT = 10
 
 
-async def backup_database(db: Database) -> dict:
-    """流式导出全部集合为 JSON 备份（逐条写，不全量载入内存；不含 api_key_enc）。
+def _fsync_dir(path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
-    原子落名：先写临时文件再 os.replace；进程内锁防手动/定时备份互踩；
-    datetime 以 {"$date": iso} 标记，恢复时可转回 datetime（见部署手册）。
+
+async def backup_database(db: Database, keep: int | None = None) -> dict:
+    """流式备份全部集合（含未知集合）为 BSON Extended JSON（无损）。
+
+    - manifest 记录每集合文档数与 SHA-256，恢复时逐集合校验；
+    - model_configs 不含 api_key_enc（密钥不进备份文件）；
+    - 临时文件写入后 fsync + 原子 rename，文件权限 0600；
+    - 只保留最近 keep 份（默认 NF_BACKUP_KEEP 或 10），旧备份自动清理。
     """
+    import hashlib
     import json
-    from datetime import datetime as _dt
-    from .utils import iso
+    from bson import json_util
 
-    def _default(o):
-        if isinstance(o, _dt):
-            return {"$date": iso(o)}
-        return str(o)
-
+    if keep is None:
+        try:
+            keep = int(os.environ.get("NF_BACKUP_KEEP", BACKUP_KEEP_DEFAULT))
+        except ValueError:
+            keep = BACKUP_KEEP_DEFAULT
+    keep = max(1, keep)
     async with _backup_lock:
+        existing = await db.db.list_collection_names()
+        unknown = sorted(n for n in existing
+                         if n not in COLLECTIONS and not n.startswith("system."))
+        names = list(COLLECTIONS) + unknown
         stamp = now().strftime("%Y%m%d_%H%M%S")
         path = config.BACKUP_DIR / f"novel_factory_{stamp}_{new_id()[:8]}.json"
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_suffix(f".json.tmp{new_id()[:6]}")
+        manifest: dict[str, dict] = {}
         total = 0
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                buf: list[str] = []
-
-                async def flush():
-                    if buf:
-                        chunk = "".join(buf)
-                        buf.clear()
-                        await asyncio.to_thread(fh.write, chunk)
-
-                buf.append('{"db": ' + json.dumps(db.db_name) + ', "created_at": '
-                           + json.dumps(iso(now())) + ', "collections": {')
-                for ci, name in enumerate(COLLECTIONS):
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                def write(chunk: str):
+                    fh.write(chunk)
+                write('{"format": ' + json.dumps(BACKUP_FORMAT)
+                      + ', "db": ' + json.dumps(db.db_name)
+                      + ', "created_at": ' + json.dumps(iso(now()))
+                      + ', "excluded_fields": {"model_configs": ["api_key_enc"]}'
+                      + ', "collections": {')
+                for ci, name in enumerate(names):
                     if ci:
-                        buf.append(", ")
-                    buf.append(json.dumps(name) + ": [")
+                        write(", ")
+                    write(json.dumps(name) + ": [")
+                    h = hashlib.sha256()
+                    count = 0
                     first = True
                     async for doc in db.db[name].find({}):
                         if name == "model_configs":
                             doc.pop("api_key_enc", None)
+                        line = json_util.dumps(doc, ensure_ascii=False)
+                        h.update(line.encode("utf-8"))
+                        h.update(b"\n")
                         if not first:
-                            buf.append(", ")
+                            write(", ")
                         first = False
-                        buf.append(json.dumps(doc, ensure_ascii=False, default=_default))
+                        write(line)
+                        count += 1
                         total += 1
-                        if len(buf) >= 200:
-                            await flush()
-                    buf.append("]")
-                buf.append("}}")
-                await flush()
+                    write("]")
+                    manifest[name] = {"count": count, "sha256": h.hexdigest()}
+                write('}, "manifest": ' + json.dumps(
+                    {"collections": manifest, "unknown_collections": unknown,
+                     "documents": total}, ensure_ascii=False) + "}")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            _fsync_dir(config.BACKUP_DIR)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        return {"file": str(path), "collections": len(COLLECTIONS), "documents": total,
-                "size_bytes": path.stat().st_size, "created_at": iso(now())}
+        # 保留最近 keep 份
+        backups = sorted(config.BACKUP_DIR.glob("novel_factory_*.json"),
+                         key=lambda x: x.stat().st_mtime, reverse=True)
+        removed = 0
+        for old in backups[keep:]:
+            if old.is_symlink():
+                continue
+            try:
+                old.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return {"file": str(path), "collections": len(names), "documents": total,
+                "size_bytes": path.stat().st_size, "created_at": iso(now()),
+                "manifest": manifest, "unknown_collections": unknown,
+                "pruned": removed, "keep": keep}
 
 
-__all__ = ["Database", "COLLECTIONS", "TASK_STATES", "backup_database", "DuplicateKeyError", "timedelta"]
+async def restore_database(db: Database, backup_path) -> dict:
+    """正式恢复：整库替换（校验 manifest 哈希 -> staging -> 原子换名 -> 回滚保护）。
+
+    校验失败不触碰现库；换名中途失败尝试把旧集合换回。
+    仅允许恢复 BACKUP_DIR 内的非符号链接备份文件。
+    """
+    import hashlib
+    import json
+    from pathlib import Path as _Path
+    from bson import json_util
+
+    path = _Path(backup_path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("备份文件不存在或为符号链接，拒绝恢复")
+    if config.BACKUP_DIR.resolve() not in path.resolve().parents:
+        raise ValueError("只能恢复备份目录内的备份文件")
+    raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise ValueError(f"备份文件不是合法 JSON：{e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("collections"), dict):
+        raise ValueError("备份文件结构无效")
+    collections = data["collections"]
+    manifest = (data.get("manifest") or {}).get("collections") or {}
+    # 校验 manifest（v2 必查；旧格式无 manifest 拒绝整库替换，防无校验恢复）
+    if data.get("format") != BACKUP_FORMAT or not manifest:
+        raise ValueError("备份文件缺少 manifest 校验信息（旧格式），拒绝整库恢复")
+    parsed: dict[str, list] = {}
+    for name, docs in collections.items():
+        if not isinstance(docs, list):
+            raise ValueError(f"备份集合 {name} 不是列表")
+        info = manifest.get(name)
+        if not info or info.get("count") != len(docs):
+            raise ValueError(f"备份集合 {name} 文档数与 manifest 不一致，拒绝恢复")
+        h = hashlib.sha256()
+        restored_docs = []
+        for doc in docs:
+            line = json_util.dumps(doc, ensure_ascii=False)
+            # manifest 哈希按备份写入时的 BSON Extended JSON 行计算；
+            # 这里用解析后重序列化比对（键序由 json.loads 保持）
+            h.update(line.encode("utf-8"))
+            h.update(b"\n")
+            restored_docs.append(json_util.loads(line))
+        if h.hexdigest() != info.get("sha256"):
+            raise ValueError(f"备份集合 {name} 哈希校验失败，拒绝恢复")
+        parsed[name] = restored_docs
+    async with _backup_lock:
+        # staging 写入 + 计数校验
+        staging: dict[str, str] = {}
+        try:
+            for name, docs in parsed.items():
+                stage = f"__restore_{name}"
+                await db.db.drop_collection(stage)
+                # 空集合也要建 staging，否则换名时源集合不存在
+                await db.db.create_collection(stage)
+                if docs:
+                    await db.db[stage].insert_many(docs)
+                count = await db.db[stage].count_documents({})
+                if count != len(docs):
+                    raise ValueError(f"恢复 staging 集合 {name} 计数不一致")
+                staging[name] = stage
+        except BaseException:
+            for stage in staging.values():
+                await db.db.drop_collection(stage)
+            raise
+        # 换名替换：旧集合先改名 rollback，staging 改名正式，全部成功后删 rollback
+        swapped: list[str] = []
+        try:
+            for name, stage in staging.items():
+                rollback = f"__rollback_{name}"
+                await db.db.drop_collection(rollback)
+                existing = await db.db.list_collection_names()
+                if name in existing:
+                    await db.db[name].rename(rollback)
+                await db.db[stage].rename(name)
+                swapped.append(name)
+        except BaseException:
+            # 回滚：已换的集合换回旧版
+            for name in swapped:
+                rollback = f"__rollback_{name}"
+                try:
+                    await db.db.drop_collection(name)
+                    if rollback in await db.db.list_collection_names():
+                        await db.db[rollback].rename(name)
+                except Exception:
+                    logger.exception("restore rollback failed for %s", name)
+            for stage in staging.values():
+                try:
+                    await db.db.drop_collection(stage)
+                except Exception:
+                    pass
+            raise
+        for name in swapped:
+            await db.db.drop_collection(f"__rollback_{name}")
+        await db.init_indexes()
+        total = sum(len(v) for v in parsed.values())
+        return {"file": str(path), "collections": len(parsed),
+                "documents": total, "restored_at": iso(now())}
+
+
+__all__ = ["Database", "COLLECTIONS", "TASK_STATES", "backup_database",
+           "restore_database", "DuplicateKeyError", "timedelta"]

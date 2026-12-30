@@ -1,6 +1,7 @@
 """项目完整导出：全部章节、人物档案、世界观、大纲、记忆、审查与发布记录，输出 JSON + Markdown 并打包 zip。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
@@ -144,6 +145,11 @@ async def export_project(db: Database, project_id: str) -> dict:
                       "archive_path": c.get("archive_path")} for c in chapters],
         "has_bible": bool(bible), "has_outline": bool(project.get("total_outline")),
         "files": sorted([str(p.relative_to(out_dir)).replace("\\", "/") for p in out_dir.rglob("*") if p.is_file()] + ["manifest.json"]),
+        # 完整性：每文件 SHA-256（manifest 自身除外），导入/核对时可验
+        "file_sha256": {
+            str(p.relative_to(out_dir)).replace("\\", "/"):
+                hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(out_dir.rglob("*")) if p.is_file()},
     }
     dump(out_dir / "manifest.json", manifest)
     zip_path = out_dir.with_suffix(".zip")
