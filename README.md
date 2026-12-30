@@ -66,7 +66,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pip install
 - **14 个 Agent**：项目总控、市场研究、选题策划、总编、世界观设计、人物设计、剧情规划、主笔、质量审查、原创性审查、合规审查、记忆管理、发布管理、运营分析（`app/config.py: AGENT_ROLES`）。
 - **选题**：每轮 10 个原创候选，量化评分排序，前 3 名进入策划，可人工勾选/采用并绑定项目。
 - **章节生产状态机**：`start → context → scene_plan → draft → review ↔ revising → memory → archive → publish_prep → done`，每个阶段持久化 checkpoint；任务状态 `PENDING/RUNNING/REVIEWING/REVISING/APPROVED/ARCHIVED/PUBLISH_PENDING/PUBLISHED/FAILED/QUARANTINED`，每次状态流转写入 `task_logs`。
-- **质量审查**：6 维度（满分 100），总分达到 `quality_pass_score`（默认 85）且无 critical、确定性硬伤（字数/重复/矛盾/首句残缺等系统实测 critical/major）、单维度极低（任一维度低于 `quality_dimension_floor`，默认 50）才通过；LLM 审查的 major 在总分达标时降级为建议并留痕（防每轮新 major 永不收敛），低分时仍触发返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。原创性仅高风险/critical/确定性重复·相似硬性阻断。
+- **质量审查**：6 维度（满分 100），总分达到 `quality_pass_score`（默认 85）且无 critical、确定性硬伤（字数/重复/矛盾/首句残缺等系统实测 critical/major）、单维度极低（任一维度低于 `quality_dimension_floor`，默认 50）才通过；LLM 审查的 major 在总分达标时降级为建议并留痕（防每轮新 major 永不收敛），低分时仍触发返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。原创性仅高风险/critical/确定性重复·相似硬性阻断。质量审查同时逐字校对（错别字/别字/漏字/多字/的得地/标点，`category=typo`，须给原文片段与「原文→改后」），确定性检查内置常见错别字/的得地误用/重复字模式库初筛；质量达标但有错别字时不带病归档——能唯一定位的自动校对修正生成新版本留痕（不整章返工、不重跑三路审查），定位不了/不唯一的留痕提示人工。发布格式（复制正文/发布包/导出）段间空行且直引号成对转中文引号。
 - **原创性审查**：章节内重复段落/句子、章节间 n-gram 相似度、跨项目相似度检测，超阈值即返工。归档时预计算 8-gram 片段哈希落库（`chapters.shingle_hashes`，带多键索引），审查时只取有片段重合的候选章节比对，不再每轮全量加载全部正文；存量已归档章节在首次审查时懒回填哈希。阈值与判定口径不变。
 - **合规审查一票否决**：确定性违规词初筛（minor 提示、留痕供人工复核，不单独触发隔离）+ LLM 合规审查；以合规 Agent 判定为准，不通过立即 `QUARANTINED` 隔离、不返工、不进入发布队列，需人工处理并留痕。质量/原创性/合规三路审查并行执行，合规/原创使用精简上下文；任一路异常时其余两路结果仍落库，错误如实写入任务。
 - **记忆一致性**：每章提取摘要、事实、人物状态变化、时间线、伏笔变化写入 `story_memories`；人物 `current_state`/`version` 按章更新（同章多次变化只递增一次版本）；下一章上下文强制注入人物位置/状态/时间线/未回收伏笔，保证前后一致。

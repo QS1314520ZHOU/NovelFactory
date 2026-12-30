@@ -360,6 +360,66 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
             "critical": critical}
 
 
+async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: str,
+                                chapter_number: int, version_number: int, title: str,
+                                text: str, issues: list[dict], task_id: str | None,
+                                settings: dict, det_issues: list[dict]) -> dict:
+    """质量达标后的轻量校对修正：错别字不整章返工、不重跑三路审查。
+
+    能唯一定位的 typo 自动替换并落新版本（source=typo_correction，记录
+    改了哪几处）；定位不了/不唯一/解析失败的留痕提示人工，不编造替换。
+    修正后只跑确定性检查：若引入新的确定性硬伤则整批放弃自动修正。
+    返回 {applied, unresolved, version_number, version_id, content}；
+    无可修正项时版本不变。
+    """
+    typo_issues = [i for i in issues or [] if checks.is_typo_issue(i)]
+    if not typo_issues:
+        return {"applied": [], "unresolved": [], "version_number": version_number,
+                "version_id": None, "content": text}
+    new_text, applied, skipped = checks.apply_typo_fixes(text, typo_issues)
+    if not applied:
+        return {"applied": [], "unresolved": skipped, "version_number": version_number,
+                "version_id": None, "content": text}
+    # 确定性复检：修正不得引入新的确定性硬伤（major/critical）
+    heur = checks.quality_heuristics(
+        new_text, word_count_min=int(settings.get("word_count_min", 2000)),
+        word_count_max=int(settings.get("word_count_max", 6000) or 0),
+        word_count_tolerance_ratio=float(settings.get("word_count_tolerance_ratio") or 1.15))
+    old_hard = {(i.get("type"), str(i.get("evidence"))[:60]) for i in det_issues
+                if i.get("severity") in ("critical", "major")}
+    new_hard = [i for i in heur["issues"] if i.get("severity") in ("critical", "major")
+                and (i.get("type"), str(i.get("evidence"))[:60]) not in old_hard]
+    if new_hard:
+        return {"applied": [], "version_number": version_number, "version_id": None,
+                "content": text,
+                "unresolved": skipped + [{"original": a["original"], "replacement": a["replacement"],
+                                          "reason": "自动修正会引入新的确定性问题，未自动修正，需人工校对"}
+                                         for a in applied]}
+    new_ver_no = version_number + 1
+    ver = await _add_version(
+        db, chapter_id, project_id, chapter_number, new_ver_no, title, new_text,
+        "typo_correction", task_id,
+        extra={"typo_corrections": applied, "typo_unresolved": skipped,
+               "source_version": version_number})
+    # 幂等重入：同版本号已有版本但内容不一致（非本修正产生）时不冒充
+    if ver.get("content") != new_text:
+        return {"applied": [], "version_number": version_number, "version_id": None,
+                "content": text,
+                "unresolved": skipped + [{"reason": "下一版本号已被其他版本占用，未自动修正，需人工校对"}]}
+    await db.col("chapters").update_one(
+        {"_id": chapter_id, "status": {"$nin": ARCHIVED_STATUSES}},
+        {"$set": {"title": title, "content": new_text,
+                  "word_count": count_cjk_words(new_text),
+                  "current_version_id": ver["_id"], "version_count": new_ver_no,
+                  "updated_at": now()}})
+    await db.log("校对修正",
+                 f"第{chapter_number}章质量达标后自动校对修正 {len(applied)} 处错别字"
+                 f"（v{version_number}→v{new_ver_no}），未整章返工",
+                 project_id=project_id, typo_corrections=applied)
+    return {"applied": applied, "unresolved": skipped, "version_number": new_ver_no,
+            "version_id": ver["_id"], "content": new_text}
+
+
 async def _backfill_shingle_hashes(db: Database) -> int:
     """存量已归档章节懒回填 shingle_hashes：逐章流式处理，内存 O(单章)。"""
     count = 0
@@ -1097,12 +1157,38 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 checkpoint["round"] = round_no
 
                 if q_passed and o_passed:
+                    # 达标不带病归档：错别字先轻量校对修正（唯一定位才自动改，
+                    # 生成新版本留痕；改不了的留痕提示人工），不整章返工、
+                    # 不重跑三路审查，修正后进 memory 用的是修正稿。
+                    typo_res = await apply_typo_correction(
+                        db, chapter_id=chapter_id, project_id=project_id,
+                        chapter_number=chapter_number, version_number=ver_no,
+                        title=title, text=text, issues=issues, task_id=task_id,
+                        settings=settings, det_issues=det_issues)
+                    if typo_res["applied"]:
+                        checkpoint["current_content"] = typo_res["content"]
+                        checkpoint["current_version_id"] = typo_res["version_id"]
+                        checkpoint["current_version_number"] = typo_res["version_number"]
+                        _hist = checkpoint.setdefault("version_history", [])
+                        if typo_res["version_id"] not in _hist:
+                            _hist.append(typo_res["version_id"])
+                    checkpoint["typo_corrections"] = typo_res["applied"]
+                    checkpoint["typo_unresolved"] = typo_res["unresolved"]
+                    if typo_res["applied"] or typo_res["unresolved"]:
+                        await db.col("reviews").update_one(
+                            {"_id": review_doc["_id"]},
+                            {"$set": {"typo_corrections": typo_res["applied"],
+                                      "typo_unresolved": typo_res["unresolved"],
+                                      "typo_correction_version": typo_res["version_number"]
+                                      if typo_res["applied"] else None}})
                     checkpoint.update({"stage": "memory", "pending_issues": [],
                                        "quality_review_id": review_doc["_id"], "originality_check_id": orig_doc["_id"],
                                        "compliance_check_id": comp_doc["_id"], "last_scores": q["scores"],
                                        "last_total": q["llm_total"]})
                     await save()
-                    await transition("APPROVED", f"第{round_no}轮审查通过（质量 {q['llm_total']} 分，原创性低风险，合规通过）")
+                    _typo_note = (f"，自动校对修正 {len(typo_res['applied'])} 处错别字"
+                                  if typo_res["applied"] else "")
+                    await transition("APPROVED", f"第{round_no}轮审查通过（质量 {q['llm_total']} 分，原创性低风险，合规通过{_typo_note}）")
                     break  # 跳出审查循环 -> memory 阶段
 
                 # 未通过：判断返工轮次

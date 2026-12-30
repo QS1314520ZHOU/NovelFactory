@@ -206,13 +206,52 @@ def split_paragraphs(text: str) -> list[str]:
     return parts
 
 
+def normalize_quotes(text: str) -> str:
+    """直引号转中文引号：成对的 " 转 “”、成对的 ' 转 ‘’，不成对不乱转。
+
+    模型常输出直双引号对白，发布到平台显得不规范。只在成对出现时按
+    开/闭顺序转换（嵌套对白的单引号在双引号内独立配对）；英文单词内
+    的撇号（如 don't）不参与配对。只动标点不动内容。
+    """
+    t = text or ""
+    # 双引号：总数为偶数才成对转换，奇数说明有残缺，整段不动
+    if t.count('"') and t.count('"') % 2 == 0:
+        out, opening = [], True
+        for ch in t:
+            if ch == '"':
+                out.append("“" if opening else "”")
+                opening = not opening
+            else:
+                out.append(ch)
+        t = "".join(out)
+    # 单引号：只认中文语境（前后为汉字/中文标点/空白/边界）的候选，
+    # 候选数为偶数才配对转换，避免误伤英文撇号。
+    cand = []
+    for i, ch in enumerate(t):
+        if ch != "'":
+            continue
+        prev = t[i - 1] if i > 0 else ""
+        nxt = t[i + 1] if i + 1 < len(t) else ""
+        def _cjk_ctx(c: str) -> bool:
+            return c == "" or c.isspace() or "\u4e00" <= c <= "\u9fff" or c in "，。！？；：、…—“”‘’「」『』《》〈〉【】（）"
+        if _cjk_ctx(prev) and _cjk_ctx(nxt):
+            cand.append(i)
+    if cand and len(cand) % 2 == 0:
+        chars = list(t)
+        for k, i in enumerate(cand):
+            chars[i] = "‘" if k % 2 == 0 else "’"
+        t = "".join(chars)
+    return t
+
+
 def normalize_paragraphs(text: str) -> str:
-    """发布格式规范化：段落间统一空行分隔（\\n\\n），只动空白不动内容。
+    """发布格式规范化：段间空行 + 直引号转中文引号，只动空白/标点不动内容。
 
     模型常以单换行分段，粘贴到番茄作家后台会被合并成大段；
     单换行/多空行/CRLF/段首尾空白一律归一为段间一个空行。
     """
-    return "\n\n".join(split_paragraphs((text or "").replace("\r\n", "\n").replace("\r", "\n")))
+    body = "\n\n".join(split_paragraphs((text or "").replace("\r\n", "\n").replace("\r", "\n")))
+    return normalize_quotes(body)
 
 
 def format_publish_text(title: str, content: str, chapter_number=None) -> str:

@@ -50,15 +50,39 @@ export function itemsOf(data: any): any[] {
   return data?.items || []
 }
 
-/** 段落规范化：段间统一空行，粘贴到番茄作家后台保留段落（只动空白） */
+/** 直引号转中文引号：成对才转，不成对不乱转（与后端 normalize_quotes 一致） */
+export function normalizeQuotes(text: any): string {
+  let t = String(text || '')
+  if (t.includes('"') && (t.match(/"/g) || []).length % 2 === 0) {
+    let opening = true
+    t = t.replace(/"/g, () => {
+      const q = opening ? '“' : '”'
+      opening = !opening
+      return q
+    })
+  }
+  const cand: number[] = []
+  const ctx = (c: string) => c === '' || /\s/.test(c) || (c >= '\u4e00' && c <= '\u9fff') || '，。！？；：、…—“”‘’「」『』《》〈〉【】（）'.includes(c)
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === "'" && ctx(t[i - 1] || '') && ctx(t[i + 1] || '')) cand.push(i)
+  }
+  if (cand.length && cand.length % 2 === 0) {
+    const chars = t.split('')
+    cand.forEach((pos, k) => { chars[pos] = k % 2 === 0 ? '‘' : '’' })
+    t = chars.join('')
+  }
+  return t
+}
+
+/** 段落规范化：段间统一空行 + 直引号转中文引号，粘贴到番茄作家后台保留段落 */
 export function normalizeParagraphs(text: any): string {
-  return String(text || '')
+  return normalizeQuotes(String(text || '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .split(/\n+/)
     .map((p) => p.trim())
     .filter(Boolean)
-    .join('\n\n')
+    .join('\n\n'))
 }
 
 /** 可直接粘贴的正文：标题单独一行 + 空行 + 规范化正文 */
