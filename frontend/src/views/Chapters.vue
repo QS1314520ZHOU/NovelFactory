@@ -47,9 +47,17 @@
         <el-table-column label="更新时间" width="165">
           <template #default="{ row }">{{ fmtTime(row.updated_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="110" fixed="right">
+        <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
             <el-button size="small" type="primary" text @click="openChapter(row)">查看正文</el-button>
+            <el-button
+              v-if="row.status === 'FAILED'"
+              size="small"
+              type="danger"
+              text
+              :loading="retrying === row._id"
+              @click="retryChapter(row)"
+            >重试</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -61,6 +69,18 @@
     <el-drawer v-model="drawerVisible" :title="current ? `第${current.chapter_number}章 · ${current.title || '未命名'}` : '章节详情'" size="72%">
       <div v-loading="detailLoading">
         <template v-if="detail">
+          <el-alert v-if="detail.status === 'FAILED'" type="error" :closable="false" style="margin-bottom: 12px">
+            <template #title>
+              <span>本章生产失败（返工后仍未通过审查或任务异常），可重试并从最新稿继续审查</span>
+              <el-button
+                size="small"
+                type="primary"
+                :loading="retrying === detail._id"
+                style="margin-left: 12px"
+                @click="retryChapter(detail)"
+              >重试本章</el-button>
+            </template>
+          </el-alert>
           <el-tabs v-model="detailTab">
             <el-tab-pane label="正文" name="content">
               <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
@@ -227,6 +247,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { get } from '../api'
+import { retryFailedChapter } from '../retry'
 import { ElMessage } from 'element-plus'
 import { fmtNum, fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, SCORE_LABELS, SEVERITY_LABELS, SOURCE_LABELS, STATUS_LABELS } from '../labels'
@@ -269,6 +290,26 @@ const fromVersion = ref(0)
 const toVersion = ref(0)
 const compareLoading = ref(false)
 const compare = ref<any>(null)
+const retrying = ref('')
+
+async function retryChapter(row: any) {
+  if (retrying.value) return
+  retrying.value = row._id
+  try {
+    const res = await retryFailedChapter(row)
+    if (res.ok) {
+      ElMessage.success(res.message)
+      await load()
+      if (drawerVisible.value && current.value?._id === row._id) await openChapter(row)
+    } else {
+      ElMessage.warning(res.message)
+    }
+  } catch (e) {
+    /* 拦截器已提示（409 会展示原因） */
+  } finally {
+    retrying.value = ''
+  }
+}
 
 function reload() {
   page.value = 1

@@ -67,12 +67,17 @@
         <el-table-column label="创建时间" width="165">
           <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column label="操作" width="310" fixed="right">
           <template #default="{ row }">
             <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
             <el-button size="small" text :disabled="row.paused" @click="act(row, 'pause')">暂停</el-button>
             <el-button size="small" text @click="act(row, 'resume')">恢复</el-button>
-            <el-button size="small" text @click="act(row, 'retry')">重试</el-button>
+            <el-button
+              size="small"
+              :type="row.status === 'FAILED' ? 'primary' : undefined"
+              :plain="row.status === 'FAILED'"
+              @click="act(row, 'retry')"
+            >重试</el-button>
             <el-button size="small" type="danger" text @click="act(row, 'cancel')">取消</el-button>
           </template>
         </el-table-column>
@@ -105,6 +110,13 @@
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="更新时间">{{ fmtTime(detail.updated_at) }}</el-descriptions-item>
           </el-descriptions>
+
+          <el-alert v-if="detail.status === 'FAILED'" type="error" :closable="false" style="margin-top: 12px">
+            <template #title>
+              <span>任务已失败：{{ detail.error || '未知原因' }}</span>
+              <el-button size="small" type="primary" style="margin-left: 12px" @click="act(detail, 'retry')">重试任务</el-button>
+            </template>
+          </el-alert>
 
           <div class="nf-card-title mt-12">任务参数</div>
           <JsonBlock :value="detail.payload || {}" />

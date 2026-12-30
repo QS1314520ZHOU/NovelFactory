@@ -154,6 +154,19 @@
             <el-table-column label="字数" width="90">
               <template #default="{ row }">{{ fmtNum(row.word_count) }}</template>
             </el-table-column>
+            <el-table-column label="操作" width="120">
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.status === 'FAILED'"
+                  size="small"
+                  type="danger"
+                  text
+                  :loading="retryingKey === row._id"
+                  @click.stop="retryChapter(row)"
+                >重试</el-button>
+                <span v-else class="text-muted">—</span>
+              </template>
+            </el-table-column>
           </el-table>
           <EmptyHint v-if="!(overview.recent_chapters || []).length" text="暂无章节" />
         </div>
@@ -172,6 +185,19 @@
             </el-table-column>
             <el-table-column label="创建时间" width="160">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="100">
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.status === 'FAILED'"
+                  size="small"
+                  type="primary"
+                  text
+                  :loading="retryingKey === row._id"
+                  @click.stop="retryTask(row)"
+                >重试</el-button>
+                <span v-else class="text-muted">—</span>
+              </template>
             </el-table-column>
           </el-table>
           <EmptyHint v-if="!(overview.recent_tasks || []).length" text="暂无任务" />
@@ -258,6 +284,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { get, post, put } from '../api'
+import { retryFailedChapter } from '../retry'
 import { fmtCost, fmtNum, fmtTime } from '../format'
 import { labelOf, FIELD_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
@@ -297,6 +324,39 @@ const exportRes = ref<any>(null)
 const planning = ref(false)
 const pollOn = ref(true)
 let timer: any = null
+const retryingKey = ref('')
+
+async function retryTask(row: any) {
+  if (retryingKey.value) return
+  retryingKey.value = row._id
+  try {
+    await post(`/api/tasks/${row._id}/retry`)
+    ElMessage.success('已重试：任务将保留最新稿，从断点继续')
+    await loadAll()
+  } catch (e) {
+    /* 拦截器已提示（409 会展示原因） */
+  } finally {
+    retryingKey.value = ''
+  }
+}
+
+async function retryChapter(row: any) {
+  if (retryingKey.value) return
+  retryingKey.value = row._id
+  try {
+    const res = await retryFailedChapter(row)
+    if (res.ok) {
+      ElMessage.success(res.message)
+      await loadAll()
+    } else {
+      ElMessage.warning(res.message)
+    }
+  } catch (e) {
+    /* 拦截器已提示（409 会展示原因） */
+  } finally {
+    retryingKey.value = ''
+  }
+}
 
 const chapterStatusRows = computed(() =>
   Object.entries(overview.value?.chapter_status || {}).map(([status, count]) => ({ status, count })),
