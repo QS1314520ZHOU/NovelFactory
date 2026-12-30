@@ -496,10 +496,12 @@ DIMENSION_FLOORS = {"plot_advance": 65, "coherence": 65}
 # 润色稿必须三路全过且质量分严格高于原稿才替换，否则保留原稿。
 QUALITY_POLISH_BELOW = 88.0
 # Qin 2026-12-30 定版：高分（>=quality_pass_score）无 critical 时，
-# LLM major/minor 数量一律不阻断通过（降 minor 留痕），只有确定性
+# 普通 LLM major/minor 数量一律不阻断通过（降 minor 留痕），只有确定性
 # major/critical 与单维度下限护栏阻断。此前第二阶段「有证据 major>=2
 # 不过、minor>=12 不过」封顶已取消——第8章 89.3 分卡 2 条铺垫类
 # major 停在返工上限即由此封顶造成。
+# 例外（同日续定）：时间线/连续性 major 是硬伤，高分也不降级，
+# 返工轮次内触发返工；耗尽后按全程自动选优归档待发布留痕。
 
 
 def _evidenced(issue: dict) -> bool:
@@ -516,12 +518,17 @@ def evaluate_quality(*, scores: dict, total: float, pass_score: float,
     - 确定性检查的 critical/major（字数超容忍带、首句残缺、段长、
       局部抄袭等硬规则）；
     - 有证据的 critical（evidence 验真失败的 critical 只留痕不误杀）；
+    - 有证据的连续性 major（时间线/人物状态/剧情重复/世界观矛盾）；
     - 单维度下限：情节推进/前后连贯 >=65，其余 >= dimension_floor（默认 50）。
-    LLM major/minor 无论多少条都不阻断达标章节（Qin 定版，见上方注释）：
+    普通 LLM major/minor 无论多少条都不阻断达标章节（Qin 定版）：
     达标通过时由调用方降为 minor 留痕；未达标时随分数一起触发返工。
     """
     det_hard = any(i.get("severity") in ("critical", "major") for i in det_issues)
     critical = any(i.get("severity") == "critical" and _evidenced(i) for i in issues)
+    continuity_majors = [i for i in issues
+                         if i.get("severity") == "major" and _evidenced(i)
+                         and i not in det_issues and checks.is_continuity_issue(i)]
+    continuity_fail = bool(continuity_majors)
     evidenced_majors = sum(1 for i in issues
                            if i.get("severity") == "major" and _evidenced(i)
                            and i not in det_issues)
@@ -544,10 +551,12 @@ def evaluate_quality(*, scores: dict, total: float, pass_score: float,
             or not math.isfinite(float(total)):
         total = 0.0
     dimension_fail = bool(low_dimensions)
-    hard_fail = det_hard or critical or dimension_fail
+    hard_fail = det_hard or critical or continuity_fail or dimension_fail
     return {"passed": bool(total >= pass_score and not hard_fail),
             "hard_rule_failed": hard_fail, "det_hard": det_hard,
-            "critical": critical, "dimension_fail": dimension_fail,
+            "critical": critical, "continuity_fail": continuity_fail,
+            "continuity_major_count": len(continuity_majors),
+            "dimension_fail": dimension_fail,
             "low_dimensions": low_dimensions, "dimension_floor": float(dimension_floor),
             "evidenced_major_count": evidenced_majors,
             "minor_count": minor_count}
@@ -579,25 +588,28 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
 
 
 def select_best_candidate(candidates: list[dict]) -> dict | None:
-    """返工上限自动选优排序：critical 数最少优先，其次质量分最高，
-    再其次版本最新。Qin 定版：低分/critical 也不停人工。"""
+    """返工上限自动选优排序：critical 数最少、连续性 major 最少优先，
+    其次质量分最高，再其次版本最新。Qin 定版：低分/critical 也不停人工。"""
     if not candidates:
         return None
     return sorted(candidates, key=lambda c: (
         int(c.get("critical_count") or 0),
+        int(c.get("continuity_major_count") or 0),
         -float(c.get("total") or 0),
         -int(c.get("version_number") or 0)))[0]
 
 
 def downgrade_passed_majors(issues: list[dict], det_issues: list[dict]) -> list[dict]:
-    """达标通过时把 LLM major 降为 minor 留痕（Qin 定版收敛口径）。
+    """达标通过时把普通 LLM major 降为 minor 留痕（Qin 定版收敛口径）。
 
     保留 original_severity 与 downgraded 标记，审查文档/前端据此显示
-    「已降级建议」而非失败；确定性问题不降级。返回新列表不改原对象。
+    「已降级建议」而非失败；确定性问题与连续性 major 不降级。
+    返回新列表不改原对象。
     """
     out = []
     for i in issues or []:
-        if i.get("severity") == "major" and i not in (det_issues or []):
+        if i.get("severity") == "major" and i not in (det_issues or []) \
+                and not checks.is_continuity_issue(i):
             out.append({**i, "severity": "minor", "original_severity": "major",
                         "downgraded": True,
                         "downgrade_reason": "总分达标且无 critical，major 降为建议留痕"})
@@ -1563,6 +1575,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "low_dimensions": q_eval["low_dimensions"],
                         "downgraded_major_count": sum(
                             1 for i in issues if i.get("downgraded")),
+                        "continuity_major_count": q_eval["continuity_major_count"],
+                        "continuity_fail": q_eval["continuity_fail"],
                         "model": {"model_config_id": q["llm"].get("model_config_id"),
                                   "model_name": q["llm"].get("model_name"),
                                   "call_id": q["llm"].get("call_id")},
@@ -1717,6 +1731,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     "version_number": ver_no, "version_id": checkpoint.get("current_version_id"),
                     "title": title, "total": q["llm_total"], "scores": q["scores"],
                     "critical_count": _crit_count,
+                    "continuity_major_count": q_eval["continuity_major_count"],
                     "compliance_passed": c_passed, "quality_passed": q_passed,
                     "originality_passed": o_passed,
                     "review_id": review_doc["_id"], "originality_id": orig_doc["_id"],
@@ -1826,6 +1841,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     _risk = []
                     if best.get("critical_count"):
                         _risk.append(f"含 {best['critical_count']} 条 critical 自动放行")
+                    if best.get("continuity_major_count"):
+                        _risk.append(
+                            f"含 {best['continuity_major_count']} 条连续性 major 自动放行")
                     if not best.get("compliance_passed"):
                         _risk.append("合规未通过自动放行，存在平台审核风险")
                     if not best.get("quality_passed"):

@@ -252,6 +252,36 @@ def is_typo_issue(issue: dict) -> bool:
         issue.get("category") == "typo" or issue.get("type") == "错别字")
 
 
+_CONTINUITY_TYPES = {"时间线矛盾", "设定矛盾", "连续性矛盾", "前后矛盾",
+                     "剧情重复", "与前章重复"}
+_CONTINUITY_PATTERNS = (
+    r"时间线(矛盾|冲突|倒流|不一致|错乱)", r"时间(倒流|矛盾|冲突)",
+    r"时序(矛盾|冲突|倒置)", r"前后(矛盾|不一致|冲突)",
+    r"与(前文|前章|上一章|上章)(矛盾|冲突|不一致|重复)",
+    r"(剧情|情节|内容)与(前文|前章|上一章)重复", r"重复(剧情|情节|上一章|前章)",
+    r"已死亡[^。；]{0,20}(出现|说话|行动|登场)", r"死人复活",
+    r"(伤势|受伤|失踪|位置|能力|境界|年龄|身份|关系)(状态)?(不一致|矛盾|冲突|消失|恢复如初)",
+    r"世界观(规则)?(违反|矛盾|冲突)", r"设定(矛盾|冲突|不一致)",
+)
+
+
+def is_continuity_issue(issue: dict) -> bool:
+    """连续性硬伤识别：优先结构化 category/type，关键词只作兜底。
+
+    铺垫不足、伏笔优化等普通 major 不命中；错别字永不算连续性问题。
+    """
+    if not isinstance(issue, dict) or is_typo_issue(issue):
+        return False
+    category = str(issue.get("category") or "").strip().lower()
+    if category in ("continuity", "连续性", "timeline", "时间线"):
+        return True
+    if str(issue.get("type") or "").strip() in _CONTINUITY_TYPES:
+        return True
+    text = " ".join(str(issue.get(k) or "") for k in
+                    ("type", "evidence", "suggestion", "location", "reason"))
+    return any(re.search(p, text) for p in _CONTINUITY_PATTERNS)
+
+
 def parse_typo_fix(issue: dict) -> tuple[str, str] | None:
     """从 typo issue 解析可自动执行的替换（原文, 改后）；解析不了返回 None。
 

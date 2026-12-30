@@ -602,7 +602,8 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
         draft_view = draft
     # 审稿意见逐条编号、全量传入不截断（截断会丢问题导致返工漏改）；
     # 只保留必要字段压缩体积，条数再多也不丢。
-    compact = [{"no": i + 1, "type": it.get("type"), "severity": it.get("severity"),
+    compact = [{"no": i + 1, "type": it.get("type"), "category": it.get("category"),
+                "severity": it.get("severity"),
                 "evidence": it.get("evidence"), "location": it.get("location"),
                 "suggestion": it.get("suggestion"),
                 **({"original": it.get("original"), "replacement": it.get("replacement")}
@@ -620,6 +621,9 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
                 f"【审稿意见（第{round_no}轮返工，共 {len(compact)} 条，须逐条关闭）】\n"
                 + safe_json_dumps(compact, ensure_ascii=False)
                 + "\n请逐条解决以上每一条审稿意见（尤其 critical/major 与错别字），"
+                  "其中 category=continuity 的连续性问题必须优先修复：按 evidence 核对"
+                  "时间线衔接（开篇时段须承接上一章结尾，不得时间倒流）、人物状态与"
+                  "已发生事实，删除或改写与前章重复的段落；"
                   "修订稿中不得再出现意见 evidence 指出的原文问题；"
                   "输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
     fallback = (ctx.get("chapter_plan") or {}).get("title") or f"第{ctx['chapter_number']}章"
@@ -692,11 +696,15 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         '{"scores":{"plot_advance":0-100,"character":0-100,"language":0-100,"scene_detail":0-100,'
         '"readability":0-100,"coherence":0-100},'
         '"issues":[{"type":"剧情逻辑|人物一致性|语言质量|错别字|重复表达|章节结构|内容完整性|设定矛盾|时间线矛盾",'
-        '"category":"typo|other","severity":"critical|major|minor","evidence":"必须引用原文句子","location":"段落/位置",'
+        '"category":"typo|continuity|other","severity":"critical|major|minor","evidence":"必须引用原文句子","location":"段落/位置",'
         '"original":"错别字类必填：原文错处片段（逐字照抄）","replacement":"错别字类必填：改后片段",'
         '"suggestion":"具体修改建议；错别字类必须写成「原文片段」→「改后片段」"}],'
         '"summary":str}',
         "必须逐条对照上下文中的人物当前状态、时间线、已发生事实、本章计划进行检查，发现矛盾必须指出并引用原文证据；"
+        "时间线矛盾/时间倒流、人物状态（死亡/受伤/位置/能力）不一致、剧情与前章重复或矛盾、"
+        "世界观规则违反属于连续性硬伤，必须标 category=continuity、severity 至少 major，"
+        "evidence 引用本章原文并在 suggestion 写明与前文哪处冲突及如何衔接；"
+        "铺垫不足、伏笔优化、节奏建议不是连续性问题，标 category=other，不要误标 continuity；"
         "必须核查正文首尾完整性：首句是否残缺少字（如以残词/闭合标点开头、孤立短句后紧跟对话）、"
         "结尾是否截断，发现即以内容完整性问题指出并引用原文；"
         "必须逐字校对全文：错别字/别字（如「折成方胜」应为「折成方形」）、漏字、多字、"
@@ -707,7 +715,7 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         "不得只给笼统评分。没有问题时 issues 为空数组。"
         "严重程度校准：只有导致剧情无法成立、核心设定/人物状态被推翻的致命硬伤才标 critical；"
         "数值细节、表述瑕疵、节奏或伏笔优化建议标 major 或 minor，不要标 critical。"
-        "总分>=85 且无致命硬伤即视为达到可发布标准，轻微可优化问题不应影响是否通过。")
+        "总分>=85 且无致命硬伤、连续性 major 即视为达到可发布标准，普通 major/minor 不应影响是否通过。")
     chunks = _text_chunks(text, 9000)
     weighted = {key: 0.0 for key, _ in QUALITY_DIMS}
     total_weight = 0

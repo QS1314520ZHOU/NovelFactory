@@ -11,7 +11,8 @@ from app.llm import _do_request, call_llm, thinking_body
 from app.production import (enqueue_task, evaluate_originality, evaluate_quality,
                             maybe_auto_continue, process_auto_continue_pending,
                             stop_auto_continue)
-from helpers import create_project, data, planned_project, produce_and_wait, run_worker
+from helpers import (create_project, data, planned_project, produce_and_wait,
+                     run_worker, set_settings)
 from mock_llm import STATE, clean_content
 
 DIMS = ["plot_advance", "character", "language", "scene_detail", "readability", "coherence"]
@@ -337,6 +338,33 @@ async def test_quality_below_88_polish_worse_keeps_original(api):
     final_rev = await db.col("reviews").find_one({"_id": cp["quality_review_id"]})
     assert final_rev["total"] == 86 and final_rev["passed"] is True
     assert ch["content"] == clean_content(1)
+
+
+@pytest.mark.anyio
+async def test_continuity_major_reworks_then_auto_selects(api):
+    # Qin 续定：89 分时间线 major 高分也返工；返工耗尽选优归档留痕不停人工
+    await set_settings(api, {"max_rework_rounds": 1})
+    p = await planned_project(api, "连续性返工集成")
+    evidence = clean_content(1)[:30]
+    issue = {"type": "时间线矛盾", "category": "continuity", "severity": "major",
+             "evidence": evidence, "location": "开篇",
+             "suggestion": "上一章深夜结尾，本章开篇午后属时间倒流，须衔接"}
+    STATE.quality_queue = [
+        {"scores": _scores(89), "issues": [issue], "summary": "时间倒流"},
+        {"scores": _scores(89), "issues": [issue], "summary": "仍时间倒流"}]
+    await produce_and_wait(api, p["id"], chapter_number=1)
+    db = api["db"]
+    ch = await db.col("chapters").find_one(
+        {"project_id": p["id"], "chapter_number": 1})
+    assert ch["status"] == "PUBLISH_PENDING"
+    assert ch["auto_selected"]["reason"] == "返工上限自动选优通过"
+    assert any("连续性 major" in f for f in ch["publish_risk_flags"])
+    revs = await db.col("reviews").find(
+        {"project_id": p["id"]}).sort("round", 1).to_list(None)
+    assert len(revs) == 2  # 首审触发一轮返工，复审后耗尽选优
+    assert all(r["passed"] is False and r["continuity_major_count"] == 1
+               for r in revs)
+    assert not any(i.get("downgraded") for r in revs for i in r["issues"])
 
 
 # ---------- 4. 自动续写 ----------
