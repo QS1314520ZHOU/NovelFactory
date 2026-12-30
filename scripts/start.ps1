@@ -10,10 +10,27 @@ $Logs = Join-Path $Data "logs"
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 
 $BackendPort = if ($env:NF_API_PORT) { [int]$env:NF_API_PORT } else { 8010 }
-$BackendHost = if ($env:NF_API_HOST) { $env:NF_API_HOST } else { "127.0.0.1" }
+$BackendHost = if ($env:NF_API_HOST) { $env:NF_API_HOST } else { "0.0.0.0" }
 $FrontendPort = if ($env:NF_FRONTEND_PORT) { [int]$env:NF_FRONTEND_PORT } else { 5173 }
 $BackendPidFile = Join-Path $Data "backend.pid"
 $FrontendPidFile = Join-Path $Data "frontend.pid"
+
+# 局域网访问地址：优先取默认路由网卡的内网 IPv4，其次取全部非回环 IPv4
+$LanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
+    Select-Object -ExpandProperty IPAddress -Unique)
+$PrimaryIp = $null
+try {
+    $defaultRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+        Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+    if ($defaultRoute) {
+        $PrimaryIp = Get-NetIPAddress -InterfaceIndex $defaultRoute.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
+            Select-Object -First 1 -ExpandProperty IPAddress
+    }
+} catch {}
+if (-not $PrimaryIp -and $LanIps.Count -gt 0) { $PrimaryIp = $LanIps[0] }
+if (-not $PrimaryIp) { $PrimaryIp = "127.0.0.1" }
 
 function Resolve-Python {
     if ($env:NF_PYTHON -and (Test-Path $env:NF_PYTHON)) { return $env:NF_PYTHON }
@@ -140,7 +157,7 @@ if ($MongoRemote) {
 $Python = Resolve-Python
 $HealthUrl = "http://127.0.0.1:$BackendPort/api/health"
 if (Test-Health $HealthUrl 2) {
-    Write-Host "[2/3] 后端已在运行：http://127.0.0.1:$BackendPort" -ForegroundColor Green
+    Write-Host "[2/3] 后端已在运行：http://${PrimaryIp}:$BackendPort（监听 $BackendHost）" -ForegroundColor Green
 } else {
     Stop-ByPidFile $BackendPidFile
     $outLog = Join-Path $Logs "backend.out.log"
@@ -149,8 +166,14 @@ if (Test-Health $HealthUrl 2) {
     $env:NF_API_PORT = "$BackendPort"
     $env:NF_FRONTEND_PORT = "$FrontendPort"
     if (-not $env:NF_CORS_ORIGINS) {
-        # 自定义端口时 CORS 与前端 origin 对齐（vite 代理目标由 NF_API_PORT 决定）
-        $env:NF_CORS_ORIGINS = "http://127.0.0.1:$FrontendPort,http://localhost:$FrontendPort,http://127.0.0.1:$BackendPort,http://localhost:$BackendPort"
+        # 允许本机与局域网 IP 通过前端开发服务(5173)或后端直出(8010)访问
+        $corsHosts = @("127.0.0.1", "localhost", "0.0.0.0") + $LanIps | Select-Object -Unique
+        $corsOrigins = @()
+        foreach ($h in $corsHosts) {
+            $corsOrigins += "http://${h}:$FrontendPort"
+            $corsOrigins += "http://${h}:$BackendPort"
+        }
+        $env:NF_CORS_ORIGINS = ($corsOrigins -join ",")
     }
     $backend = Start-Process -FilePath $Python `
         -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "$BackendHost", "--port", "$BackendPort", "--log-level", "info") `
@@ -177,9 +200,9 @@ if (Test-Health $HealthUrl 2) {
 $FrontendDir = Join-Path $Root "frontend"
 $DevUrl = "http://127.0.0.1:$FrontendPort/"
 if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
-    Write-Host "[3/3] 未找到 frontend/package.json，跳过前端启动（后端已在 http://127.0.0.1:$BackendPort 提供 API）" -ForegroundColor Yellow
+    Write-Host "[3/3] 未找到 frontend/package.json，跳过前端启动（后端已在 http://${PrimaryIp}:$BackendPort 提供 API）" -ForegroundColor Yellow
 } elseif (Test-Http $DevUrl 2) {
-    Write-Host "[3/3] 前端开发服务已在运行：$DevUrl" -ForegroundColor Green
+    Write-Host "[3/3] 前端开发服务已在运行：http://${PrimaryIp}:$FrontendPort/" -ForegroundColor Green
 } else {
     if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
         Write-Host "[3/3] 首次启动：安装前端依赖（npm install，可能需要几分钟）..." -ForegroundColor Cyan
@@ -212,9 +235,9 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
     Stop-ByPidFile $FrontendPidFile
     $fOut = Join-Path $Logs "frontend.out.log"
     $fErr = Join-Path $Logs "frontend.err.log"
-    Write-Host "[3/3] 启动前端开发服务（http://127.0.0.1:$FrontendPort，/api 代理到 $BackendPort）..." -ForegroundColor Cyan
+    Write-Host "[3/3] 启动前端开发服务（http://${PrimaryIp}:$FrontendPort，/api 代理到 $BackendPort）..." -ForegroundColor Cyan
     $frontend = Start-Process -FilePath "cmd.exe" `
-        -ArgumentList @("/c", "npm run dev -- --host 127.0.0.1 --port $FrontendPort --strictPort") `
+        -ArgumentList @("/c", "npm run dev -- --host 0.0.0.0 --port $FrontendPort --strictPort") `
         -WorkingDirectory $FrontendDir `
         -RedirectStandardOutput $fOut -RedirectStandardError $fErr `
         -WindowStyle Hidden -PassThru
@@ -234,10 +257,10 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
 
 Write-Host ""
 Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
-Write-Host " 前端界面（开发服务）： http://127.0.0.1:$FrontendPort/" -ForegroundColor White
-Write-Host " 后端 API 文档：        http://127.0.0.1:$BackendPort/docs" -ForegroundColor White
-Write-Host " 健康检查：             $HealthUrl" -ForegroundColor White
+Write-Host " 前端界面（开发服务）： http://${PrimaryIp}:$FrontendPort/" -ForegroundColor White
+Write-Host " 后端 API 文档：        http://${PrimaryIp}:$BackendPort/docs" -ForegroundColor White
+Write-Host " 健康检查：             http://${PrimaryIp}:$BackendPort/api/health" -ForegroundColor White
 Write-Host " 日志目录：             $Logs" -ForegroundColor White
 Write-Host " 停止服务：             scripts\stop.bat  （或 scripts\stop.ps1）" -ForegroundColor White
 Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
-Write-Host "提示：前端构建产物存在时，后端 http://127.0.0.1:$BackendPort 也可直接访问界面。" -ForegroundColor DarkGray
+Write-Host "提示：前端构建产物存在时，后端 http://${PrimaryIp}:$BackendPort 也可直接访问界面；服务监听 0.0.0.0，可用局域网 IP 访问。" -ForegroundColor DarkGray

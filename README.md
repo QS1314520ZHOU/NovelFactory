@@ -2,7 +2,7 @@
 
 面向番茄小说平台的本地可部署 AI 小说生产系统：多项目隔离、多模型接入与主备切换、14 个专业 Agent 协作、10 维验收保障、20 个中文前端页面。后端 Python 3.12 + FastAPI + MongoDB，前端 Vue 3 + TypeScript + Vite + Element Plus + ECharts。
 
-> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（31 个集合、83 个索引），不影响机器上其它已有数据库。
+> 当前版本已在 Windows 11 本机完成真实运行验证：前后端默认监听 `0.0.0.0`（后端 8010、前端 5173），可用本机局域网 IP 访问（启动脚本会打印实际地址；构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（31 个集合、83 个索引），不影响机器上其它已有数据库。
 
 ---
 
@@ -17,14 +17,14 @@ scripts\stop.bat      :: 停止前端与后端（按 data\*.pid 精确停止，�
 
 PowerShell 等价：`powershell -ExecutionPolicy Bypass -File scripts\start.ps1` / `stop.ps1`。
 
-启动后访问：
+启动后访问（`<局域网IP>` 以启动脚本输出的本机内网地址为准，例如 `192.168.x.x`）：
 
 | 入口 | 地址 |
 | --- | --- |
-| 前端界面（Vite 开发服务，`/api` 代理到 8010） | http://127.0.0.1:5173/ |
-| 前端构建产物（由后端静态托管） | http://127.0.0.1:8010/ |
-| 后端 API 文档（Swagger） | http://127.0.0.1:8010/docs |
-| 健康检查 | http://127.0.0.1:8010/api/health |
+| 前端界面（Vite 开发服务，`/api` 代理到 8010） | `http://<局域网IP>:5173/` |
+| 前端构建产物（由后端静态托管） | `http://<局域网IP>:8010/` |
+| 后端 API 文档（Swagger） | `http://<局域网IP>:8010/docs` |
+| 健康检查 | `http://<局域网IP>:8010/api/health` |
 
 运行日志位于 `data/logs/`（`backend.out.log`、`backend.err.log`、`frontend.out.log`、`frontend.err.log`）。
 PID 文件：`data/backend.pid`、`data/frontend.pid`。
@@ -42,12 +42,12 @@ PID 文件：`data/backend.pid`、`data/frontend.pid`。
 ```powershell
 # 后端
 cd D:\NovelFactory\backend
-C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8010
+C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8010
 
 # 前端（PowerShell 若拦截 npm，使用 cmd /c）
 cd D:\NovelFactory\frontend
 cmd /c "npm install"
-cmd /c "npm run dev -- --host 127.0.0.1 --port 5173"
+cmd /c "npm run dev -- --host 0.0.0.0 --port 5173"
 cmd /c "npm run build"        # 生成 dist/，后端会自动托管
 ```
 
@@ -155,7 +155,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 | `NF_DB_NAME` | `novel_factory` | MongoDB 数据库名（独立库） |
 | `NF_MONGODB_URI` | `mongodb://127.0.0.1:27017` | MongoDB 连接串 |
 | `NF_DATA_DIR` | 仓库根目录下 `data/`（可由环境变量改到如 `D:\NovelFactory\data`） | 归档/备份/导出/发布包/日志根目录 |
-| `NF_API_HOST` / `NF_API_PORT` | `127.0.0.1` / `8010` | 后端监听地址与端口 |
+| `NF_API_HOST` / `NF_API_PORT` | `0.0.0.0` / `8010` | 后端监听地址与端口（默认允许局域网访问） |
 | `NF_SECRET_KEY` | 无（使用 `data/.secret.key`） | Fernet 主密钥；未设置时自动生成并保存到 `data/.secret.key` |
 | `NF_WORKER_DISABLED` | 未设置 | 设为 `1` 仅用于测试（不启动后台 worker） |
 | `NF_BACKUP_DISABLED` | 未设置 | 设为 `1` 关闭定时备份（测试用） |

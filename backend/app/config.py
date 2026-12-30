@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[2]          # D:\NovelFactory
@@ -19,14 +20,28 @@ for _d in (DATA_DIR, EXPORT_DIR, ARCHIVE_DIR, BACKUP_DIR, PACKAGE_DIR, LOG_DIR):
 MONGODB_URI = os.environ.get("NF_MONGODB_URI", "mongodb://127.0.0.1:27017")
 DB_NAME = os.environ.get("NF_DB_NAME", "novel_factory")
 
-API_HOST = os.environ.get("NF_API_HOST", "127.0.0.1")
+API_HOST = os.environ.get("NF_API_HOST", "0.0.0.0")
 API_PORT = int(os.environ.get("NF_API_PORT", "8010"))
+
+
+def _default_cors_hosts() -> list[str]:
+    """本机 + 局域网 IPv4 主机名，供浏览器经 0.0.0.0 绑定后的局域网 IP 访问。"""
+    hosts = {"127.0.0.1", "localhost", "0.0.0.0"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("169.254."):
+                hosts.add(ip)
+    except OSError:
+        pass
+    return sorted(hosts)
+
 
 # 安全：CORS 白名单（逗号分隔可用 NF_CORS_ORIGINS 扩展/覆盖）；
 # NF_API_TOKEN 设置后所有 /api 请求必须带 X-API-Token（或 Authorization: Bearer）。
 _DEFAULT_CORS_ORIGINS = [
-    "http://127.0.0.1:5173", "http://localhost:5173",
-    "http://127.0.0.1:8010", "http://localhost:8010",
+    f"http://{host}:{port}"
+    for host in _default_cors_hosts() for port in (5173, 8010)
 ]
 CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get(
     "NF_CORS_ORIGINS", ",".join(_DEFAULT_CORS_ORIGINS)).split(",") if o.strip() and o.strip() != "*"]
