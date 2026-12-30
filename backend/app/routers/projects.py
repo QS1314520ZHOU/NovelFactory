@@ -10,7 +10,7 @@ from .. import config
 from ..context import build_chapter_context
 from ..db import Database
 from ..deps import get_db, ok
-from ..production import enqueue_task
+from ..production import ARCHIVED_STATUSES, enqueue_task
 from ..utils import cost_match, new_id, now, page_args, paged, serialize
 from ..volumes import chapter_volume_fields, default_volumes, enrich_project, project_volumes, sync_volumes_from_plan, validate_volumes
 
@@ -184,8 +184,19 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
     if updates.get("auto_continue") is True and not p.get("auto_continue"):
         updates["auto_continue_count"] = 0
         updates["auto_continue_stop_reason"] = None
+        # 清掉上一轮遗留的预留章号，避免新一轮首个章不计数（上限少 1 章）
+        updates["auto_continue_reserved_for"] = None
         if not updates.get("auto_continue_max_chapters") and not p.get("auto_continue_max_chapters"):
             updates["auto_continue_max_chapters"] = 10
+        # 开启即续排：若最近一章已完成（待发布/已归档/已发布），写 pending 标记，
+        # worker 下一轮补触发 maybe_auto_continue 排下一章；否则用户开启后不会自动开始。
+        latest_ch = await db.col("chapters").find_one(
+            {"project_id": project_id}, {"chapter_number": 1, "status": 1},
+            sort=[("chapter_number", -1)])
+        if latest_ch and latest_ch.get("status") in ARCHIVED_STATUSES:
+            updates["auto_continue_pending"] = {
+                "chapter_number": int(latest_ch["chapter_number"]),
+                "parent_task_id": None, "marked_at": now()}
     elif updates.get("auto_continue") is False and p.get("auto_continue"):
         updates["auto_continue_stop_reason"] = "已手动关闭自动续写"
     if "name" in updates and updates["name"] != p["name"]:

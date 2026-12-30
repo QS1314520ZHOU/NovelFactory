@@ -9,7 +9,8 @@ from app.agents import _strip_overlap, parse_plain_chapter
 from app.checks import check_opening_completeness, quality_heuristics
 from app.llm import _do_request, call_llm, thinking_body
 from app.production import (evaluate_originality, evaluate_quality,
-                            maybe_auto_continue, stop_auto_continue)
+                            maybe_auto_continue, process_auto_continue_pending,
+                            stop_auto_continue)
 from helpers import create_project, data, planned_project, produce_and_wait, run_worker
 from mock_llm import STATE
 
@@ -292,6 +293,33 @@ async def test_auto_continue_flow_and_cap(api):
     assert proj["auto_continue"] is False
     assert proj["auto_continue_count"] == 1
     assert "上限" in (proj["auto_continue_stop_reason"] or "")
+
+
+@pytest.mark.anyio
+async def test_auto_continue_enable_kickstarts_next_chapter(api):
+    client, base, db = api["client"], api["api"], api["db"]
+    p = await planned_project(api, "开启自动续写即排下一章")
+    await produce_and_wait(api, p["id"], chapter_number=1)
+    assert await db.col("agent_tasks").count_documents(
+        {"project_id": p["id"], "task_type": "write_chapter",
+         "payload.chapter_number": 2}) == 0
+    # 手动清一个旧的预留章号，验证开启时重置，不出现上限少计 1 章
+    await db.col("projects").update_one(
+        {"_id": p["id"]}, {"$set": {"auto_continue_reserved_for": 2}})
+    r = await client.put(base + f"/projects/{p['id']}", json={
+        "auto_continue": True, "auto_continue_max_chapters": 3})
+    assert r.status_code == 200
+    proj = await db.col("projects").find_one({"_id": p["id"]})
+    assert proj["auto_continue_reserved_for"] is None
+    assert (proj.get("auto_continue_pending") or {}).get("chapter_number") == 1
+    await process_auto_continue_pending(db)
+    task = await db.col("agent_tasks").find_one(
+        {"project_id": p["id"], "task_type": "write_chapter",
+         "payload.chapter_number": 2})
+    assert task and task["status"] == "PENDING"
+    proj = await db.col("projects").find_one({"_id": p["id"]})
+    assert proj["auto_continue_count"] == 1
+    assert proj.get("auto_continue_pending") is None
 
 
 @pytest.mark.anyio
