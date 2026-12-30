@@ -63,7 +63,8 @@ DEFAULT_SETTINGS: dict = {
     # 默认任务超时 3600s（存量库已保存的设置不受默认值变更影响）。
     "task_timeout_seconds": 3600,
     "max_rework_rounds": 3,
-    "quality_pass_score": 85,
+    "quality_pass_score": 85,          # 长篇质量通过分（短故事不用此口径）
+    "short_story_pass_score": 90,      # 短故事投稿线（Qin定版90，与长篇85区分）
     # 单维度下限：总分达标但任一维度低于此分仍不通过，防单项极差被平均分掩盖
     "quality_dimension_floor": 50,
     "word_count_min": 2000,

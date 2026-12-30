@@ -579,8 +579,8 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("单项目并发任务数 需在 1-8 之间")
                 if k in ("max_rework_rounds",) and not 0 <= iv <= 5:
                     raise ValueError("最大返工轮数 需在 0-5 之间")
-                if k in ("quality_pass_score",) and not 50 <= iv <= 100:
-                    raise ValueError("质量通过分数 需在 50-100 之间")
+                if k in ("quality_pass_score", "short_story_pass_score") and not 50 <= iv <= 100:
+                    raise ValueError("质量通过分数/短故事投稿线分数 需在 50-100 之间")
                 if k in ("quality_dimension_floor",) and not 0 <= iv <= 100:
                     raise ValueError("单维度最低分 需在 0-100 之间")
                 if k in ("task_lease_seconds", "task_timeout_seconds") and not 10 <= iv <= 7200:

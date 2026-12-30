@@ -22,6 +22,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'characters', component: () => import('./views/Characters.vue'), meta: { title: '人物', icon: 'User' } },
       { path: 'plot', component: () => import('./views/Plot.vue'), meta: { title: '剧情', icon: 'Share' } },
       { path: 'chapters', component: () => import('./views/Chapters.vue'), meta: { title: '章节', icon: 'Files' } },
+      { path: 'short-stories', component: () => import('./views/ShortStories.vue'), meta: { title: '短故事', icon: 'Collection' } },
       { path: 'agents', component: () => import('./views/Agents.vue'), meta: { title: '智能体', icon: 'Cpu' } },
       { path: 'tasks', component: () => import('./views/Tasks.vue'), meta: { title: '任务中心', icon: 'Operation' } },
       { path: 'reviews', component: () => import('./views/Reviews.vue'), meta: { title: '质量审查', icon: 'Stamp' } },

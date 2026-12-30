@@ -318,6 +318,12 @@ body,
   margin-top: 12px;
 }
 
+/* 宽表格横滚容器（移动端不撑破页面） */
+.nf-table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .text-muted {
   color: #8a92a6;
   font-size: 12px;
@@ -402,7 +408,9 @@ img, canvas, svg { max-width: 100%; }
   .el-input, .el-select, .el-textarea, .el-date-editor, .el-input-number { max-width: 100%; }
   .el-input__inner, .el-textarea__inner, .el-select__placeholder { font-size: 16px; }
   .el-button { min-height: 40px; }
-  .el-button--small { min-height: 36px; }
+  .el-button--small { min-height: 40px; }
+  .el-tabs__item { min-height: 40px; }
+  .el-drawer__body { padding: 14px; }
   .el-dialog { width: calc(100vw - 20px) !important; max-width: calc(100vw - 20px); margin-top: 4vh !important; }
   .el-dialog__body { padding: 14px; max-height: 78dvh; overflow-y: auto; }
   .el-drawer { width: min(94vw, 560px) !important; max-width: 94vw; }

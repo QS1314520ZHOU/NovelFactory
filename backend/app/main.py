@@ -16,7 +16,8 @@ from pymongo.errors import DuplicateKeyError
 from . import config
 from .db import Database, backup_database
 from .market_auto import ensure_preset_sources
-from .routers import chapters, market, operations, projects, publishing, story, system, tasks, topics
+from .routers import (chapters, market, operations, projects, publishing,
+                      short_stories, story, system, tasks, topics)
 from .utils import iso, now
 from .worker import Worker
 
@@ -179,7 +180,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 for r in (projects.router, market.router, topics.router, story.router, chapters.router, tasks.router,
-          publishing.router, operations.router, system.router):
+          publishing.router, operations.router, system.router, short_stories.router):
     app.include_router(r, prefix="/api")
 
 

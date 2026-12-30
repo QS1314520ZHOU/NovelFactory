@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from pymongo import DESCENDING, ASCENDING, ReturnDocument
 
-from . import agents, production
+from . import agents, production, short_story
 from .market_auto import maybe_run_due_market_research
 from .db import Database
 from .publishing import prepare_publish_job
@@ -65,6 +65,9 @@ class Worker:
                     if t.get("task_type") == "write_chapter":
                         await self._fail_chapter_side_effects(
                             t, "任务被用户取消，自动续写停止")
+                    elif t.get("task_type") == "write_short_story":
+                        await short_story.mark_story_failed(
+                            self.db, t, "任务被用户取消")
                 continue
             if int(t.get("attempts", 0)) >= int(t.get("max_attempts", 3)):
                 ok = await self.db.transition_task(t, "FAILED", "任务租约超时且已达到最大尝试次数", extra_set={
@@ -75,6 +78,9 @@ class Worker:
                 if t.get("task_type") == "write_chapter":
                     await self._fail_chapter_side_effects(
                         t, f"第{(t.get('payload') or {}).get('chapter_number')}章执行中断且超过最大尝试次数，自动续写停止，需人工处理")
+                elif t.get("task_type") == "write_short_story":
+                    await short_story.mark_story_failed(
+                        self.db, t, "执行中断且超过最大尝试次数")
             else:
                 ok = await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
                     "locked_by": None, "execution_token": None, "lease_expires_at": None,
@@ -123,6 +129,9 @@ class Worker:
                 if ok and cand.get("task_type") == "write_chapter":
                     await self._fail_chapter_side_effects(
                         cand, "任务已达到最大尝试次数，自动续写停止，需人工处理")
+                elif ok and cand.get("task_type") == "write_short_story":
+                    await short_story.mark_story_failed(
+                        self.db, cand, "任务已达到最大尝试次数")
                 continue
             token = new_id("exec_")
             updated = await self.db.col("agent_tasks").find_one_and_update(
@@ -238,6 +247,9 @@ class Worker:
         if transitioned and task.get("task_type") == "write_chapter":
             await self._fail_chapter_side_effects(
                 task, f"第{(task.get('payload') or {}).get('chapter_number')}章任务执行超时，自动续写停止，需人工处理")
+        elif transitioned and task.get("task_type") == "write_short_story":
+            await short_story.mark_story_failed(
+                self.db, task, f"任务执行超时（>{timeout}s）")
         await self.db.col("agent_tasks").update_one(
             {"_id": task_id, "locked_by": self.worker_id,
              **({"execution_token": token} if token else {})},
@@ -277,6 +289,10 @@ class Worker:
                      "status": {"$in": ["FAILED", "PENDING"]}},
                     {"$set": {"status": "RUNNING", "updated_at": now()}})
                 result = await production.produce_chapter(self.db, task)
+            elif task_type == "write_short_story":
+                # 短故事独立管线：不触发长篇章节/记忆/发布副作用，
+                # project_id 为 story id 仅做并发隔离与成本归属。
+                result = await short_story.produce_short_story(self.db, task)
             elif task_type == "plan_novel":
                 try:
                     result = await agents.plan_novel(self.db, project_id, task_id=task_id,
@@ -346,6 +362,9 @@ class Worker:
                     if task_type == "write_chapter":
                         await self._fail_chapter_side_effects(
                             task, "任务被用户取消，自动续写停止")
+                    elif task_type == "write_short_story":
+                        await short_story.mark_story_failed(
+                            self.db, task, "任务被用户取消")
             return {"cancelled": True}
         except production.LeaseLost:
             logger.warning("task %s lease lost, aborting stale execution", task_id)
@@ -384,6 +403,8 @@ class Worker:
                 await self._fail_chapter_side_effects(
                     task,
                     f"第{(task.get('payload') or {}).get('chapter_number')}章生产失败，自动续写停止，需人工处理")
+            elif transitioned and task_type == "write_short_story":
+                await short_story.mark_story_failed(self.db, task, err)
             await self.db.log("task_failed", f"任务执行失败：{err[:200]}", level="ERROR", project_id=project_id,
                               task_id=task_id, task_type=task_type)
             await self._update_usage(task_id, project_id)

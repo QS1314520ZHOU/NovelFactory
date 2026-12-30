@@ -20,7 +20,9 @@ from .volumes import adjust_volumes_for_split, project_volumes
 logger = logging.getLogger("novelfactory.production")
 
 STAGE_PROGRESS = {"start": 0, "context": 5, "scene_plan": 15, "draft": 35, "review": 55, "revising": 60,
-                  "memory": 80, "archive": 90, "publish_prep": 95, "done": 100, "quarantined": 100, "failed": 100}
+                  "memory": 80, "archive": 90, "publish_prep": 95, "done": 100, "quarantined": 100, "failed": 100,
+                  # 短故事管线阶段（write_short_story）
+                  "outline": 10, "generating": 35, "reviewing": 55}
 
 
 class TaskPaused(Exception):
@@ -54,7 +56,7 @@ async def cancel_split_children(db: Database, parent_task_id: str | None) -> int
     return cancelled
 
 
-TASK_TYPES = ("write_chapter", "plan_novel", "publish_prepare")
+TASK_TYPES = ("write_chapter", "plan_novel", "publish_prepare", "write_short_story")
 ACTIVE_TASK_STATUSES = ["PENDING", "RUNNING", "REVIEWING", "REVISING",
                         "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]
 
@@ -77,6 +79,11 @@ def validate_task_payload(task_type: str, payload) -> dict:
         if pc is not None and (isinstance(pc, bool) or not isinstance(pc, int)
                                or not 0 <= pc <= 1000):
             raise ValueError("plan_novel 载荷 plan_chapters 必须是 0-1000 的整数")
+    elif task_type == "write_short_story":
+        sid = out.get("story_id")
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError("write_short_story 载荷 story_id 必须是非空字符串")
+        out["story_id"] = sid.strip()
     elif task_type == "publish_prepare":
         ids = out.get("chapter_ids")
         if ids is not None:
@@ -105,6 +112,18 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
             "project_id": project_id, "task_type": "write_chapter",
             "payload.chapter_number": payload["chapter_number"],
             "status": {"$in": ACTIVE_TASK_STATUSES}})
+        if active:
+            active["_deduplicated"] = True
+            return active, False
+    # 同一短故事防重复：project_id 用 story id 做并发隔离（不建长篇 project），
+    # 已有活跃 write_short_story 任务时直接返回旧任务。
+    if task_type == "write_short_story":
+        story_id = payload["story_id"]
+        # APPROVED 为短故事任务终态，不计入活跃（否则完成后无法重新生成）
+        active = await db.col("agent_tasks").find_one({
+            "task_type": "write_short_story",
+            "payload.story_id": story_id,
+            "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
         if active:
             active["_deduplicated"] = True
             return active, False
@@ -572,7 +591,9 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
     # 「跨项目相似/项目内重复」的 minor 建议（如"常见网文桥段"），
     # 不能当作确定性硬伤，否则风险=低、相似度≈0 的章节会被误判并无限返工。
     det_hard = any(i.get("type") in ("项目内重复", "项目内章节相似", "跨项目相似",
-                                     "项目内局部相似", "跨项目局部相似")
+                                     "项目内局部相似", "跨项目局部相似",
+                                     "短故事库重复", "短故事相似", "短故事局部相似",
+                                     "与长篇章节相似", "与长篇章节局部相似")
                    and i.get("severity") in ("critical", "major")
                    for i in issues)
     critical = any(i.get("severity") == "critical" and _evidenced(i) for i in issues)
@@ -589,12 +610,21 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
 
 def select_best_candidate(candidates: list[dict]) -> dict | None:
     """返工上限自动选优排序：critical 数最少、连续性 major 最少优先，
-    其次质量分最高，再其次版本最新。Qin 定版：低分/critical 也不停人工。"""
+    其次多指标选优分（selection_score，短故事合成开篇/冲突/反转/结局/
+    注水；长篇无此字段时回退质量总分），再其次质量分、版本最新。
+    Qin 定版：低分/critical 也不停人工（短故事另有投稿质量淘汰线）。"""
     if not candidates:
         return None
+
+    def _sel(c):
+        v = c.get("selection_score")
+        return float(v) if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) else float(c.get("total") or 0)
+
     return sorted(candidates, key=lambda c: (
         int(c.get("critical_count") or 0),
         int(c.get("continuity_major_count") or 0),
+        -_sel(c),
         -float(c.get("total") or 0),
         -int(c.get("version_number") or 0)))[0]
 

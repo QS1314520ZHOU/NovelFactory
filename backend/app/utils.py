@@ -19,11 +19,13 @@ STATUS_LABELS_CN = {
 }
 TASK_TYPE_LABELS_CN = {
     "write_chapter": "章节生产", "plan_novel": "整本策划", "publish_prepare": "发布包准备",
+    "write_short_story": "短故事生产",
 }
 SETTING_LABELS_CN = {
     "worker_concurrency": "全局并发任务数", "project_concurrency": "单项目并发任务数",
     "task_lease_seconds": "任务租约秒数", "task_timeout_seconds": "任务超时秒数",
-    "max_rework_rounds": "最大返工轮数", "quality_pass_score": "质量通过分数",
+    "max_rework_rounds": "最大返工轮数", "quality_pass_score": "长篇质量通过分数",
+    "short_story_pass_score": "短故事投稿线分数",
     "quality_dimension_floor": "单维度最低分",
     "word_count_min": "章节最少字数", "word_count_max": "章节最多字数",
     "word_count_tolerance_ratio": "字数容忍倍率",
@@ -91,7 +93,7 @@ def serialize(doc: Any) -> Any:
         out = {}
         for k, v in doc.items():
             if k in ("shingle_hashes", "shingle_backfilled", "applied_memory_ids",
-                     "execution_token", "api_key_enc", "_plain_key"):
+                     "execution_token", "api_key_enc", "_plain_key", "generation_segments"):
                 continue  # 内部/敏感字段不下发
             if k == "checkpoint" and isinstance(v, dict):
                 # 只下发检查点摘要，不回全文（正文/pending_issues 等体积大且含内部状态）

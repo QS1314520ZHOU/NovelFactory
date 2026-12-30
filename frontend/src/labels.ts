@@ -84,6 +84,48 @@ export const STATUS_LABELS: LabelMap = {
   unknown: '未知',
   split_in: '拆章后半',
   split_out: '拆章前半',
+  queued: '排队中',
+  generating: '生成中',
+  reviewing: '审查中',
+  revising: '修订中',
+  ready: '已就绪',
+  eliminated: '已淘汰',
+}
+
+/** 番茄短故事状态 */
+export const SHORT_STORY_STATUS_LABELS: LabelMap = {
+  draft: '草稿',
+  queued: '排队中',
+  generating: '生成中',
+  reviewing: '审查中',
+  revising: '修订中',
+  ready: '已就绪',
+  failed: '失败',
+  eliminated: '已淘汰',
+}
+
+/** 番茄短故事投稿状态（rejected 在此语境为退稿，不同于选题未入选） */
+export const SUBMISSION_STATUS_LABELS: LabelMap = {
+  not_submitted: '未投稿',
+  submitted: '已投稿',
+  signed: '已签约',
+  rejected: '已退稿',
+}
+
+/** 番茄短故事字数档位 */
+export const WORD_TIER_LABELS: LabelMap = {
+  ultra_short: '超短',
+  mid_short: '中短',
+  too_short: '字数不足',
+  below_min: '字数不足',
+  under_min: '字数不足',
+  below_tier: '未达档位下限',
+  in_range: '档位内',
+  in_tier: '档位内',
+  over_limit: '超出档位上限',
+  too_long: '超出档位上限',
+  above_max: '超出档位上限',
+  unknown: '未知',
 }
 
 export const LEVEL_LABELS: LabelMap = {
@@ -108,6 +150,7 @@ export const TASK_TYPE_LABELS: LabelMap = {
   probe: '能力探测',
   health_check: '健康检查',
   write_chapter: '章节生产',
+  write_short_story: '短故事生成',
   plan_novel: '整本策划',
   publish_prepare: '发布包准备',
   market_report: '市场研究报告',
@@ -171,6 +214,7 @@ export const LOG_CATEGORY_LABELS: LabelMap = {
   topic: '选题',
   auto_continue: '自动续写',
   chapter_split: '自动拆章',
+  short_story: '短故事',
   校对修正: '校对修正',
 }
 
@@ -237,6 +281,17 @@ export const STAGE_LABELS: LabelMap = {
   done: '完成',
   quarantined: '合规隔离',
   failed: '失败',
+  queued: '排队中',
+  setting_card: '设定卡',
+  outline: '五段大纲',
+  drafting: '正文创作',
+  writing: '正文创作',
+  generating: '正文生成',
+  reviewing: '审查',
+  packaging: '投稿包准备',
+  submission_package: '投稿包准备',
+  finalize: '定稿',
+  ready: '已就绪',
 }
 
 /** 章节版本来源 / 审查来源 */
@@ -360,4 +415,5 @@ export const FIELD_LABELS: LabelMap = {
   compliance_checks: '合规审查',
   publishing_jobs: '发布任务',
   publishing_records: '发布记录',
+  short_stories: '短故事',
 }

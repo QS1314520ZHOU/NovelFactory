@@ -1,0 +1,374 @@
+"""番茄短故事回归：档位决策/五段大纲/严格审核90分门禁/淘汰/试读节点/
+多指标选优/投稿包与复盘回填/候选转入/与长篇数据隔离/全流程状态机。"""
+from __future__ import annotations
+
+import pytest
+
+from app import checks, short_story as ss
+from app.production import (enqueue_task, select_best_candidate,
+                            validate_task_payload)
+from app.utils import count_cjk_words, now
+from helpers import data, run_worker
+from mock_llm import STATE, _short_segment_text
+
+pytestmark = pytest.mark.anyio
+
+DIMS = ["plot_advance", "character", "language", "scene_detail",
+        "readability", "coherence"]
+
+
+def _scores(v):
+    return {k: v for k in DIMS}
+
+
+def _outline(target=8000):
+    outline, _ = ss.normalize_outline(
+        [{"name": n, "target_words": int(target * p),
+          "unlock_point": "录音揭晓身份" if i == 1 else "",
+          "reversal": "账本反转" if i == 3 else "",
+          "hook": "离婚困境" if i == 0 else "",
+          "summary": f"第{i + 1}段概要"}
+         for i, (n, p) in enumerate(zip(ss.SEGMENT_NAMES,
+                                        ss.SEGMENT_PROPORTIONS))],
+        target, premise="被逼离婚后反击", genre="女性成长")
+    return outline
+
+
+def _text(target=8000):
+    outline = _outline(target)
+    return "\n\n".join(
+        _short_segment_text(i, seg["target_words"])
+        for i, seg in enumerate(outline))
+
+
+# ---------- 纯函数：档位/大纲/检查/门禁/试读/选优 ----------
+def test_word_tier_boundaries():
+    assert ss.word_tier(5999)["tier"] == "below_signing"
+    assert ss.word_tier(5999)["can_submit"] is False
+    assert ss.word_tier(6000)["tier"] == "signable_below_incentive"
+    assert ss.word_tier(7999)["can_submit"] is True
+    assert ss.word_tier(8000, "ultra_short")["matches_target"] is True
+    assert ss.word_tier(24900)["tier"] == "ultra_short"
+    assert ss.word_tier(24950)["tier"] == "between_tiers"
+    assert ss.word_tier(25000, "mid_short")["matches_target"] is True
+    assert ss.word_tier(80000)["tier"] == "mid_short"
+    assert ss.word_tier(80001)["tier"] == "over_limit"
+    mismatch = ss.word_tier(30000, "ultra_short")
+    assert mismatch["matches_target"] is False
+    assert any("首次投稿" in w for w in mismatch["warnings"])
+    # 6000字只是一般签约申请条件，不保证签约
+    assert any("不保证签约" in w for w in ss.word_tier(6500)["warnings"])
+
+
+def test_outline_five_segments_word_sum_and_unlock():
+    outline, corrections = ss.normalize_outline(
+        [{"name": "随便", "target_words": 5000, "summary": "只有一段"}],
+        12000, premise="梗概", genre="年代言情")
+    assert len(outline) == 5
+    assert [s["name"] for s in outline] == ss.SEGMENT_NAMES
+    assert sum(s["target_words"] for s in outline) == 12000
+    assert ss.validate_outline(outline, 12000) == []
+    # 言情模板情绪兑现段占比高于默认，脑洞反转段占比更高
+    romance = ss.genre_proportions("年代言情")
+    brainhole = ss.genre_proportions("都市脑洞")
+    assert romance[4] > ss.SEGMENT_PROPORTIONS[4]
+    assert brainhole[3] > ss.SEGMENT_PROPORTIONS[3]
+    assert sum(romance[:2]) == pytest.approx(0.30)
+
+
+def test_short_story_checks_hook_and_unlock():
+    flat = "清晨的阳光洒在窗台上，她慢慢睁开眼睛。\n\n" * 200
+    issues = checks.short_story_checks(flat, _outline(), 8000)
+    kinds = {(i["type"], i["severity"]) for i in issues}
+    assert ("开篇钩子", "major") in kinds
+    assert ("解锁点", "major") in kinds
+    good = _text()
+    assert checks.short_story_checks(good, _outline(), 8000) == []
+    # 大纲解锁点晚于30%被检出
+    late = _outline()
+    late[1]["unlock_point"] = ""
+    late[3]["unlock_point"] = "太晚的解锁"
+    issues = checks.short_story_checks(good, late, 8000)
+    assert any(i["type"] == "解锁点" and i["severity"] == "major"
+               for i in issues)
+
+
+def test_submission_gate_90_line():
+    outline, text = _outline(), _text()
+    # 89分不进投稿包（审查总分低于90）
+    m89 = ss.compute_quality_metrics(
+        text, outline, _scores(89), [], target_tier="ultra_short",
+        target_words=8000)
+    assert m89["review_total"] == 89
+    assert m89["passed"] is False
+    assert any(r["code"] == "review_total_below_line"
+               for r in m89["elimination_reasons"])
+    # 90分达标进投稿包
+    m90 = ss.compute_quality_metrics(
+        text, outline, _scores(90), [], target_tier="ultra_short",
+        target_words=8000)
+    assert m90["score"] >= 90 and m90["passed"] is True, m90
+    assert m90["pass_score"] == 90
+    # 90分但关键维度（反转）低于下限80不进
+    scores = _scores(98)
+    scores["plot_advance"] = 50
+    m_dim = ss.compute_quality_metrics(
+        text, outline, scores, [], target_tier="ultra_short",
+        target_words=8000)
+    assert m_dim["review_total"] == 90
+    assert m_dim["dimensions"]["reversal"] < 80
+    assert m_dim["passed"] is False
+    assert any(r["code"] == "dimension_floor_reversal"
+               for r in m_dim["elimination_reasons"])
+    # 90分但连续性major（有证据）不进
+    m_cont = ss.compute_quality_metrics(
+        text, outline, _scores(92), [],
+        all_issues=[{"type": "时间线矛盾", "category": "continuity",
+                     "severity": "major", "evidence": "第9天",
+                     "evidence_verified": True}],
+        target_tier="ultra_short", target_words=8000)
+    assert m_cont["passed"] is False
+    assert any(r["code"] == "continuity_major"
+               for r in m_cont["elimination_reasons"])
+    # 证据不足（evidence_verified=false）的major不淘汰（防误杀）
+    m_unverified = ss.compute_quality_metrics(
+        text, outline, _scores(92), [],
+        all_issues=[{"type": "时间线矛盾", "category": "continuity",
+                     "severity": "major", "evidence": "编造证据",
+                     "evidence_verified": False}],
+        violations=[{"type": "合规", "severity": "major",
+                     "evidence": "编造证据", "evidence_verified": False}],
+        target_tier="ultra_short", target_words=8000)
+    assert m_unverified["passed"] is True, m_unverified
+    # 门禁纯函数边界
+    gate = ss.evaluate_submission_gate(
+        {"score": 89.9, "review_total": 95,
+         "dimensions": {k: 90 for k in ss.KEY_DIMENSIONS},
+         "elimination_reasons": []})
+    assert gate["passed"] is False and gate["pass_score"] == 90
+
+
+def test_trial_reading_node_constraints():
+    text = _text()
+    node = ss.compute_trial_reading_node(text, _outline())
+    assert node is not None
+    assert node["percent"] > 30
+    assert node["paragraph_index"] < node["paragraph_total"]
+    assert 0 < node["word_offset"] < count_cjk_words(text)
+    assert node["excerpt"] and node["reason"]
+    assert ss.compute_trial_reading_node("太短。\n\n只有两段。") is None
+
+
+def test_select_best_multi_metric():
+    cands = [
+        {"version_number": 1, "total": 95, "selection_score": 88,
+         "critical_count": 0, "continuity_major_count": 0},
+        {"version_number": 2, "total": 91, "selection_score": 93,
+         "critical_count": 0, "continuity_major_count": 0},
+        {"version_number": 3, "total": 99, "selection_score": 99,
+         "critical_count": 1, "continuity_major_count": 0},
+    ]
+    best = select_best_candidate(cands)
+    assert best["version_number"] == 2  # 多指标选优分优先于总分
+
+
+def test_task_payload_validation():
+    assert validate_task_payload("write_short_story",
+                                 {"story_id": "story_x"}) == \
+        {"story_id": "story_x"}
+    with pytest.raises(ValueError):
+        validate_task_payload("write_short_story", {})
+
+
+# ---------- API + 全流程 ----------
+async def _create(api, **kwargs):
+    payload = {"title": "被逼离婚后，我拿回了整个家", "genre": "女性成长",
+               "synopsis": "林晚被逼离婚时亮出录音与遗嘱。",
+               "premise": "林晚被逼签离婚协议，靠录音和遗嘱反击夺回家产。",
+               **kwargs}
+    return data(await api["client"].post(
+        api["api"] + "/short-stories", json=payload))
+
+
+async def test_create_defaults_ultra_short_and_tier_validation(api):
+    story = await _create(api)
+    assert story["target_tier"] == "ultra_short"  # 档位决策默认超短优先
+    assert story["target_words"] == 12000
+    assert story["status"] == "draft" and story["stage"] == "tier_decision"
+    assert story["word_tier"]["tier"] == "below_signing"
+    bad = await api["client"].post(api["api"] + "/short-stories", json={
+        "title": "错档", "target_tier": "ultra_short", "target_words": 30000})
+    assert bad.status_code == 400
+    mid = await _create(api, title="中短篇", target_words=30000)
+    assert mid["target_tier"] == "mid_short"
+
+
+async def test_full_flow_ready_package_and_review_metrics(api):
+    story = await _create(api, target_words=8000)
+    sid = story["id"]
+    gen = data(await api["client"].post(
+        api["api"] + f"/short-stories/{sid}/generate"))
+    assert gen["task"]["task_type"] == "write_short_story"
+    assert gen["task"]["payload"] == {"story_id": sid}
+    assert gen["task"]["project_id"] == sid
+    # 同故事重复生成防重复（活跃任务返回旧任务）
+    gen2 = data(await api["client"].post(
+        api["api"] + f"/short-stories/{sid}/generate"))
+    assert gen2["created"] is False
+    assert gen2["task"]["id"] == gen["task"]["id"]
+    await run_worker(api)
+    detail = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "ready", detail
+    assert detail["stage"] == "submission_package"
+    assert detail["actual_words"] >= 8000
+    assert detail["word_tier"]["matches_target"] is True
+    assert len(detail["outline"]) == 5
+    assert sum(s["target_words"] for s in detail["outline"]) == 8000
+    assert detail["setting_card"]["characters"]
+    assert detail["versions"] and detail["reviews"]
+    quality = detail["submission_quality"]
+    assert quality["pass_score"] == 90 and quality["passed"] is True
+    assert set(quality["dimensions"]) == {
+        "hook", "unlock", "conflict", "reversal", "ending",
+        "continuity", "water", "typo", "compliance", "tier"}
+    pkg = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}/submission-package"))
+    assert pkg["pass_score"] == 90
+    assert pkg["titles"] and pkg["copy_text"].startswith("被逼离婚后")
+    assert "\n\n" in pkg["copy_text"]
+    assert pkg["trial_reading_node"]["percent"] > 30
+    assert pkg["trial_reading_node"]["paragraph_index"] < \
+        pkg["trial_reading_node"]["paragraph_total"]
+    assert pkg["review_metrics"] == pkg["metrics"]
+    assert pkg["review_metrics"]["reads"] is None
+    assert any("2027-01-31" in w and "完成签约" in w
+               for w in pkg["warnings"])
+    # 与长篇数据隔离：不建 project/chapter
+    db = api["db"]
+    assert await db.col("projects").count_documents({}) == 0
+    assert await db.col("chapters").count_documents({}) == 0
+    assert await db.col("short_story_versions").count_documents(
+        {"story_id": sid}) >= 1
+    # 投稿回填 + 数据复盘 metrics
+    sub = data(await api["client"].post(
+        api["api"] + f"/short-stories/{sid}/submission-status",
+        json={"submission_status": "submitted", "note": "作家助手投稿"}))
+    assert sub["submission_status"] == "submitted"
+    assert sub["stage"] == "submitted"
+    signed = data(await api["client"].post(
+        api["api"] + f"/short-stories/{sid}/submission-status",
+        json={"submission_status": "signed",
+              "metrics": {"reads": 12000, "signed": True, "income": 850.5}}))
+    assert signed["submission_metrics"]["reads"] == 12000
+    assert signed["metrics"]["income"] == 850.5
+    assert signed["stage"] == "data_review"
+    pkg2 = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}/submission-package"))
+    assert pkg2["review_metrics"]["signed"] is True
+    assert pkg2["metrics"]["reads"] == 12000
+
+
+async def test_below_90_rework_then_eliminated(api):
+    # 审查总分89：自动返工，耗尽淘汰，不进 ready，投稿包不可标投稿
+    for _ in range(6):
+        STATE.quality_queue.append(
+            {"scores": _scores(89), "issues": [], "summary": "差一分"})
+    story = await _create(api, title="差一分", target_words=8000)
+    sid = story["id"]
+    data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
+    await run_worker(api)
+    detail = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "eliminated", detail["status"]
+    assert detail["stage"] == "eliminated"
+    assert detail["elimination"]["pass_score"] == 90
+    assert detail["elimination"]["reasons"]
+    assert detail["submission_quality"]["passed"] is False
+    assert len(detail["versions"]) >= 2  # 返工产生新版本后才淘汰
+    pkg = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}/submission-package"))
+    assert any("淘汰" in w for w in pkg["warnings"])
+    bad = await api["client"].post(
+        api["api"] + f"/short-stories/{sid}/submission-status",
+        json={"submission_status": "submitted"})
+    assert bad.status_code == 400
+
+
+async def test_word_count_blocks_submission_status(api):
+    story = await _create(api, title="未生成", target_words=8000)
+    bad = await api["client"].post(
+        api["api"] + f"/short-stories/{story['id']}/submission-status",
+        json={"submission_status": "submitted"})
+    assert bad.status_code == 400
+    assert "6000" in bad.json()["detail"]
+
+
+async def test_topic_candidate_transfer(api):
+    db = api["db"]
+    await db.col("topic_candidates").insert_one({
+        "_id": "topic_test1", "batch_id": "batch1", "project_id": None,
+        "title": "年代文：重生后我改嫁了", "genre": "年代言情",
+        "premise": "女主重生回到订婚前，改嫁糙汉过好日子。",
+        "core_conflict": "前世渣男与今生选择", "hook": "订婚宴上退婚",
+        "protagonist": "女主", "originality_notes": "原创",
+        "target_audience": "女性读者", "status": "shortlisted",
+        "created_at": now(), "updated_at": now()})
+    story = data(await api["client"].post(api["api"] + "/short-stories",
+                                          json={"topic_candidate_id":
+                                                "topic_test1"}))
+    assert story["title"] == "年代文：重生后我改嫁了"
+    assert story["genre"] == "年代言情"
+    assert story["target_tier"] == "ultra_short"
+    cand = await db.col("topic_candidates").find_one({"_id": "topic_test1"})
+    assert cand["status"] == "shortlisted"  # 不改候选状态
+    assert cand["short_story_id"] == story["id"]  # 标记已转短故事
+
+
+async def test_list_update_delete_and_checkpoint_resume(api):
+    story = await _create(api, title="可编辑", target_words=8000)
+    sid = story["id"]
+    upd = data(await api["client"].put(
+        api["api"] + f"/short-stories/{sid}",
+        json={"synopsis": "新简介", "tags": ["女性成长", "反击"]}))
+    assert upd["synopsis"] == "新简介" and upd["tags"] == ["女性成长", "反击"]
+    listing = data(await api["client"].get(
+        api["api"] + "/short-stories", params={"search": "可编辑"}))
+    assert listing["total"] == 1
+    assert "content" not in listing["items"][0]
+    # checkpoint 断点：预置大纲+前两段，生成时不重复生成已完成段
+    db = api["db"]
+    outline = _outline(8000)
+    segments = {str(i): _short_segment_text(i, outline[i]["target_words"])
+                for i in range(2)}
+    await db.col("short_stories").update_one({"_id": sid}, {"$set": {
+        "outline": outline,
+        "setting_card": {"characters": [], "world": "",
+                         "core_conflict": "冲突", "ending_reversal": "反转",
+                         "theme": ""},
+        "generation_segments": segments,
+        "generation_key": ss._generation_key(
+            {**story, "target_words": 8000}, outline)}})
+    data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
+    await run_worker(api)
+    detail = data(await api["client"].get(
+        api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "ready"
+    assert segments["0"][:40] in detail["content"]
+    segment_calls = [p for p in STATE.prompts
+                     if p["marker"] == "short_story_segment"]
+    assert len(segment_calls) == 3  # 只生成剩余3段
+    # 删除级联版本与任务
+    removed = data(await api["client"].delete(
+        api["api"] + f"/short-stories/{sid}"))
+    assert removed["removed"].get("short_story_versions", 0) >= 1
+    gone = await api["client"].get(api["api"] + f"/short-stories/{sid}")
+    assert gone.status_code == 404
+
+
+async def test_enqueue_dedup_same_story(api):
+    t1, c1 = await enqueue_task(api["db"], "story_dup", "write_short_story",
+                                {"story_id": "story_dup"})
+    t2, c2 = await enqueue_task(api["db"], "story_dup", "write_short_story",
+                                {"story_id": "story_dup"})
+    assert c1 is True and c2 is False and t1["_id"] == t2["_id"]

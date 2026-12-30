@@ -4,14 +4,16 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { labelOf, LEVEL_LABELS, RISK_LABELS, STATUS_LABELS } from '../labels'
+import { labelOf, LEVEL_LABELS, RISK_LABELS, STATUS_LABELS, type LabelMap } from '../labels'
 
 const props = withDefaults(
   defineProps<{
     value: any
     effect?: 'light' | 'dark' | 'plain'
+    /** 语境专属标签（如投稿状态 rejected=已退稿），优先于通用状态表 */
+    labels?: LabelMap
   }>(),
-  { effect: 'light' },
+  { effect: 'light', labels: undefined },
 )
 
 /** 只维护颜色映射；文案统一来自 labels.ts 单一数据源 */
@@ -28,6 +30,8 @@ const TYPE_MAP: Record<string, 'primary' | 'success' | 'warning' | 'info' | 'dan
   error: 'danger', blocked: 'danger', quarantined: 'danger', not_ready: 'info',
   ok: 'success', degraded: 'warning', healthy: 'success', unhealthy: 'danger',
   unknown: 'info', split_in: 'primary', split_out: 'primary',
+  queued: 'info', generating: 'primary', reviewing: 'warning', revising: 'warning',
+  ready: 'success', eliminated: 'danger', not_submitted: 'info', submitted: 'primary', signed: 'success',
   INFO: 'info', WARNING: 'warning', ERROR: 'danger',
   low: 'success', medium: 'warning', high: 'danger',
   无: 'success', 低: 'success', 中: 'warning', 高: 'danger',
@@ -47,6 +51,7 @@ const label = computed(() => {
   if (v === false) return '未通过'
   if (v == null || v === '') return '—'
   const key = String(v)
+  if (props.labels?.[key]) return labelOf(props.labels, key)
   if (STATUS_LABELS[key]) return labelOf(STATUS_LABELS, key)
   if (LEVEL_LABELS[key]) return labelOf(LEVEL_LABELS, key)
   if (RISK_LABELS[key]) return labelOf(RISK_LABELS, key)

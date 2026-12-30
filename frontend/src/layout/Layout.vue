@@ -79,6 +79,7 @@ const menus = [
   { path: '/characters', title: '人物', icon: 'User' },
   { path: '/plot', title: '剧情', icon: 'Share' },
   { path: '/chapters', title: '章节', icon: 'Files' },
+  { path: '/short-stories', title: '短故事', icon: 'Collection' },
   { path: '/agents', title: '智能体', icon: 'Cpu' },
   { path: '/tasks', title: '任务中心', icon: 'Operation' },
   { path: '/reviews', title: '质量审查', icon: 'Stamp' },

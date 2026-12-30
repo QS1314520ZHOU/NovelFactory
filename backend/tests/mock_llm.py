@@ -136,8 +136,166 @@ def _json_resp(content: str, prompt_tokens: int, completion_tokens: int,
                   "total_tokens": prompt_tokens + completion_tokens}})
 
 
+# ---- 番茄短故事 mock（大纲JSON/分段正文/返工/三路审查标记） ----
+_SHORT_NAMES = ["林晚", "沈舟", "顾遥", "苏晴", "陆衡", "姜梨", "程野", "许诺"]
+_SHORT_PLACES = ["老宅客厅", "医院走廊", "公司会议室", "雨夜站台", "旧仓库", "法庭外", "茶馆包间", "天台"]
+_SHORT_OBJECTS = ["录音笔", "离婚协议", "旧照片", "遗嘱复印件", "账本", "钥匙", "信封", "病历袋"]
+
+
+def _short_segment_text(index: int, target: int, salt: int = 0) -> str:
+    """按段目标字数生成互不重复的短故事段落（钩子/解锁/反转信号齐全）。"""
+    import random
+    rng = random.Random(7000 + index * 131 + salt * 17)
+    paras: list[str] = []
+    if index == 0:
+        paras.append("“离婚协议我签了。”林晚把证据拍在桌上，原来丈夫早就背叛了她。"
+                     "她盯着沈舟，一字一句问：“你为什么现在才告诉我？”")
+    elif index == 1:
+        paras.append("“原来你一直瞒着我。”林晚按下录音笔，真相在众人面前揭晓，"
+                     "她的身份和那份遗嘱同时浮出水面，沈舟的脸色瞬间变了。")
+    elif index == 2:
+        paras.append("秘密揭开之后，林晚必须做出选择：要么拿钱离开，要么把证据交出去。"
+                     "“我选第二条路。”她说完，把信封推到桌子中央。")
+    elif index == 3:
+        paras.append("“没想到吧，账本在我手里。”林晚站起身，核心反转让所有人措手不及，"
+                     "原来当年签字的人根本不是她，沈舟后退了两步。")
+    else:
+        paras.append("事情落幕那天，林晚回到老宅，把旧照片收进抽屉。"
+                     "“以后的人生，我自己做主。”她对镜子里的自己说。")
+    total = sum(len(x.replace(" ", "")) for x in paras)
+    lines = ["这件事今天必须说清楚", "你欠我的不止一个解释", "证据都在这里，你自己看",
+             "我不会再替你收拾残局", "签字之前先把账算明白", "你瞒我的事我都知道了",
+             "这一次轮到我做决定", "别拿孩子当挡箭牌", "遗嘱上写得清清楚楚",
+             "你以为我什么都不知道", "把属于我的东西还回来", "我们法庭上见",
+             "录音里的话你敢否认吗", "这条路是你自己选的", "我等这一天等了三年",
+             "从今天起桥归桥路归路"]
+    details = ["窗外的雨敲在玻璃上", "走廊尽头的灯闪了两下", "桌上的茶已经凉透",
+               "墙上的挂钟走到整点", "电梯门在身后合上", "手机在口袋里震动",
+               "楼下传来汽车鸣笛", "纸页被风掀起一角", "空调出风口嗡嗡作响",
+               "保安在门口停下脚步", "打印机吐出一页新文件", "咖啡洒在文件边缘",
+               "天边最后一线光沉下去", "楼梯间传来高跟鞋声", "监控红灯一闪一闪",
+               "雨伞上的水滴落成线"]
+    actions = ["把文件逐页翻开核对", "将录音备份到两个邮箱", "在笔记本上记下时间",
+               "拨通律师的电话确认流程", "把钥匙串拆开逐把试锁", "对着镜子整理衣领",
+               "将旧照片按年份排好", "把账目一笔笔圈出来", "站在窗边看楼下人流",
+               "把行李箱拖到门口", "给母亲发了一条长消息", "将戒指放进首饰盒",
+               "把合同条款拍照留存", "沿着河堤慢慢走了一圈", "把花瓶里的水换掉",
+               "在日历上圈出开庭日期"]
+    i = 0
+    while total < target:
+        i += 1
+        name = _SHORT_NAMES[(i + index + salt) % len(_SHORT_NAMES)]
+        other = _SHORT_NAMES[(i * 3 + index + salt + 1) % len(_SHORT_NAMES)]
+        if other == name:
+            other = _SHORT_NAMES[(i + 5) % len(_SHORT_NAMES)]
+        place = _SHORT_PLACES[rng.randrange(len(_SHORT_PLACES))]
+        obj = _SHORT_OBJECTS[rng.randrange(len(_SHORT_OBJECTS))]
+        line = lines[rng.randrange(len(lines))]
+        detail = details[rng.randrange(len(details))]
+        action = actions[rng.randrange(len(actions))]
+        num = index * 1000 + salt * 100 + i
+        kind = rng.randrange(6)
+        if kind == 0:
+            para = (f"第{num}个细节让{name}停住脚步，她在{place}{action}，"
+                    f"又把{obj}放到{other}面前：“{line}。”{detail}，"
+                    f"{other}的表情一点点僵住，半天没有接话。")
+        elif kind == 1:
+            para = (f"{name}走进{place}时，{detail}。她想起第{num}天听到的那句话，"
+                    f"把{obj}攥得更紧，心里已经有了决定：这一次她不会退让，"
+                    f"也不会再替{other}收拾残局。")
+        elif kind == 2:
+            para = (f"“{line}。”{name}说完便{action}，目光始终没有躲开。"
+                    f"{other}站在{place}门口，盯着{obj}看了很久，"
+                    f"第{num}次交锋就这样无声地分出了高下。")
+        elif kind == 3:
+            para = (f"事情推进到第{num}步，{name}发现{obj}上的日期对不上，"
+                    f"她立刻打电话核对，又{action}。{other}赶到{place}时，"
+                    f"{detail}，她已经把来龙去脉理得清清楚楚。")
+        elif kind == 4:
+            para = (f"{other}试图解释，{name}却抬手打断：“{line}。”"
+                    f"她在{place}{action}，把{obj}推到桌子中央，"
+                    f"第{num}份证据就这样摆在了所有人面前。")
+        else:
+            para = (f"夜色压下来，{name}独自留在{place}{action}，{detail}。"
+                    f"她把{obj}收好，给{other}发去最后一条消息，"
+                    f"第{num}个夜晚，她终于睡了一个整觉。")
+        paras.append(para)
+        total += len(para.replace(" ", ""))
+    if index == 4:
+        paras.append("最后，门外传来熟悉的脚步声，那封信上写着另一个名字。"
+                     "林晚回头看了一眼老宅的灯，轻轻笑了，转身走进夜色里……")
+    return "\n\n".join(paras)
+
+
+def _short_outline(user: str) -> dict:
+    m = re.search(r"目标\s*(\d+)\s*字", user) or re.search(r"目标字数：(\d+)", user)
+    target = int(m.group(1)) if m else 12000
+    props = [0.10, 0.20, 0.30, 0.25, 0.15]
+    names = ["困境钩子", "矛盾升级", "秘密揭露/重大选择",
+             "冲突爆发/核心反转", "情绪兑现/收束"]
+    words = [int(target * p) for p in props]
+    words[-1] = target - sum(words[:-1])
+    summaries = [
+        "林晚发现丈夫背叛并被逼签离婚协议，开篇抛出核心困境",
+        "录音与遗嘱揭晓，林晚身份反转，矛盾全面升级",
+        "秘密揭露后林晚选择交出证据，付出代价",
+        "账本反转推翻旧结论，当众对峙摊牌",
+        "林晚夺回人生，结尾留白回环呼应开篇离婚协议",
+    ]
+    return {
+        "title_candidates": ["被逼离婚后，我拿回了整个家", "离婚协议签了，录音也响了",
+                             "她把证据拍在桌上", "遗嘱揭晓那天他慌了",
+                             "林晚的反击从签字开始"],
+        "synopsis": "林晚被逼离婚时亮出录音与遗嘱，一步步夺回属于自己的人生。",
+        "setting_card": {
+            "characters": [
+                {"name": "林晚", "role": "主角", "identity": "被逼离婚的妻子",
+                 "personality": "冷静果断", "motivation": "夺回财产与尊严"},
+                {"name": "沈舟", "role": "反派", "identity": "丈夫",
+                 "personality": "自私强势", "motivation": "独占家产"}],
+            "world": "现代都市家庭与公司股权争夺",
+            "core_conflict": "林晚与沈舟围绕离婚、遗嘱和家产的对峙",
+            "ending_reversal": "账本证明签字者另有其人，结尾新信件留白",
+            "theme": "女性成长与自我救赎"},
+        "outline": [{
+            "name": names[i], "target_words": words[i],
+            "hook": "离婚协议与背叛证据同场抛出" if i == 0 else "",
+            "unlock_point": "录音与遗嘱揭晓林晚真实身份" if i == 1 else "",
+            "reversal": "账本证明签字者另有其人" if i == 3 else "",
+            "summary": summaries[i]} for i in range(5)],
+    }
+
+
 def _build_answer(marker: str, user: str, system: str) -> Any:
     ch = _chapter_number(user)
+    if marker == "short_story_outline":
+        return _short_outline(user)
+    if marker in ("short_story_segment", "short_story_revise"):
+        m_idx = re.search(r"第(\d+)段/共5段", user)
+        index = int(m_idx.group(1)) - 1 if m_idx else 0
+        m_t = re.search(r"本段目标字数：(\d+)字", user) or \
+            re.search(r"本段目标约\s*(\d+)\s*字", user)
+        target = int(m_t.group(1)) if m_t else 1600
+        m_r = re.search(r"第(\d+)轮返工", user)
+        salt = int(m_r.group(1)) if (marker == "short_story_revise" and m_r) else 0
+        if "已写正文结尾" in user:
+            return _short_segment_text(index, max(400, target // 2), salt + 9)
+        return _short_segment_text(index, target, salt)
+    if marker == "short_story_quality_review":
+        if STATE.quality_queue:
+            return STATE.quality_queue.pop(0)
+        return {"scores": _scores(92), "issues": [],
+                "summary": "开篇钩子强，解锁点靠前，反转与结局兑现完整。"}
+    if marker == "short_story_originality_review":
+        if STATE.originality_queue:
+            return STATE.originality_queue.pop(0)
+        return {"risk_level": "低", "similarities": [], "issues": [],
+                "summary": "未发现与短故事库或长篇章节的明显相似。"}
+    if marker == "short_story_compliance_review":
+        if STATE.compliance_queue:
+            return STATE.compliance_queue.pop(0)
+        return {"passed": True, "risk_level": "无", "violations": [],
+                "summary": "未发现合规红线问题。"}
     if marker == "market_report":
         return {
             "title": "2026年公开市场题材趋势报告", "period": "近90天", "summary": "真实数据表明都市脑洞与规则怪谈类公开作品数量较多，需走差异化路线。",

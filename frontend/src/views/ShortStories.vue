@@ -1,0 +1,1555 @@
+<template>
+  <div>
+    <PageHeader
+      title="短故事"
+      description="番茄短故事：选题梗概生成完整短篇，审查修订后导出投稿包，人工投稿并回填状态"
+    >
+      <template #actions>
+        <el-button type="primary" @click="openCreate">新建短故事</el-button>
+        <el-button :loading="loading" @click="load()">刷新</el-button>
+      </template>
+    </PageHeader>
+
+    <div class="notice-banner">
+      <b>千字万金第五期</b>活动档位：<b>超短 8,000–24,900 字</b>，<b>中短 25,000–80,000 字</b>，默认优先超短篇。
+      达到 <b>6,000 字只是签约申请条件，不保证签约</b>；保底须经编辑评估、非自动获得，
+      最高档保底不是预期收入。参加活动须在 <b>2027-01-31 前完成签约</b>；首次投稿前请确认实际字数落入目标档位。<br />
+      <b>投稿线 90 分</b>（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包；低于 90 自动返工，返工耗尽淘汰。
+    </div>
+
+    <div class="nf-card">
+      <div class="toolbar">
+        <el-input
+          v-model="search"
+          placeholder="搜索标题 / 简介"
+          clearable
+          style="width: 220px"
+          @keyup.enter="reload"
+        />
+        <el-select v-model="status" placeholder="生成状态" clearable style="width: 160px" @change="reload">
+          <el-option
+            v-for="s in STATUS_OPTIONS"
+            :key="s"
+            :label="labelOf(SHORT_STORY_STATUS_LABELS, s)"
+            :value="s"
+          />
+        </el-select>
+        <el-select
+          v-model="genre"
+          placeholder="题材"
+          clearable
+          filterable
+          allow-create
+          default-first-option
+          style="width: 180px"
+          @change="reload"
+        >
+          <el-option v-for="g in GENRES" :key="g" :label="g" :value="g" />
+        </el-select>
+        <el-button type="primary" @click="reload">查询</el-button>
+        <el-button @click="resetFilters">重置</el-button>
+      </div>
+
+      <el-table :data="items" v-loading="loading" row-key="id">
+        <el-table-column label="标题" min-width="230" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-link type="primary" @click="openDetail(row)">{{ row.title || '未命名短故事' }}</el-link>
+            <div class="text-muted">{{ row.genre || '未定题材' }}<span v-if="(row.tags || []).length"> · {{ (row.tags || []).join('、') }}</span></div>
+            <div v-if="row.synopsis" class="text-muted ss-ellipsis">{{ row.synopsis }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="档位" width="170">
+          <template #default="{ row }">
+            <el-tag size="small" :type="tierBadge(row).type">{{ tierBadge(row).text }}</el-tag>
+            <div class="text-muted">目标{{ labelOf(WORD_TIER_LABELS, row.target_tier) }} · {{ fmtNum(row.target_words) }}字</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="实际字数" width="150">
+          <template #default="{ row }">
+            <b>{{ row.actual_words != null ? fmtNum(row.actual_words) : '—' }}</b>
+            <div v-if="wordsWarning(row)" class="ss-warn">{{ wordsWarning(row) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="生成状态" width="130">
+          <template #default="{ row }">
+            <StatusTag :value="row.status" :labels="SHORT_STORY_STATUS_LABELS" />
+            <el-tag v-if="isEliminated(row) && row.status !== 'eliminated'" size="small" type="danger" style="margin-left: 4px">
+              已淘汰
+            </el-tag>
+            <div v-if="qualityScoreOf(row) != null" class="text-muted">
+              质量分 {{ qualityScoreOf(row) }} / 投稿线 {{ passScoreOf(row) }}
+              <el-tag size="small" :type="qualityScoreOf(row)! >= passScoreOf(row) ? 'success' : 'danger'">
+                {{ qualityScoreOf(row)! >= passScoreOf(row) ? '达标' : '未达标' }}
+              </el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="投稿状态" width="110">
+          <template #default="{ row }">
+            <StatusTag :value="row.submission_status || 'not_submitted'" :labels="SUBMISSION_STATUS_LABELS" />
+          </template>
+        </el-table-column>
+        <el-table-column label="更新时间" width="165">
+          <template #default="{ row }">{{ fmtTime(row.updated_at || row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="230" fixed="right">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
+            <el-button
+              size="small"
+              type="success"
+              text
+              :disabled="isActive(row.status)"
+              :loading="generatingId === idOf(row)"
+              @click="generate(row)"
+            >
+              {{ row.status === 'ready' || row.actual_words ? '重新生成' : '生成' }}
+            </el-button>
+            <el-button size="small" text @click="openEdit(row)">编辑</el-button>
+            <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <EmptyHint v-if="!loading && !items.length" text="暂无短故事，点击右上角新建，或从选题候选转入" />
+      <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load()" />
+    </div>
+
+    <!-- 新建 / 编辑 -->
+    <el-dialog
+      v-model="formVisible"
+      :title="editingId ? '编辑短故事' : '新建短故事'"
+      width="640px"
+      :close-on-click-modal="false"
+    >
+      <el-form label-width="110px">
+        <el-form-item label="标题" required>
+          <el-input v-model="form.title" placeholder="短故事标题（投稿包还会生成标题候选）" maxlength="80" show-word-limit />
+        </el-form-item>
+        <el-form-item label="简介">
+          <el-input
+            v-model="form.synopsis"
+            type="textarea"
+            :rows="3"
+            placeholder="面向读者的简介：主角处境、核心冲突与看点"
+            maxlength="500"
+            show-word-limit
+          />
+        </el-form-item>
+        <el-form-item label="梗概" required>
+          <el-input
+            v-model="form.premise"
+            type="textarea"
+            :rows="5"
+            placeholder="故事梗概：起因、转折、高潮、结局走向，写得越具体生成越稳"
+          />
+        </el-form-item>
+        <el-form-item label="题材" required>
+          <el-select
+            v-model="form.genre"
+            filterable
+            allow-create
+            default-first-option
+            placeholder="选择或输入题材"
+            style="width: 100%"
+          >
+            <el-option v-for="g in GENRES" :key="g" :label="g" :value="g" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="目标档位" required>
+          <el-radio-group v-model="form.target_tier" @change="onTierChange">
+            <el-radio-button value="ultra_short">超短 8,000–24,900字</el-radio-button>
+            <el-radio-button value="mid_short">中短 25,000–80,000字</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="目标字数" required>
+          <el-input-number
+            v-model="form.target_words"
+            :min="tierRange.min"
+            :max="tierRange.max"
+            :step="500"
+            controls-position="right"
+            style="width: 200px"
+          />
+          <span class="text-muted" style="margin-left: 10px">
+            {{ labelOf(WORD_TIER_LABELS, form.target_tier) }}档区间 {{ fmtNum(tierRange.min) }}–{{ fmtNum(tierRange.max) }} 字
+          </span>
+          <div v-if="targetWordsError" class="ss-warn">{{ targetWordsError }}</div>
+        </el-form-item>
+        <el-form-item label="标签">
+          <el-input v-model="form.tagsText" placeholder="多个标签用逗号分隔，如：复仇、爽文、HE" />
+        </el-form-item>
+        <el-form-item v-if="!editingId" label="选题候选">
+          <el-select
+            v-model="form.topic_candidate_id"
+            filterable
+            allow-create
+            clearable
+            default-first-option
+            placeholder="可选：选择选题候选，或直接输入候选ID转入"
+            style="width: 100%"
+            :loading="candidatesLoading"
+            @change="onCandidateChange"
+          >
+            <el-option
+              v-for="c in candidates"
+              :key="idOf(c)"
+              :label="`${c.title || '未命名候选'}${c.genre ? ' · ' + c.genre : ''}`"
+              :value="idOf(c)"
+            />
+          </el-select>
+          <div class="text-muted">选中候选会自动带入标题、题材与梗概（不覆盖已填写内容），也可只填候选ID。</div>
+        </el-form-item>
+      </el-form>
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        title="默认优先超短篇（8,000–24,900 字）。6,000 字只是签约申请条件、不保证签约；档位为千字万金第五期活动档位，保底须编辑评估、非自动获得，最高档不是预期收入；活动须 2027-01-31 前完成签约。投稿线 90 分（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 90 自动返工、耗尽淘汰。开篇困境钩子是创作经验建议，非平台硬性规则。"
+      />
+      <template #footer>
+        <el-button @click="formVisible = false">取消</el-button>
+        <el-button v-if="!editingId" :loading="saving" @click="submitForm(false)">保存草稿</el-button>
+        <el-button v-if="!editingId" type="primary" :loading="saving" @click="submitForm(true)">
+          创建并生成
+        </el-button>
+        <el-button v-else type="primary" :loading="saving" @click="submitForm(false)">保存修改</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 详情 -->
+    <el-drawer
+      v-model="drawerVisible"
+      :title="detail?.title || currentRow?.title || '短故事详情'"
+      :size="isMobile ? '94%' : '76%'"
+      @close="onDrawerClose"
+    >
+      <div v-loading="detailLoading">
+        <template v-if="detail">
+          <div class="toolbar ss-actions">
+            <StatusTag :value="detail.status" :labels="SHORT_STORY_STATUS_LABELS" />
+            <el-tag v-if="qualityInfo.eliminated && detail.status !== 'eliminated'" size="small" type="danger">已淘汰</el-tag>
+            <StatusTag :value="detail.submission_status || 'not_submitted'" :labels="SUBMISSION_STATUS_LABELS" />
+            <el-tag size="small" :type="tierBadge(detail).type">{{ tierBadge(detail).text }}</el-tag>
+            <span class="spacer-flex" />
+            <el-button
+              size="small"
+              type="success"
+              :disabled="isActive(detail.status)"
+              :loading="generatingId === idOf(detail)"
+              @click="generate(detail)"
+            >
+              {{ detail.status === 'ready' || contentOf(detail) ? '重新生成' : '开始生成' }}
+            </el-button>
+            <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
+              复制正文
+            </el-button>
+            <el-button size="small" @click="openEdit(detail)">编辑</el-button>
+            <el-button size="small" type="danger" plain @click="remove(detail)">删除</el-button>
+          </div>
+
+          <el-alert
+            v-if="detail.status === 'failed'"
+            type="error"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            :title="`生成失败${detail.error || detail.last_error ? '：' + (detail.error || detail.last_error) : ''}，可点击重新生成`"
+          />
+          <el-alert
+            v-if="qualityInfo.eliminated"
+            type="error"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            :title="`该短故事已被淘汰${qualityInfo.reason ? '：' + qualityInfo.reason : ''}，可修改梗概后重新生成`"
+          />
+          <el-alert
+            v-else-if="detailWordsAlert"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            :title="detailWordsAlert"
+          />
+
+          <div v-if="isActive(detail.status) || progressInfo" class="nf-card ss-progress">
+            <div class="nf-card-title">
+              <span>生成进度</span>
+              <span class="text-muted">{{ progressInfo?.stageText || labelOf(SHORT_STORY_STATUS_LABELS, detail.status) }}</span>
+            </div>
+            <el-progress
+              v-if="progressInfo?.percent != null"
+              :percentage="progressInfo.percent"
+              :status="detail.status === 'failed' ? 'exception' : undefined"
+            />
+            <el-progress v-else-if="isActive(detail.status)" :percentage="100" :indeterminate="true" :duration="2" />
+            <div v-if="progressInfo?.message" class="text-muted mt-12">{{ progressInfo.message }}</div>
+            <div v-if="isActive(detail.status)" class="text-muted mt-12">生成中自动刷新，完成后会提示；可关闭抽屉，列表状态会同步更新。</div>
+          </div>
+
+          <el-descriptions :column="descColumn" border size="small" style="margin-bottom: 12px">
+            <el-descriptions-item label="题材">{{ detail.genre || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="标签">{{ (detail.tags || []).join('、') || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="目标">
+              {{ labelOf(WORD_TIER_LABELS, detail.target_tier) }} · {{ fmtNum(detail.target_words) }}字
+            </el-descriptions-item>
+            <el-descriptions-item label="实际字数">
+              {{ detail.actual_words != null ? fmtNum(detail.actual_words) + '字' : '尚未生成' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="投稿质量分">
+              <template v-if="qualityInfo.score != null">
+                <b>{{ qualityInfo.score }}</b> 分
+                <el-tag size="small" :type="qualityInfo.score >= qualityInfo.passScore ? 'success' : 'danger'" style="margin-left: 6px">
+                  {{ qualityInfo.score >= qualityInfo.passScore ? '达标' : '未达标' }}
+                </el-tag>
+                <span class="text-muted"> · 投稿线 {{ qualityInfo.passScore }} 分</span>
+                <span v-if="qualityInfo.grade" class="text-muted">（{{ qualityInfo.grade }}）</span>
+              </template>
+              <span v-else class="text-muted">未评估（投稿线 {{ qualityInfo.passScore }} 分）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="淘汰状态">
+              <el-tag v-if="qualityInfo.eliminated" size="small" type="danger">已淘汰</el-tag>
+              <el-tag v-else size="small" type="success">未淘汰</el-tag>
+              <span v-if="qualityInfo.reason" class="text-muted" style="margin-left: 8px">{{ qualityInfo.reason }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="metricsInfo" label="数据复盘" :span="descColumn">
+              阅读量 {{ metricsInfo.reads != null ? fmtNum(metricsInfo.reads) : '—' }} ·
+              {{ metricsInfo.signed === true ? '已签约' : metricsInfo.signed === false ? '未签约' : '签约未定' }} ·
+              收益 {{ metricsInfo.revenue != null ? '¥' + fmtNum(metricsInfo.revenue, 2) : '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="简介" :span="descColumn">{{ detail.synopsis || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="梗概" :span="descColumn">{{ detail.premise || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
+            <el-descriptions-item label="更新时间">{{ fmtTime(detail.updated_at) }}</el-descriptions-item>
+          </el-descriptions>
+
+          <el-alert
+            type="info"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            title="千字万金第五期活动档位：超短 8,000–24,900 字 / 中短 25,000–80,000 字，默认优先超短篇"
+            description="6,000 字只是签约申请条件，不保证签约；保底须经编辑评估、非自动获得，最高档保底不是预期收入；参加活动须在 2027-01-31 前完成签约。投稿线 90 分（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 90 自动返工、耗尽淘汰。"
+          />
+
+          <el-tabs v-model="detailTab" @tab-change="onTabChange">
+            <el-tab-pane label="正文" name="content">
+              <div class="toolbar ss-actions">
+                <span class="text-muted">
+                  {{ contentOf(detail) ? `当前版本 v${currentVersionNo ?? '—'} · ${fmtNum(detail.actual_words)}字` : '尚未生成正文' }}
+                </span>
+                <span class="spacer-flex" />
+                <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
+                  复制正文（段间空行、中文引号）
+                </el-button>
+              </div>
+              <div v-if="contentOf(detail)" class="nf-prose">{{ contentOf(detail) }}</div>
+              <EmptyHint v-else text="暂无正文，点击「开始生成」后将依次产出设定卡、五段大纲、正文与审查结果" />
+            </el-tab-pane>
+
+            <el-tab-pane label="大纲与设定" name="outline">
+              <div class="nf-card-title">五段大纲</div>
+              <div class="text-muted" style="margin-bottom: 10px">
+                五段式：困境钩子 / 矛盾升级 / 秘密揭露重大选择 / 冲突爆发核心反转 / 情绪兑现收束。
+                其中开篇困境钩子是创作经验建议，非平台硬性规则。
+              </div>
+              <div v-if="outlineSegments.length" class="ss-outline">
+                <div v-for="(seg, i) in outlineSegments" :key="i" class="ss-segment">
+                  <div class="ss-segment-head">
+                    <el-tag size="small" type="primary">第{{ i + 1 }}段</el-tag>
+                    <b>{{ seg.title }}</b>
+                    <span v-if="seg.words" class="text-muted">约 {{ fmtNum(seg.words) }}字</span>
+                  </div>
+                  <div class="ss-segment-body">{{ seg.text || '暂无数据' }}</div>
+                  <div v-if="seg.purpose" class="text-muted">目的：{{ seg.purpose }}</div>
+                </div>
+              </div>
+              <EmptyHint v-else text="暂无大纲，生成后显示五段结构" />
+
+              <div class="nf-card-title mt-12">设定卡</div>
+              <el-descriptions v-if="settingEntries.length" :column="1" border size="small">
+                <el-descriptions-item v-for="e in settingEntries" :key="e.label" :label="e.label">
+                  {{ e.value }}
+                </el-descriptions-item>
+              </el-descriptions>
+              <EmptyHint v-else text="暂无设定卡" />
+            </el-tab-pane>
+
+            <el-tab-pane :label="`审查结果${reviewsList.length ? '（' + reviewsList.length + '）' : ''}`" name="reviews">
+              <template v-if="reviewsList.length">
+                <div v-for="(r, i) in reviewsList" :key="i" class="ss-review">
+                  <div class="toolbar ss-actions">
+                    <b>第 {{ r.round ?? reviewsList.length - i }} 轮审查</b>
+                    <el-tag v-if="r.score != null" size="small" :type="r.score >= qualityInfo.passScore ? 'success' : r.score >= 70 ? 'warning' : 'danger'">
+                      {{ r.score }} 分 · {{ r.score >= qualityInfo.passScore ? '达标' : '未达标' }}
+                    </el-tag>
+                    <span class="text-muted">投稿线 {{ qualityInfo.passScore }} 分</span>
+                    <StatusTag v-if="r.passed != null" :value="r.passed" />
+                    <span class="text-muted">{{ fmtTime(r.created_at) }}</span>
+                  </div>
+                  <div v-if="r.summary" class="ss-review-summary">{{ r.summary }}</div>
+                  <div v-if="r.issues.length" class="ss-issues">
+                    <div v-for="(issue, j) in r.issues" :key="j" class="ss-issue">
+                      <div class="toolbar ss-actions" style="margin-bottom: 4px">
+                        <el-tag size="small" :type="severityType(issue.severity)">
+                          {{ labelOf(SEVERITY_LABELS, issue.severity || 'unknown') }}
+                        </el-tag>
+                        <span v-if="issue.dimension" class="text-muted">{{ dimensionLabel(issue.dimension) }}</span>
+                      </div>
+                      <div>{{ issue.description || '暂无说明' }}</div>
+                      <div v-if="issue.evidence" class="text-muted">依据：{{ issue.evidence }}</div>
+                      <div v-if="issue.suggestion" class="text-muted">建议：{{ issue.suggestion }}</div>
+                    </div>
+                  </div>
+                  <div v-else class="text-muted">本轮未记录问题清单</div>
+                </div>
+              </template>
+              <EmptyHint v-else text="暂无审查结果，生成流程会自动审查并按问题清单修订" />
+            </el-tab-pane>
+
+            <el-tab-pane :label="`版本${versionsList.length ? '（' + versionsList.length + '）' : ''}`" name="versions">
+              <div class="nf-table-scroll">
+                <el-table v-if="versionsList.length" :data="versionsList" size="small">
+                  <el-table-column label="版本" width="90">
+                    <template #default="{ row }">
+                      v{{ row.version ?? row.version_number ?? '—' }}
+                      <el-tag v-if="isCurrentVersion(row)" size="small" type="success" style="margin-left: 4px">当前</el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="字数" width="110">
+                    <template #default="{ row }">{{ fmtNum(row.actual_words ?? row.word_count ?? row.words) }}</template>
+                  </el-table-column>
+                  <el-table-column label="来源" min-width="130">
+                    <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
+                  </el-table-column>
+                  <el-table-column label="时间" width="165">
+                    <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+                  </el-table-column>
+                  <el-table-column label="操作" width="150">
+                    <template #default="{ row }">
+                      <el-button size="small" text type="primary" :disabled="!row.content" @click="previewVersion = row">
+                        预览
+                      </el-button>
+                      <el-button size="small" text :disabled="!row.content" @click="copyPlain(normalizeParagraphs(row.content), '该版本正文已复制（段间空行）')">
+                        复制
+                      </el-button>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <EmptyHint v-else text="暂无版本记录" />
+              </div>
+              <template v-if="previewVersion?.content">
+                <div class="nf-card-title mt-12">
+                  <span>v{{ previewVersion.version ?? previewVersion.version_number }} 预览</span>
+                  <el-button size="small" text @click="previewVersion = null">收起</el-button>
+                </div>
+                <div class="nf-prose">{{ previewVersion.content }}</div>
+              </template>
+            </el-tab-pane>
+
+            <el-tab-pane label="投稿包" name="package">
+              <div class="toolbar ss-actions">
+                <span class="text-muted">标题候选、简介与正文一键复制到番茄后台；投稿后在下方回填状态</span>
+                <span class="spacer-flex" />
+                <el-button size="small" :loading="packageLoading" @click="loadPackage()">刷新投稿包</el-button>
+              </div>
+              <el-alert
+                type="info"
+                :closable="false"
+                show-icon
+                style="margin-bottom: 12px"
+                :title="`投稿线 ${qualityInfo.passScore} 分（与长篇 85 分区分）：总分 ≥${qualityInfo.passScore} 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包；低于 ${qualityInfo.passScore} 自动返工，返工耗尽淘汰`"
+              />
+
+              <template v-if="pkg">
+                <el-alert
+                  v-for="(w, i) in packageWarnings"
+                  :key="i"
+                  type="warning"
+                  :closable="false"
+                  show-icon
+                  style="margin-bottom: 8px"
+                  :title="w"
+                />
+                <el-descriptions :column="descColumn" border size="small" style="margin-bottom: 12px">
+                  <el-descriptions-item label="题材">{{ pkg.genre || detail.genre || '—' }}</el-descriptions-item>
+                  <el-descriptions-item label="标签">{{ packageTags.join('、') || '—' }}</el-descriptions-item>
+                  <el-descriptions-item label="实际字数">
+                    {{ pkg.actual_words != null ? fmtNum(pkg.actual_words) + '字' : '—' }}
+                  </el-descriptions-item>
+                  <el-descriptions-item label="投稿档位">
+                    {{ labelOf(WORD_TIER_LABELS, pkg.tier || pkg.word_tier || detail.word_tier || detail.target_tier) }}
+                  </el-descriptions-item>
+                  <el-descriptions-item label="简介" :span="descColumn">
+                    {{ pkg.synopsis || detail.synopsis || '暂无数据' }}
+                    <el-button
+                      v-if="pkg.synopsis || detail.synopsis"
+                      size="small"
+                      text
+                      type="primary"
+                      @click="copyPlain(pkg.synopsis || detail.synopsis, '简介已复制')"
+                    >
+                      复制简介
+                    </el-button>
+                  </el-descriptions-item>
+                </el-descriptions>
+
+                <div class="nf-card-title">标题候选</div>
+                <div v-if="packageTitles.length" class="ss-titles">
+                  <div v-for="(t, i) in packageTitles" :key="i" class="ss-title-row">
+                    <span>{{ t }}</span>
+                    <el-button size="small" text type="primary" @click="copyPlain(t, '标题已复制')">复制</el-button>
+                  </div>
+                </div>
+                <EmptyHint v-else text="暂无标题候选" />
+
+                <div class="nf-card-title mt-12">投稿清单</div>
+                <div v-if="packageChecklist.length" class="ss-checklist">
+                  <div v-for="(c, i) in packageChecklist" :key="i" class="ss-check-row">
+                    <el-icon v-if="c.done === true" color="#67c23a"><CircleCheck /></el-icon>
+                    <el-icon v-else-if="c.done === false" color="#f56c6c"><CircleClose /></el-icon>
+                    <el-icon v-else color="#909399"><Remove /></el-icon>
+                    <span>{{ c.text }}</span>
+                  </div>
+                </div>
+                <EmptyHint v-else text="暂无投稿清单" />
+
+                <div class="nf-card-title mt-12">
+                  <span>试读节点建议</span>
+                  <el-button
+                    v-if="trialNode?.excerpt"
+                    size="small"
+                    text
+                    type="primary"
+                    @click="copyPlain(trialNode.excerpt, '试读节选已复制')"
+                  >
+                    复制试读节选
+                  </el-button>
+                </div>
+                <template v-if="trialNode">
+                  <el-descriptions :column="descColumn" border size="small" style="margin-bottom: 8px">
+                    <el-descriptions-item label="试读比例">
+                      {{ trialNode.percent != null ? trialNode.percent + '%' : '—' }}
+                    </el-descriptions-item>
+                    <el-descriptions-item label="节点位置">
+                      {{ trialNode.word_offset != null ? '约第 ' + fmtNum(trialNode.word_offset) + ' 字处' : '—' }}
+                    </el-descriptions-item>
+                    <el-descriptions-item v-if="trialNode.reason" label="建议理由" :span="descColumn">
+                      {{ trialNode.reason }}
+                    </el-descriptions-item>
+                  </el-descriptions>
+                  <div v-if="trialNode.excerpt" class="nf-prose">{{ trialNode.excerpt }}</div>
+                  <div class="text-muted mt-12">试读节点为创作经验建议，可按平台后台实际设置调整。</div>
+                </template>
+                <EmptyHint v-else text="暂无试读节点建议" />
+
+                <div class="nf-card-title mt-12">
+                  <span>投稿正文</span>
+                  <el-button size="small" type="primary" :disabled="!pkg.copy_text" @click="copyBody">
+                    复制正文（段间空行、中文引号）
+                  </el-button>
+                </div>
+                <div v-if="pkg.copy_text" class="nf-prose">{{ pkg.copy_text }}</div>
+                <EmptyHint v-else text="暂无可复制正文，生成完成后自动产出" />
+              </template>
+              <EmptyHint v-else-if="!packageLoading" text="投稿包尚未生成，正文就绪后点击「刷新投稿包」" />
+
+              <div class="nf-card-title mt-12">投稿状态与数据复盘回填</div>
+              <el-form label-width="110px">
+                <el-form-item label="当前状态">
+                  <StatusTag :value="detail.submission_status || 'not_submitted'" :labels="SUBMISSION_STATUS_LABELS" />
+                  <span v-if="detail.submission_note" class="text-muted" style="margin-left: 10px">
+                    备注：{{ detail.submission_note }}
+                  </span>
+                </el-form-item>
+                <el-form-item label="回填状态">
+                  <el-select v-model="submissionForm.submission_status" style="width: 200px">
+                    <el-option
+                      v-for="s in SUBMISSION_OPTIONS"
+                      :key="s"
+                      :label="labelOf(SUBMISSION_STATUS_LABELS, s)"
+                      :value="s"
+                    />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="备注">
+                  <el-input
+                    v-model="submissionForm.note"
+                    placeholder="如：已投番茄短故事、编辑回复、签约时间等"
+                    maxlength="300"
+                    show-word-limit
+                  />
+                </el-form-item>
+                <el-form-item label="阅读量">
+                  <el-input-number
+                    v-model="submissionForm.reads"
+                    :min="0"
+                    :step="100"
+                    controls-position="right"
+                    placeholder="投稿后阅读量"
+                    style="width: 200px"
+                  />
+                </el-form-item>
+                <el-form-item label="是否签约">
+                  <el-select v-model="submissionForm.signed" clearable placeholder="未定" style="width: 200px">
+                    <el-option label="已签约" value="yes" />
+                    <el-option label="未签约" value="no" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="收益（元）">
+                  <el-input-number
+                    v-model="submissionForm.revenue"
+                    :min="0"
+                    :precision="2"
+                    :step="10"
+                    controls-position="right"
+                    placeholder="实际收益，非保底预期"
+                    style="width: 200px"
+                  />
+                </el-form-item>
+                <el-form-item>
+                  <el-button type="primary" :loading="submissionSaving" @click="saveSubmission">
+                    保存投稿状态与复盘数据
+                  </el-button>
+                </el-form-item>
+              </el-form>
+              <div class="text-muted">
+                提醒：6,000 字只是签约申请条件、不保证签约；档位为千字万金第五期活动档位，保底须编辑评估、非自动获得，
+                最高档不是预期收入；活动须 2027-01-31 前完成签约。回填「已投稿」前请核对字数档位。
+              </div>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+        <EmptyHint v-else-if="!detailLoading" text="详情加载失败，请关闭后重试" />
+      </div>
+    </el-drawer>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { del, get, post, put } from '../api'
+import { fmtNum, fmtTime, itemsOf, normalizeParagraphs } from '../format'
+import {
+  labelOf,
+  SCORE_LABELS,
+  SEVERITY_LABELS,
+  SHORT_STORY_STATUS_LABELS,
+  SOURCE_LABELS,
+  STAGE_LABELS,
+  SUBMISSION_STATUS_LABELS,
+  WORD_TIER_LABELS,
+} from '../labels'
+import PageHeader from '../components/PageHeader.vue'
+import Pager from '../components/Pager.vue'
+import StatusTag from '../components/StatusTag.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+
+const STATUS_OPTIONS = ['draft', 'queued', 'generating', 'reviewing', 'revising', 'ready', 'failed', 'eliminated']
+const SUBMISSION_OPTIONS = ['not_submitted', 'submitted', 'signed', 'rejected']
+const ACTIVE_STATUSES = ['queued', 'generating', 'reviewing', 'revising']
+const GENRES = [
+  '女性成长', '年代言情', '脑洞', '玄幻', '仙侠', '宫斗', '宅斗', '古代言情', '现代言情',
+  '都市言情', '甜宠', '虐恋', '复仇爽文', '重生', '穿越', '悬疑', '惊悚', '科幻', '奇幻',
+  '武侠', '历史', '军事', '末世', '系统', '职场', '家庭伦理', '青春校园', '现实题材', '其他',
+]
+const TIERS: Record<string, { min: number; max: number; def: number }> = {
+  ultra_short: { min: 8000, max: 24900, def: 12000 },
+  mid_short: { min: 25000, max: 80000, def: 40000 },
+}
+const SEGMENT_FALLBACK = ['困境钩子', '矛盾升级', '秘密揭露重大选择', '冲突爆发核心反转', '情绪兑现收束']
+const SETTING_LABELS: Record<string, string> = {
+  protagonist: '主角', heroine: '女主', hero: '男主', antagonist: '对手/反派', villain: '反派',
+  characters: '人物', character: '人物', relationships: '人物关系', relationship: '人物关系',
+  core_conflict: '核心冲突', conflict: '核心冲突', hook: '困境钩子', opening_hook: '困境钩子',
+  world: '世界观', worldview: '世界观', background: '背景', setting: '背景设定', era: '时代背景',
+  theme: '主题', tone: '基调', style: '风格', ending: '结局', twist: '反转', climax: '高潮',
+  selling_points: '卖点', highlights: '看点', target_audience: '目标读者', audience: '目标读者',
+  premise: '梗概', synopsis: '简介', genre: '题材', tags: '标签', title: '标题',
+  motivation: '主角动机', goal: '主角目标', stakes: '代价/赌注', secret: '秘密/底牌',
+  golden_finger: '金手指', cheat: '金手指', system: '系统设定', rules: '规则',
+  timeline: '时间线', location: '主要场景', scenes: '关键场景', emotional_arc: '情感线',
+  arc: '成长弧光', foreshadowing: '伏笔', payoff: '爽点/回收', taboos: '禁忌/避雷',
+}
+const DIMENSION_LABELS: Record<string, string> = {
+  ...SCORE_LABELS,
+  opening: '困境钩子', hook: '困境钩子', ending: '情绪兑现收束', pacing: '节奏',
+  word_count: '字数', compliance: '合规', originality: '原创性', title: '标题',
+  synopsis: '简介', logic: '逻辑', timeline: '时间线', continuity: '前后连贯性',
+  character_consistency: '人物一致性', repetition: '重复', typo: '错别字',
+  paragraph: '段落格式', emotion: '情绪张力', conflict: '冲突强度',
+}
+
+const loading = ref(false)
+const items = ref<any[]>([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(12)
+const search = ref('')
+const status = ref('')
+const genre = ref('')
+
+const isMobile = ref(typeof window !== 'undefined' && window.innerWidth <= 768)
+const descColumn = computed(() => (isMobile.value ? 1 : 2))
+function onResize() {
+  isMobile.value = window.innerWidth <= 768
+}
+
+function idOf(row: any): string {
+  return String(row?.id ?? row?._id ?? '')
+}
+function isActive(s: any): boolean {
+  return ACTIVE_STATUSES.includes(String(s || ''))
+}
+
+/** 档位徽标：优先后端 word_tier，缺失时按实际字数推导（防御式渲染） */
+function tierBadge(row: any): { text: string; type: 'success' | 'warning' | 'danger' | 'info' | 'primary' } {
+  const wt = row?.word_tier
+  if (wt && WORD_TIER_LABELS[String(wt)] && String(wt) !== 'unknown') {
+    const key = String(wt)
+    const type = key === 'ultra_short' || key === 'mid_short' || key === 'in_range' || key === 'in_tier'
+      ? 'success'
+      : key === 'too_short' || key === 'below_min' || key === 'under_min' || key === 'over_limit' || key === 'too_long' || key === 'above_max'
+        ? 'danger'
+        : 'warning'
+    return { text: labelOf(WORD_TIER_LABELS, key), type }
+  }
+  const words = Number(row?.actual_words)
+  if (!row?.actual_words || isNaN(words)) {
+    return { text: `目标${labelOf(WORD_TIER_LABELS, row?.target_tier)}`, type: 'info' }
+  }
+  if (words < 6000) return { text: '字数不足', type: 'danger' }
+  if (words < 8000) return { text: '未达超短下限', type: 'warning' }
+  if (words <= 24900) return { text: '超短', type: 'success' }
+  if (words < 25000) return { text: '超出超短上限', type: 'warning' }
+  if (words <= 80000) return { text: '中短', type: 'success' }
+  return { text: '超出中短上限', type: 'danger' }
+}
+
+function wordsWarning(row: any): string {
+  const words = Number(row?.actual_words)
+  if (!row?.actual_words || isNaN(words)) return ''
+  if (words < 6000) return '未达6,000字签约申请条件'
+  const range = TIERS[String(row?.target_tier || '')]
+  if (range && (words < range.min || words > range.max)) {
+    return `不在目标${labelOf(WORD_TIER_LABELS, row.target_tier)}档区间`
+  }
+  return ''
+}
+
+async function load(silent = false): Promise<boolean> {
+  if (!silent) {
+    loading.value = true
+    pollPaused = false // 手动刷新恢复轮询
+  }
+  try {
+    const data: any = await get(
+      '/api/short-stories',
+      {
+        page: page.value,
+        page_size: pageSize.value,
+        status: status.value || undefined,
+        genre: genre.value || undefined,
+        search: search.value || undefined,
+      },
+      silent ? { silent: true } : undefined,
+    )
+    items.value = itemsOf(data)
+    total.value = data?.total ?? items.value.length
+    return true
+  } catch (e) {
+    /* 拦截器已提示；轮询 silent 不弹窗 */
+    return false
+  } finally {
+    if (!silent) loading.value = false
+    ensurePolling()
+  }
+}
+
+function reload() {
+  page.value = 1
+  load()
+}
+function resetFilters() {
+  search.value = ''
+  status.value = ''
+  genre.value = ''
+  reload()
+}
+
+/* ---------------- 新建 / 编辑 ---------------- */
+const formVisible = ref(false)
+const saving = ref(false)
+const editingId = ref('')
+const candidates = ref<any[]>([])
+const candidatesLoading = ref(false)
+const form = reactive({
+  title: '',
+  synopsis: '',
+  premise: '',
+  genre: '',
+  target_tier: 'ultra_short',
+  target_words: TIERS.ultra_short.def,
+  tagsText: '',
+  topic_candidate_id: '',
+})
+const tierRange = computed(() => TIERS[form.target_tier] || TIERS.ultra_short)
+const targetWordsError = computed(() => {
+  const w = Number(form.target_words)
+  if (!w || isNaN(w)) return '请填写目标字数'
+  if (w < tierRange.value.min || w > tierRange.value.max) {
+    return `目标字数须在${labelOf(WORD_TIER_LABELS, form.target_tier)}档 ${fmtNum(tierRange.value.min)}–${fmtNum(tierRange.value.max)} 字之间`
+  }
+  return ''
+})
+
+function onTierChange(tier: string) {
+  const range = TIERS[tier] || TIERS.ultra_short
+  if (!form.target_words || form.target_words < range.min || form.target_words > range.max) {
+    form.target_words = range.def
+  }
+}
+
+function resetForm() {
+  form.title = ''
+  form.synopsis = ''
+  form.premise = ''
+  form.genre = ''
+  form.target_tier = 'ultra_short'
+  form.target_words = TIERS.ultra_short.def
+  form.tagsText = ''
+  form.topic_candidate_id = ''
+}
+
+async function loadCandidates() {
+  candidatesLoading.value = true
+  try {
+    const data: any = await get('/api/topics', { page: 1, page_size: 50 }, { silent: true })
+    candidates.value = itemsOf(data)
+  } catch (e) {
+    candidates.value = [] // 候选拉取失败不阻断新建，可手填候选ID
+  } finally {
+    candidatesLoading.value = false
+  }
+}
+
+function onCandidateChange(id: string) {
+  const c = candidates.value.find((x) => idOf(x) === String(id || ''))
+  if (!c) return
+  if (!form.title) form.title = c.title || ''
+  if (!form.genre) form.genre = c.genre || ''
+  if (!form.premise) {
+    form.premise = [c.premise, c.core_conflict, c.hook].filter(Boolean).join('\n')
+  }
+  if (!form.synopsis) form.synopsis = c.hook || c.premise || ''
+  ElMessage.success('已带入选题候选内容，可继续修改')
+}
+
+function openCreate() {
+  editingId.value = ''
+  resetForm()
+  formVisible.value = true
+  loadCandidates()
+}
+
+async function openEdit(row: any) {
+  let src = row
+  if (!row?.premise && idOf(row)) {
+    try {
+      src = (await get(`/api/short-stories/${idOf(row)}`, undefined, { silent: true })) || row
+    } catch (e) {
+      src = row
+    }
+  }
+  editingId.value = idOf(src) || idOf(row)
+  form.title = src?.title || ''
+  form.synopsis = src?.synopsis || ''
+  form.premise = src?.premise || ''
+  form.genre = src?.genre || ''
+  form.target_tier = TIERS[String(src?.target_tier)] ? String(src.target_tier) : 'ultra_short'
+  form.target_words = Number(src?.target_words) || tierRange.value.def
+  form.tagsText = (src?.tags || []).join('，')
+  form.topic_candidate_id = src?.topic_candidate_id || ''
+  formVisible.value = true
+}
+
+async function submitForm(generateAfter: boolean) {
+  if (!form.title.trim()) return ElMessage.warning('请填写标题')
+  if (!form.genre.trim()) return ElMessage.warning('请选择或输入题材')
+  if (!form.premise.trim() && !form.synopsis.trim()) return ElMessage.warning('请填写梗概或简介')
+  if (targetWordsError.value) return ElMessage.warning(targetWordsError.value)
+  const body: any = {
+    title: form.title.trim(),
+    synopsis: form.synopsis.trim(),
+    premise: form.premise.trim(),
+    genre: form.genre.trim(),
+    target_tier: form.target_tier,
+    target_words: Number(form.target_words),
+    tags: form.tagsText.split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean),
+  }
+  if (!editingId.value && form.topic_candidate_id) body.topic_candidate_id = form.topic_candidate_id
+  saving.value = true
+  try {
+    let created: any = null
+    if (editingId.value) {
+      await put(`/api/short-stories/${editingId.value}`, body)
+      ElMessage.success('已保存')
+      if (detail.value && idOf(detail.value) === editingId.value) await fetchDetail(editingId.value, true)
+    } else {
+      created = await post('/api/short-stories', body)
+      ElMessage.success(generateAfter ? '已创建，开始生成' : '草稿已保存')
+    }
+    formVisible.value = false
+    await load()
+    const newId = idOf(created) || idOf(created?.story) || idOf(created?.short_story)
+    if (!editingId.value && newId) {
+      await openDetail({ id: newId, title: body.title })
+      if (generateAfter) await generate(detail.value || { id: newId }, true)
+    } else if (generateAfter && !newId) {
+      ElMessage.warning('已创建，但未拿到短故事编号，请在列表中点击生成')
+    }
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    saving.value = false
+  }
+}
+
+/* ---------------- 详情 ---------------- */
+const drawerVisible = ref(false)
+const detailLoading = ref(false)
+const detail = ref<any>(null)
+const currentRow = ref<any>(null)
+const detailTab = ref('content')
+const previewVersion = ref<any>(null)
+const pkg = ref<any>(null)
+const packageLoading = ref(false)
+const generatingId = ref('')
+const submissionSaving = ref(false)
+const submissionForm = reactive<{
+  submission_status: string
+  note: string
+  reads: number | null
+  signed: string
+  revenue: number | null
+}>({ submission_status: 'not_submitted', note: '', reads: null, signed: '', revenue: null })
+/** 上次与后端同步的投稿表单快照；轮询刷新时不覆盖用户正在填写的内容 */
+const submissionSynced = ref(JSON.stringify(submissionForm))
+
+function contentOf(d: any): string {
+  if (!d) return ''
+  if (typeof d.content === 'string' && d.content) return d.content
+  if (typeof d.current_version?.content === 'string') return d.current_version.content
+  if (typeof d.current_content === 'string') return d.current_content
+  const versions = Array.isArray(d.versions) ? d.versions : []
+  const withContent = versions.filter((v: any) => typeof v?.content === 'string' && v.content)
+  return withContent.length ? withContent[withContent.length - 1].content : ''
+}
+
+const currentVersionNo = computed(() => {
+  const d = detail.value
+  if (!d) return null
+  return d.current_version?.version ?? d.current_version?.version_number ?? d.current_version_no ?? d.version ?? null
+})
+
+const detailWordsAlert = computed(() => {
+  const d = detail.value
+  if (!d?.actual_words) return ''
+  const warning = wordsWarning(d)
+  if (!warning) return ''
+  return `${warning}（实际 ${fmtNum(d.actual_words)} 字，目标${labelOf(WORD_TIER_LABELS, d.target_tier)}档 ${fmtNum(TIERS[String(d.target_tier)]?.min)}–${fmtNum(TIERS[String(d.target_tier)]?.max)} 字）；6,000 字只是签约申请条件、不保证签约，活动须 2027-01-31 前完成签约`
+})
+
+/** 短故事投稿线（Qin 定版 90 分，与长篇 85 分区分）；优先读后端 submission_quality.pass_score */
+const DEFAULT_PASS_SCORE = 90
+function passScoreOf(row: any): number {
+  const raw = row?.submission_quality
+  const v = raw && typeof raw === 'object' ? raw.pass_score : null
+  return v != null && !isNaN(Number(v)) ? Number(v) : DEFAULT_PASS_SCORE
+}
+
+/** 投稿质量分归一：submission_quality 可为数字或对象，缺失不白屏 */
+function qualityScoreOf(row: any): number | null {
+  const raw = row?.submission_quality ?? row?.quality_score ?? row?.submission_score
+  const v = typeof raw === 'object' && raw !== null
+    ? raw.score ?? raw.total_score ?? raw.quality_score ?? raw.value
+    : raw
+  return v != null && !isNaN(Number(v)) ? Number(v) : null
+}
+
+function isEliminated(row: any): boolean {
+  if (!row) return false
+  if (row.status === 'eliminated' || row.eliminated === true || row.is_eliminated === true) return true
+  const raw = row.submission_quality
+  return !!(raw && typeof raw === 'object' && (raw.eliminated === true || raw.is_eliminated === true || raw.status === 'eliminated'))
+}
+
+const qualityInfo = computed(() => {
+  const d = detail.value
+  const raw = d?.submission_quality
+  const obj = raw && typeof raw === 'object' ? raw : {}
+  return {
+    score: qualityScoreOf(d),
+    passScore: passScoreOf(d),
+    grade: obj.grade || obj.level || obj.rating || '',
+    eliminated: isEliminated(d),
+    reason: obj.reason || obj.elimination_reason || d?.elimination_reason || '',
+  }
+})
+
+/** 数据复盘归一：metrics / submission_metrics / review_metrics 任一 */
+function metricsOf(row: any): { reads: number | null; signed: boolean | null; revenue: number | null } | null {
+  const raw = row?.metrics || row?.submission_metrics || row?.review_metrics
+  if (!raw || typeof raw !== 'object') return null
+  const num = (v: any) => (v != null && v !== '' && !isNaN(Number(v)) ? Number(v) : null)
+  const signedRaw = raw.signed ?? raw.is_signed
+  return {
+    reads: num(raw.reads ?? raw.read_count ?? raw.views),
+    signed: typeof signedRaw === 'boolean' ? signedRaw : null,
+    revenue: num(raw.revenue ?? raw.income ?? raw.earnings),
+  }
+}
+const metricsInfo = computed(() => metricsOf(detail.value))
+
+const progressInfo = computed(() => {
+  const d = detail.value
+  if (!d) return null
+  const raw = d.progress || d.task?.progress || d.task || null
+  if (!isActive(d.status) && d.status !== 'failed') return null
+  if (!raw && !isActive(d.status)) return null
+  const stage = raw?.stage || raw?.current_stage || raw?.checkpoint?.stage || raw?.status || d.status
+  let percent: number | null = null
+  const p = raw?.percent ?? raw?.percentage ?? raw?.progress_percent ?? (typeof raw?.progress === 'number' ? raw.progress : null)
+  if (p != null && !isNaN(Number(p))) {
+    percent = Number(p) <= 1 ? Math.round(Number(p) * 100) : Math.min(100, Math.round(Number(p)))
+  }
+  if (d.status === 'ready') percent = 100
+  return {
+    stageText: stage ? labelOf(STAGE_LABELS, stage, labelOf(SHORT_STORY_STATUS_LABELS, stage)) : '',
+    percent,
+    message: raw?.message || raw?.detail || raw?.current_step || '',
+  }
+})
+
+function textOf(v: any): string {
+  if (v == null) return ''
+  if (typeof v === 'string') return v
+  if (Array.isArray(v)) return v.map(textOf).filter(Boolean).join('、')
+  if (typeof v === 'object') {
+    if (v.name || v.title || v.text) return String(v.name || v.title || v.text)
+    return Object.entries(v)
+      .filter(([, val]) => val != null && val !== '')
+      .map(([k, val]) => `${SETTING_LABELS[k] || k}：${textOf(val)}`)
+      .join('；')
+  }
+  return String(v)
+}
+
+const outlineSegments = computed(() => {
+  const raw = detail.value?.outline
+  if (!raw) return []
+  let list: any[] = []
+  if (Array.isArray(raw)) list = raw
+  else if (Array.isArray(raw.segments)) list = raw.segments
+  else if (Array.isArray(raw.parts)) list = raw.parts
+  else if (Array.isArray(raw.items)) list = raw.items
+  else if (typeof raw === 'string') list = raw.split(/\n{2,}/).filter(Boolean).map((t) => ({ text: t }))
+  else if (typeof raw === 'object') {
+    list = Object.entries(raw)
+      .filter(([, v]) => v != null && v !== '')
+      .map(([k, v]) => (typeof v === 'object' ? { title: SETTING_LABELS[k] || k, ...v } : { title: SETTING_LABELS[k] || k, text: v }))
+  }
+  return list.map((seg: any, i: number) => {
+    if (typeof seg === 'string') return { title: SEGMENT_FALLBACK[i] || `第${i + 1}段`, text: seg, words: null, purpose: '' }
+    return {
+      title: seg?.title || seg?.name || seg?.heading || seg?.stage_label || SEGMENT_FALLBACK[i] || `第${i + 1}段`,
+      text: textOf(seg?.summary ?? seg?.content ?? seg?.description ?? seg?.detail ?? seg?.text ?? ''),
+      words: seg?.target_words ?? seg?.word_target ?? seg?.words ?? null,
+      purpose: textOf(seg?.purpose ?? seg?.goal ?? ''),
+    }
+  })
+})
+
+const settingEntries = computed(() => {
+  const raw = detail.value?.setting_card
+  if (!raw || typeof raw !== 'object') return []
+  const skip = new Set(['id', '_id', 'short_story_id', 'created_at', 'updated_at', 'version'])
+  return Object.entries(raw)
+    .filter(([k, v]) => !skip.has(k) && v != null && v !== '' && !(Array.isArray(v) && !v.length))
+    .map(([k, v]) => ({ label: SETTING_LABELS[k] || k, value: textOf(v) }))
+    .filter((e) => e.value)
+})
+
+function dimensionLabel(v: any): string {
+  return DIMENSION_LABELS[String(v)] || String(v)
+}
+function severityType(s: any): 'danger' | 'warning' | 'info' {
+  if (s === 'critical') return 'danger'
+  if (s === 'major') return 'warning'
+  return 'info'
+}
+
+const reviewsList = computed(() => {
+  const raw = detail.value?.reviews
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : []
+  return list.map((r: any) => {
+    const issuesRaw = r?.issues || r?.problems || r?.findings || []
+    return {
+      round: r?.round ?? r?.revision_round ?? null,
+      score: r?.total_score ?? r?.score ?? r?.overall_score ?? null,
+      passed: r?.passed ?? r?.is_passed ?? null,
+      summary: textOf(r?.summary ?? r?.comment ?? r?.overall_comment ?? ''),
+      created_at: r?.created_at,
+      issues: (Array.isArray(issuesRaw) ? issuesRaw : []).map((issue: any) =>
+        typeof issue === 'string'
+          ? { severity: 'unknown', dimension: '', description: issue, evidence: '', suggestion: '' }
+          : {
+              severity: issue?.severity || issue?.level || 'unknown',
+              dimension: issue?.dimension || issue?.category || issue?.type || '',
+              description: textOf(issue?.description ?? issue?.message ?? issue?.detail ?? issue?.problem ?? ''),
+              evidence: textOf(issue?.evidence ?? issue?.quote ?? ''),
+              suggestion: textOf(issue?.suggestion ?? issue?.fix ?? issue?.recommendation ?? ''),
+            },
+      ),
+    }
+  })
+})
+
+const versionsList = computed(() => {
+  const raw = detail.value?.versions
+  const list = Array.isArray(raw) ? [...raw] : []
+  return list.sort(
+    (a: any, b: any) =>
+      Number(b?.version ?? b?.version_number ?? 0) - Number(a?.version ?? a?.version_number ?? 0),
+  )
+})
+
+function isCurrentVersion(row: any): boolean {
+  const cur = currentVersionNo.value
+  if (cur == null) return false
+  return Number(row?.version ?? row?.version_number) === Number(cur)
+}
+
+/* 投稿包（详情内嵌或单独接口，防御式归一） */
+const packageTitles = computed<string[]>(() => {
+  const raw = pkg.value?.titles || pkg.value?.title_candidates || []
+  return (Array.isArray(raw) ? raw : []).map((t: any) => (typeof t === 'string' ? t : t?.title || '')).filter(Boolean)
+})
+const packageTags = computed<string[]>(() => {
+  const raw = pkg.value?.tags || detail.value?.tags || []
+  return Array.isArray(raw) ? raw.map(String) : String(raw).split(/[,，、]/).filter(Boolean)
+})
+const packageWarnings = computed<string[]>(() => {
+  const raw = pkg.value?.warnings || []
+  return (Array.isArray(raw) ? raw : [raw]).map((w: any) => textOf(w?.message ?? w?.text ?? w)).filter(Boolean)
+})
+const packageChecklist = computed(() => {
+  const raw = pkg.value?.checklist || []
+  return (Array.isArray(raw) ? raw : []).map((c: any) => {
+    if (typeof c === 'string') return { text: c, done: null as boolean | null }
+    const doneRaw = c?.done ?? c?.passed ?? c?.ok ?? c?.checked
+    return {
+      text: textOf(c?.text ?? c?.label ?? c?.item ?? c?.name ?? ''),
+      done: typeof doneRaw === 'boolean' ? doneRaw : c?.status === 'done' ? true : c?.status === 'failed' ? false : null,
+    }
+  }).filter((c: any) => c.text)
+})
+
+/** 试读节点建议：投稿包或详情任一来源，字段防御式归一 */
+const trialNode = computed(() => {
+  const raw = pkg.value?.trial_reading_node || pkg.value?.trial_reading || detail.value?.trial_reading_node || detail.value?.trial_reading
+  if (!raw || typeof raw !== 'object') return null
+  const num = (v: any) => (v != null && v !== '' && !isNaN(Number(v)) ? Number(v) : null)
+  let percent = num(raw.percent ?? raw.ratio ?? raw.percentage)
+  if (percent != null && percent <= 1) percent = Math.round(percent * 100)
+  const node = {
+    percent,
+    word_offset: num(raw.word_offset ?? raw.offset ?? raw.word_count ?? raw.position),
+    excerpt: textOf(raw.excerpt ?? raw.text ?? raw.preview ?? ''),
+    reason: textOf(raw.reason ?? raw.rationale ?? raw.note ?? ''),
+  }
+  return node.percent != null || node.word_offset != null || node.excerpt || node.reason ? node : null
+})
+
+async function fetchDetail(id: string, silent = false): Promise<any> {
+  const prevStatus = detail.value && idOf(detail.value) === id ? detail.value.status : null
+  const data: any = await get(`/api/short-stories/${id}`, undefined, silent ? { silent: true } : undefined)
+  const story = data?.story || data?.short_story || data
+  if (story && typeof story === 'object') {
+    detail.value = story
+    if (story.submission_package) pkg.value = story.submission_package
+    const formUntouched = JSON.stringify(submissionForm) === submissionSynced.value
+    if (prevStatus === null || formUntouched) {
+      const m = metricsOf(story)
+      submissionForm.submission_status = story.submission_status || 'not_submitted'
+      submissionForm.note = story.submission_note || ''
+      submissionForm.reads = m?.reads ?? null
+      submissionForm.signed = m?.signed === true ? 'yes' : m?.signed === false ? 'no' : ''
+      submissionForm.revenue = m?.revenue ?? null
+      submissionSynced.value = JSON.stringify(submissionForm)
+    }
+    if (prevStatus && isActive(prevStatus) && !isActive(story.status)) {
+      if (story.status === 'ready') {
+        ElMessage.success(`《${story.title || '短故事'}》生成完成，可查看正文与投稿包`)
+        loadPackage(true)
+      } else if (story.status === 'failed') {
+        ElMessage.error(`《${story.title || '短故事'}》生成失败，可重新生成`)
+      } else if (story.status === 'eliminated') {
+        ElMessage.warning(`《${story.title || '短故事'}》已被淘汰，可查看质量分后修改重新生成`)
+      }
+    }
+  }
+  return story
+}
+
+async function openDetail(row: any) {
+  const id = idOf(row)
+  if (!id) return
+  currentRow.value = row
+  detail.value = null
+  pkg.value = null
+  previewVersion.value = null
+  detailTab.value = 'content'
+  drawerVisible.value = true
+  detailLoading.value = true
+  try {
+    await fetchDetail(id)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    detailLoading.value = false
+    ensurePolling()
+  }
+}
+
+function onDrawerClose() {
+  previewVersion.value = null
+  ensurePolling()
+}
+
+function onTabChange(name: string | number) {
+  if (name === 'package' && !pkg.value) loadPackage()
+}
+
+async function loadPackage(silent = false) {
+  const id = idOf(detail.value) || idOf(currentRow.value)
+  if (!id) return
+  if (!silent) packageLoading.value = true
+  try {
+    const data: any = await get(
+      `/api/short-stories/${id}/submission-package`,
+      undefined,
+      silent ? { silent: true } : undefined,
+    )
+    if (data) pkg.value = data?.submission_package || data
+  } catch (e) {
+    /* 非 silent 时拦截器已提示；未就绪不白屏 */
+  } finally {
+    if (!silent) packageLoading.value = false
+  }
+}
+
+/* ---------------- 生成 / 删除 / 投稿回填 ---------------- */
+async function generate(row: any, skipConfirm = false) {
+  const id = idOf(row)
+  if (!id || generatingId.value === id) return
+  if (!skipConfirm && (row?.status === 'ready' || contentOf(row) || row?.actual_words)) {
+    try {
+      await ElMessageBox.confirm(
+        '重新生成将产出新的设定卡、大纲与正文版本，当前版本仍保留在版本列表中。确认继续？',
+        '重新生成',
+        { type: 'warning', confirmButtonText: '重新生成', cancelButtonText: '取消' },
+      )
+    } catch (e) {
+      return
+    }
+  }
+  generatingId.value = id
+  try {
+    await post(`/api/short-stories/${id}/generate`)
+    ElMessage.success('已排队生成，进度会自动刷新')
+    if (detail.value && idOf(detail.value) === id) detail.value = { ...detail.value, status: 'queued' }
+    const listRow = items.value.find((x) => idOf(x) === id)
+    if (listRow) listRow.status = 'queued'
+    await load(true)
+    if (drawerVisible.value && detail.value && idOf(detail.value) === id) {
+      await fetchDetail(id, true).catch(() => undefined)
+    }
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    generatingId.value = ''
+    ensurePolling()
+  }
+}
+
+async function remove(row: any) {
+  const id = idOf(row)
+  if (!id) return
+  try {
+    await ElMessageBox.confirm(
+      `确认删除短故事《${row?.title || '未命名'}》？正文、版本与审查记录将一并删除。`,
+      '删除短故事',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch (e) {
+    return
+  }
+  try {
+    await del(`/api/short-stories/${id}`)
+    ElMessage.success('已删除')
+    if (detail.value && idOf(detail.value) === id) {
+      drawerVisible.value = false
+      detail.value = null
+    }
+    await load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function saveSubmission() {
+  const id = idOf(detail.value)
+  if (!id) return
+  const words = Number(detail.value?.actual_words)
+  if (
+    (submissionForm.submission_status === 'submitted' || submissionForm.submission_status === 'signed') &&
+    detail.value?.actual_words != null &&
+    words < 6000
+  ) {
+    try {
+      await ElMessageBox.confirm(
+        `当前正文仅 ${fmtNum(words)} 字，未达到 6,000 字签约申请条件（达到也不保证签约）。仍要回填该状态吗？`,
+        '字数不足提醒',
+        { type: 'warning', confirmButtonText: '仍要保存', cancelButtonText: '取消' },
+      )
+    } catch (e) {
+      return
+    }
+  }
+  submissionSaving.value = true
+  try {
+    const metrics = {
+      reads: submissionForm.reads,
+      signed: submissionForm.signed === 'yes' ? true : submissionForm.signed === 'no' ? false : null,
+      revenue: submissionForm.revenue,
+    }
+    await post(`/api/short-stories/${id}/submission-status`, {
+      submission_status: submissionForm.submission_status,
+      note: submissionForm.note.trim(),
+      metrics,
+    })
+    ElMessage.success('投稿状态与复盘数据已保存')
+    submissionForm.note = submissionForm.note.trim()
+    submissionSynced.value = JSON.stringify(submissionForm)
+    if (detail.value) {
+      detail.value = {
+        ...detail.value,
+        submission_status: submissionForm.submission_status,
+        submission_note: submissionForm.note,
+        metrics,
+      }
+    }
+    await load(true)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    submissionSaving.value = false
+  }
+}
+
+/* ---------------- 复制 ---------------- */
+async function copyPlain(text: any, okMsg = '已复制') {
+  const value = String(text || '')
+  if (!value) return ElMessage.warning('暂无可复制内容')
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(okMsg)
+  } catch (e) {
+    // 局域网 http 等非安全上下文剪贴板不可用时退回手动选择复制
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = value
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      if (ok) ElMessage.success(okMsg)
+      else ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中文本复制')
+    } catch (err) {
+      ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中文本复制')
+    }
+  }
+}
+
+async function copyBody() {
+  // 正文复制优先用后端投稿包 copy_text（段间空行、中文引号已规范化）
+  if (!pkg.value?.copy_text) await loadPackage(true)
+  const text = pkg.value?.copy_text || normalizeParagraphs(contentOf(detail.value))
+  if (!text) return ElMessage.warning('暂无正文可复制')
+  await copyPlain(text, '正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+}
+
+/* ---------------- 生成中轮询（silent，不弹窗刷屏） ---------------- */
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let polling = false
+let pollFailures = 0
+let pollPaused = false
+
+function anyActive(): boolean {
+  if (items.value.some((x) => isActive(x.status))) return true
+  return drawerVisible.value && isActive(detail.value?.status)
+}
+
+function ensurePolling() {
+  if (pollPaused) return
+  if (anyActive() && !pollTimer) {
+    pollTimer = setInterval(pollTick, 4000)
+  } else if (!anyActive() && pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+async function pollTick() {
+  if (polling) return
+  polling = true
+  try {
+    const prevListActive = items.value.filter((x) => isActive(x.status)).map((x) => idOf(x))
+    const ok = await load(true)
+    pollFailures = ok ? 0 : pollFailures + 1
+    if (pollFailures >= 30) {
+      // 后端长时间无响应则停轮询，避免无限静默请求；手动刷新可恢复
+      if (pollTimer) clearInterval(pollTimer)
+      pollTimer = undefined
+      pollFailures = 0
+      pollPaused = true
+      ElMessage.warning('生成进度自动刷新已暂停（后端无响应），请稍后手动刷新')
+      return
+    }
+    if (drawerVisible.value && detail.value && isActive(detail.value.status)) {
+      await fetchDetail(idOf(detail.value), true).catch(() => undefined)
+    } else if (prevListActive.length && !items.value.some((x) => isActive(x.status))) {
+      const finished = items.value.find((x) => prevListActive.includes(idOf(x)))
+      if (finished?.status === 'ready') ElMessage.success(`《${finished.title || '短故事'}》生成完成`)
+      else if (finished?.status === 'failed') ElMessage.error(`《${finished.title || '短故事'}》生成失败，可重新生成`)
+      else if (finished?.status === 'eliminated') ElMessage.warning(`《${finished.title || '短故事'}》已被淘汰，可查看质量分后修改重新生成`)
+    }
+  } finally {
+    polling = false
+    ensurePolling()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('resize', onResize)
+  load()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  if (pollTimer) clearInterval(pollTimer)
+})
+</script>
+
+<style scoped>
+.ss-ellipsis {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ss-warn {
+  color: #e6a23c;
+  font-size: 12px;
+  margin-top: 2px;
+}
+.ss-actions {
+  flex-wrap: wrap;
+}
+.spacer-flex {
+  flex: 1;
+}
+.ss-progress {
+  box-shadow: none;
+}
+.ss-outline {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+.ss-segment {
+  border: 1px solid var(--nf-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: #fbfcfe;
+}
+.ss-segment-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.ss-segment-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.8;
+  font-size: 14px;
+}
+.ss-review {
+  border: 1px solid var(--nf-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.ss-review-summary {
+  line-height: 1.8;
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ss-issue {
+  border-left: 3px solid #f59e0b;
+  background: #fffbf3;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.ss-titles,
+.ss-checklist {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.ss-title-row,
+.ss-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--nf-border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: #fbfcfe;
+  word-break: break-word;
+}
+.ss-title-row span {
+  flex: 1;
+  min-width: 0;
+}
+@media (max-width: 768px) {
+  .ss-ellipsis {
+    max-width: 70vw;
+  }
+  .ss-actions .el-button {
+    min-height: 40px;
+  }
+  .ss-segment,
+  .ss-review {
+    padding: 10px 12px;
+  }
+}
+</style>

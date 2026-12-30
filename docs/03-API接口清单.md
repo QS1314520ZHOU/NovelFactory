@@ -5,7 +5,7 @@
 - 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 FastAPI 标准 `{"detail": "..."}`（422 校验错误时 `detail` 为数组）。
 - 分页参数：`page` / `page_size`（上限 100），分页响应：`{items, total, page, page_size, pages}`。
 - 所有项目级数据都以 `project_id` 过滤；所有写操作都会记录系统日志（任务状态流转另写 `task_logs`）。
-- 共 113 个接口（由应用 OpenAPI 自动导出核对，以下是按资源分组的完整清单）。
+- 共 126 个接口（由应用 OpenAPI 自动导出核对，含番茄短故事 8 个；以下是按资源分组的完整清单）。
 
 
 ## 根路径（1）
@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | GET | `/api` | Api Root |
 
-## 项目与策划/生产/导出（25）
+## 项目与策划/生产/导出（28）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
@@ -42,6 +42,9 @@
 | GET | `/api/projects/{project_id}/overview` | Project Overview |
 | POST | `/api/projects/{project_id}/produce` | Produce |
 | GET | `/api/projects/{project_id}/relations` | List Relations |
+| GET | `/api/projects/{project_id}/volumes` | List Volumes |
+| PUT | `/api/projects/{project_id}/volumes` | Put Volumes |
+| POST | `/api/projects/{project_id}/volumes/sync-from-plan` | Sync Volumes From Plan |
 | POST | `/api/projects/{project_id}/relations` | Create Relation |
 
 ## 人物（3）
@@ -238,12 +241,14 @@
 | --- | --- | --- |
 | GET | `/api/dashboard/overview` | Dashboard |
 
-## 系统（备份）（2）
+## 系统（备份）（4）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
 | GET | `/api/system/backups` | List Backups |
 | POST | `/api/system/backups` | Create Backup |
+| POST | `/api/system/backups/restore` | Restore Backup |
+| POST | `/api/system/secret/rotate` | Rotate Secret |
 
 ## health（1）
 
@@ -251,3 +256,15 @@
 | --- | --- | --- |
 | GET | `/api/health` | Health |
 
+## 番茄短故事（8）
+
+| 方法 | 路径 | 摘要 |
+| --- | --- | --- |
+| GET | `/api/short-stories` | List Short Stories |
+| POST | `/api/short-stories` | Create Short Story |
+| GET | `/api/short-stories/{story_id}` | Get Short Story |
+| PUT | `/api/short-stories/{story_id}` | Update Short Story |
+| DELETE | `/api/short-stories/{story_id}` | Delete Short Story |
+| POST | `/api/short-stories/{story_id}/generate` | Generate Short Story |
+| POST | `/api/short-stories/{story_id}/submission-status` | Submission Status |
+| GET | `/api/short-stories/{story_id}/submission-package` | Submission Package |

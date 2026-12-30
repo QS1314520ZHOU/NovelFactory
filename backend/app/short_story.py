@@ -1,0 +1,2062 @@
+"""番茄短故事模块：独立集合、五段式大纲、分段生成、三路审查、投稿包。
+
+与长篇数据隔离：短故事存 short_stories / short_story_versions，不建
+projects / chapters；任务复用 agent_tasks（task_type=write_short_story，
+project_id 用 story id 做并发隔离，payload={story_id}）。
+现有 14 个 Agent 足够，不新增角色：大纲用剧情规划（plot_plan）、正文用
+主笔（chapter_draft）、返工用主笔（chapter_revise）、三路审查沿用
+quality/originality/compliance_review、标题候选随大纲由总编/发布管理
+口径生成；模型分配沿用现有 MODEL_TASK_TYPES 映射，不新增模型任务类型。
+规则来源与时效见 docs/08-番茄短故事规则与用法.md（第三方来源，投稿前
+以番茄官方公告为准）。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+
+from . import checks
+from .agents import QUALITY_DIMS, log_agent_run, parse_plain_chapter, _strip_overlap
+from .db import Database, DuplicateKeyError
+from .llm import LLMError, LLMJsonError, call_json, call_llm
+from .production import (LeaseLost, TaskCancelled, TaskPaused, _det_id,
+                         _originality_candidates, _pause_if_requested,
+                         _refresh_task, _save_checkpoint, downgrade_passed_majors,
+                         evaluate_originality, evaluate_quality,
+                         select_best_candidate)
+from .utils import (count_cjk_words, format_publish_text, new_id,
+                    normalize_paragraphs, now, safe_json_dumps, serialize,
+                    shingle_hashes)
+
+logger = logging.getLogger("novelfactory.short_story")
+
+STATUSES = ("draft", "queued", "generating", "reviewing", "revising",
+            "ready", "failed", "eliminated")  # eliminated=投稿质量淘汰/不建议投稿
+ACTIVE_STATUSES = ("queued", "generating", "reviewing", "revising")
+SUBMISSION_STATUSES = ("not_submitted", "submitted", "signed", "rejected")
+TARGET_TIERS = ("ultra_short", "mid_short")
+TIER_RANGES = {"ultra_short": (8000, 24900), "mid_short": (25000, 80000)}
+TIER_LABELS = {"ultra_short": "超短", "mid_short": "中短"}
+DEFAULT_TARGET_WORDS = {"ultra_short": 12000, "mid_short": 40000}
+SIGNING_MIN_WORDS = 6000
+SUGGESTED_GENRES = ["女性成长", "年代言情", "脑洞", "玄幻仙侠", "宫斗宅斗",
+                    "都市言情", "悬疑推理", "家庭伦理", "职场逆袭", "甜宠",
+                    "虐恋", "重生复仇", "系统", "民俗怪谈", "其他"]
+SEGMENT_NAMES = ["困境钩子", "矛盾升级", "秘密揭露/重大选择",
+                 "冲突爆发/核心反转", "情绪兑现/收束"]
+# 题材比例模板：前两段合计30%（解锁点落在前30%内），后段按题材调：
+# 言情类情绪兑现占比高，脑洞/玄幻/悬疑反转爆发段占比高。
+GENRE_PROPORTIONS = {
+    "romance": [0.08, 0.22, 0.25, 0.20, 0.25],
+    "brainhole": [0.10, 0.20, 0.25, 0.32, 0.13],
+    "realistic": [0.10, 0.20, 0.28, 0.22, 0.20],
+    "default": [0.10, 0.20, 0.30, 0.25, 0.15],
+}
+SEGMENT_PROPORTIONS = GENRE_PROPORTIONS["default"]
+
+
+def genre_proportions(genre: str = "") -> list[float]:
+    g = str(genre or "")
+    if re.search(r"言情|甜宠|虐恋|年代|宫斗|宅斗|女性成长|婚恋", g):
+        return list(GENRE_PROPORTIONS["romance"])
+    if re.search(r"脑洞|玄幻|仙侠|系统|悬疑|推理|怪谈|重生|穿越|复仇", g):
+        return list(GENRE_PROPORTIONS["brainhole"])
+    if re.search(r"家庭|伦理|职场|都市|现实", g):
+        return list(GENRE_PROPORTIONS["realistic"])
+    return list(GENRE_PROPORTIONS["default"])
+
+
+SEGMENT_GUIDES = [
+    "困境钩子：开篇300-500字抛冲突是创作经验（非平台硬规则），带对白或疑问，不做背景铺陈",
+    "矛盾升级：人物关系与核心冲突升级，前30%内落最强解锁点（身份/真相/能力/关系反转）",
+    "秘密揭露/重大选择：揭露一层秘密，主角被迫做重大选择并付出代价",
+    "冲突爆发/核心反转：对峙/摊牌/抉择，核心反转改变前文理解，主角主动行动",
+    "情绪兑现/收束：情绪兑现、结尾反转/留白/回环呼应开篇，不做总结式收尾",
+]
+AVOID_RULES = ("避开校园暴力、过度灵异恐怖、犯罪细节描写；不水字数、"
+               "不抄袭、不重复段落句式（可能取消激励）；短句短段、"
+               "对白独立成段、段间空行；标题按人设+冲突+悬念设计。")
+
+
+# ==================== 字数档位 ====================
+def word_tier(actual_words: int, target_tier: str | None = None,
+              target_words: int | None = None) -> dict:
+    """实际字数档位判定（第三方来源整理，见 docs/08，投稿前以官方为准）。
+
+    6000字是一般签约申请条件（发布审核通过后开放签约机会，不保证签约）；
+    8000-24900/25000-80000 是千字万金第五期活动档位，非长期通用规则，
+    保底需编辑评估、非自动获得。 <6000 不可标可投稿；6000-7999 达一般
+    签约申请条件但未达活动超短下限；
+    8000-24900 超短；24901-24999 两档之间（须调整字数）；
+    25000-80000 中短；>80000 超档。档位按首次投稿字数定，提醒在
+    warnings/checklist 中给出。
+    """
+    actual = max(0, int(actual_words or 0))
+    warnings: list[str] = []
+    if actual < SIGNING_MIN_WORDS:
+        tier, label, incentive, rng = "below_signing", "未达签约门槛", None, None
+        warnings.append(f"实际 {actual} 字，未达一般签约申请约6000字完本条件，不可标可投稿；6000字只是一般签约申请条件（发布审核通过后开放签约机会，不保证签约）")
+    elif actual < 8000:
+        tier, label, incentive, rng = ("signable_below_incentive",
+                                       "达签约申请条件未达活动超短下限", None,
+                                       (6000, 7999))
+        warnings.append("已达一般签约申请约6000字条件（发布审核通过后开放签约机会，"
+                        "不保证签约），但未达千字万金第五期超短活动档位下限8000字，"
+                        "投稿前确认是否扩写到8000字以上")
+    elif actual <= 24900:
+        tier, label, incentive, rng = "ultra_short", "超短", "ultra_short", (8000, 24900)
+    elif actual < 25000:
+        tier, label, incentive, rng = "between_tiers", "超短与中短之间", None, (24901, 24999)
+        warnings.append("实际字数在超短上限24900与中短下限25000之间，"
+                        "投稿前请删减到24900以内或扩写到25000以上")
+    elif actual <= 80000:
+        tier, label, incentive, rng = "mid_short", "中短", "mid_short", (25000, 80000)
+    else:
+        tier, label, incentive, rng = "over_limit", "超过中短上限", None, None
+        warnings.append("实际字数超过中短上限80000字，投稿前请压缩或改走长篇")
+    matches = None
+    if target_tier in TARGET_TIERS:
+        matches = incentive == target_tier
+        if not matches and actual >= SIGNING_MIN_WORDS:
+            warnings.append(
+                f"目标档位为{TIER_LABELS[target_tier]}，实际字数落入「{label}」，"
+                "与目标不一致；档位按首次投稿字数定，投稿前确认字数")
+    return {
+        "actual_words": actual, "tier": tier, "label": label,
+        "incentive_tier": incentive,
+        "can_submit": actual >= SIGNING_MIN_WORDS,
+        "can_sign": actual >= SIGNING_MIN_WORDS,
+        "signing_min_words": SIGNING_MIN_WORDS,
+        "range": list(rng) if rng else None,
+        "target_tier": target_tier, "target_words": target_words,
+        "matches_target": matches, "warnings": warnings,
+    }
+
+
+def validate_target(target_tier: str, target_words: int) -> None:
+    if target_tier not in TARGET_TIERS:
+        raise ValueError("target_tier 只能是 ultra_short（超短）或 mid_short（中短）")
+    lo, hi = TIER_RANGES[target_tier]
+    if isinstance(target_words, bool) or not isinstance(target_words, int) \
+            or not lo <= target_words <= hi:
+        raise ValueError(
+            f"{TIER_LABELS[target_tier]}目标字数须在 {lo}-{hi} 之间，"
+            f"当前 {target_words}")
+
+
+# ==================== 五段式大纲归一化 ====================
+def _rescale_words(weights: list[float], total: int) -> list[int]:
+    """按权重把 total 分到各段，最大余数法保证段字数和恰等于目标。"""
+    shares = []
+    for w in weights:
+        shares.append(min(0.45, max(0.05, float(w or 0))))
+    s = sum(shares) or 1.0
+    raw = [total * x / s for x in shares]
+    out = [int(x) for x in raw]
+    remain = total - sum(out)
+    order = sorted(range(len(raw)), key=lambda i: raw[i] - out[i], reverse=True)
+    for i in order[:remain]:
+        out[i] += 1
+    return out
+
+
+def normalize_outline(raw, target_words: int, premise: str = "",
+                      core_conflict: str = "",
+                      genre: str = "") -> tuple[list[dict], list[str]]:
+    """把模型大纲归一化为恰好五段：段名/字数和/前30%解锁点确定性修正。
+
+    返回 (outline, corrections)。模型段数不足时按五段式补齐（摘要取
+    梗概与段位职责，不编造具体情节细节）；解锁点缺失或晚于前30%时
+    提前到引入段并留痕 corrections。
+    """
+    corrections: list[str] = []
+    items = []
+    if isinstance(raw, dict):
+        items = raw.get("outline") or raw.get("segments") or []
+    elif isinstance(raw, list):
+        items = raw
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    if len(items) != 5:
+        corrections.append(f"大纲段数 {len(items)}，已按五段式补齐/截取为5段")
+    items = items[:5]
+    while len(items) < 5:
+        items.append({})
+    proportions = genre_proportions(genre)
+    weights = []
+    for i, seg in enumerate(items):
+        try:
+            w = float(seg.get("target_words") or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        # 模型比例与题材模板各半混合：保留模型意图，又保证题材结构
+        # （言情情绪兑现高、脑洞反转段高）与前两段合计约30%。
+        model_share = w / target_words if w > 0 else proportions[i]
+        weights.append(model_share * 0.5 + proportions[i] * 0.5)
+    words = _rescale_words(weights, int(target_words))
+    # 硬约束：前两段合计不得超过30%，否则解锁点必然晚于前30%
+    if words[0] + words[1] > int(target_words) * 0.30:
+        head = _rescale_words(weights[:2], int(round(target_words * 0.30)))
+        tail = _rescale_words(weights[2:], int(target_words) - sum(head))
+        words = head + tail
+        corrections.append("前两段占比超过30%，已压缩至30%以保证解锁点位置")
+    outline = []
+    for i, seg in enumerate(items):
+        outline.append({
+            "index": i + 1,
+            # 段名按五段式模板定版（困境钩子/矛盾升级/秘密揭露·重大选择/
+            # 冲突爆发·核心反转/情绪兑现·收束），模型自拟段名不保留
+            "name": SEGMENT_NAMES[i],
+            "target_words": words[i],
+            "hook": str(seg.get("hook") or "").strip()[:300],
+            "unlock_point": str(seg.get("unlock_point") or "").strip()[:300],
+            "reversal": str(seg.get("reversal") or "").strip()[:300],
+            "summary": str(seg.get("summary") or "").strip()[:800]
+                       or f"{SEGMENT_GUIDES[i]}。梗概：{premise[:120]}",
+        })
+    if not outline[0]["hook"]:
+        outline[0]["hook"] = (core_conflict or premise or "核心困境")[:120]
+        corrections.append("困境钩子段未标注 hook，已用核心冲突/梗概补齐")
+    # 解锁点须落在前30%（钩子+引入段结束于30%）
+    acc, unlock_idx, unlock_end = 0, None, None
+    for i, seg in enumerate(outline):
+        acc += seg["target_words"]
+        if seg["unlock_point"] and unlock_idx is None:
+            unlock_idx, unlock_end = i, acc / target_words
+    if unlock_idx is None or unlock_end > 0.30 + 1e-9:
+        later = outline[unlock_idx]["unlock_point"] if unlock_idx is not None else ""
+        outline[1]["unlock_point"] = later or (
+            f"核心反转提前揭晓：{(core_conflict or premise or '主角处境发生实质变化')[:120]}")
+        corrections.append(
+            "解锁点缺失或晚于前30%，已提前到矛盾升级段（全文约30%处）")
+    return outline, corrections
+
+
+def validate_outline(outline: list[dict], target_words: int) -> list[str]:
+    """大纲结构校验，返回问题列表（空=合格）。"""
+    problems = []
+    if not isinstance(outline, list) or len(outline) != 5:
+        return ["大纲必须是五段"]
+    total = sum(int(s.get("target_words") or 0) for s in outline)
+    if abs(total - target_words) > max(100, target_words * 0.05):
+        problems.append(f"段字数和 {total} 与目标 {target_words} 偏差过大")
+    acc, unlock_end = 0, None
+    for seg in outline:
+        acc += int(seg.get("target_words") or 0)
+        if str(seg.get("unlock_point") or "").strip() and unlock_end is None:
+            unlock_end = acc / target_words if target_words else 1.0
+        for field in ("name", "summary"):
+            if not str(seg.get(field) or "").strip():
+                problems.append(f"第{seg.get('index')}段缺 {field}")
+    if unlock_end is None:
+        problems.append("大纲未标注解锁点")
+    elif unlock_end > 0.30 + 1e-9:
+        problems.append(f"首个解锁点在约{unlock_end:.0%}处，晚于前30%")
+    return problems
+
+
+def normalize_setting_card(raw, story: dict) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    chars = []
+    for c in (raw.get("characters") or [])[:8]:
+        if isinstance(c, dict) and str(c.get("name") or "").strip():
+            chars.append({
+                "name": str(c["name"]).strip()[:30],
+                "role": str(c.get("role") or "配角").strip()[:20],
+                "identity": str(c.get("identity") or "").strip()[:120],
+                "personality": str(c.get("personality") or "").strip()[:200],
+                "motivation": str(c.get("motivation") or "").strip()[:200],
+            })
+        elif isinstance(c, str) and c.strip():
+            chars.append({"name": c.strip()[:30], "role": "配角",
+                          "identity": "", "personality": "", "motivation": ""})
+    snap = story.get("topic_snapshot") or {}
+    return {
+        "characters": chars,
+        "world": str(raw.get("world") or raw.get("world_background") or "").strip()[:800],
+        "core_conflict": str(raw.get("core_conflict")
+                             or snap.get("core_conflict") or "").strip()[:400],
+        "ending_reversal": str(raw.get("ending_reversal") or "").strip()[:400],
+        "theme": str(raw.get("theme") or "").strip()[:200],
+    }
+
+
+def split_text_by_outline(text: str, outline: list[dict]) -> list[str]:
+    """按大纲段字数占比在段落边界切分正文（返工分段用），恰好五段。"""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", (text or "").strip())
+             if p.strip()]
+    if not paras:
+        return [""] * 5
+    if len(paras) < 5:
+        # 段落太少：按字符占比硬切，保证每段非空
+        body = "\n\n".join(paras)
+        total = max(1, len(body))
+        cuts, acc = [], 0
+        weights = [max(1, int(s.get("target_words") or 1)) for s in outline] \
+            if outline else [1] * 5
+        wsum = sum(weights)
+        for w in weights[:-1]:
+            acc += w
+            cuts.append(int(total * acc / wsum))
+        parts, prev = [], 0
+        for cut in cuts + [total]:
+            parts.append(body[prev:cut].strip())
+            prev = cut
+        return parts
+    counts = [count_cjk_words(p) for p in paras]
+    total = sum(counts) or 1
+    weights = [max(1, int(s.get("target_words") or 1)) for s in outline] \
+        if outline and len(outline) == 5 else [1] * 5
+    wsum = sum(weights)
+    bounds, acc = [], 0
+    for w in weights[:-1]:
+        acc += w
+        bounds.append(total * acc / wsum)
+    parts: list[list[str]] = [[] for _ in range(5)]
+    seen = 0
+    seg_idx = 0
+    for para, cnt in zip(paras, counts):
+        # 当前段已有内容且越过边界则进下一段；最后一段收尾全部
+        while seg_idx < 4 and parts[seg_idx] and seen >= bounds[seg_idx]:
+            seg_idx += 1
+        parts[seg_idx].append(para)
+        seen += cnt
+    # 空段从相邻段借一段（段落数>=5 时保证非空）
+    for i in range(5):
+        if not parts[i]:
+            for j in range(4, -1, -1):
+                if len(parts[j]) > 1:
+                    parts[i].append(parts[j].pop())
+                    break
+    return ["\n\n".join(p) for p in parts]
+
+
+# ==================== 投稿包 ====================
+def build_submission_package(story: dict, content: str | None = None) -> dict:
+    """投稿包（纯函数）：标题候选/简介/题材/标签/字数档位/复制文本/清单。
+
+    checklist 为对象列表 {key,label,passed,detail}，另附 checklist_text
+    字符串列表；tier 与 word_tier 同为档位 dict，另附 tier_key 字符串。
+    """
+    body = content if content is not None else (story.get("content") or "")
+    actual = count_cjk_words(body) if body else int(story.get("actual_words") or 0)
+    wt = word_tier(actual, story.get("target_tier"), story.get("target_words"))
+    titles: list[str] = []
+    for t in [story.get("title")] + list(story.get("title_candidates") or []):
+        t = str(t or "").strip()
+        if t and t not in titles:
+            titles.append(t)
+    warnings = list(wt["warnings"])
+    if story.get("status") == "eliminated":
+        warnings.append("本稿投稿质量分低于投稿线，已标记淘汰/不建议投稿，"
+                        "不进投稿包 ready；请改梗概/大纲后重新生成，不要凑数投稿")
+    elif story.get("status") != "ready":
+        warnings.append(f"短故事当前状态为 {story.get('status')}，"
+                        "未生成完成前投稿包仅供预览")
+    warnings.append("字数档位为千字万金第五期活动口径（2026-11-21至2027-01-31），"
+                    "非长期通用规则；保底80-500+/100-700+元/千字需编辑评估、"
+                    "非自动获得，不要把最高档当预期收入")
+    warnings.append("活动须在2027-01-31前完成签约（不只是投稿），"
+                    "请预留评估约3-5个工作日与签约流程时间")
+    quality = story.get("submission_quality") or {}
+    warnings.append(
+        f"短故事投稿线为严格审核总分≥{quality.get('pass_score', SHORT_STORY_PASS_SCORE)}分"
+        f"且关键维度不低于{KEY_DIMENSION_FLOOR}分、无critical/连续性major/"
+        "合规红线（与长篇85分放行口径不同，宁缺毋滥）")
+    for r in quality.get("elimination_reasons") or []:
+        warnings.append(f"未达投稿线：{r.get('label')}")
+    if story.get("auto_selected"):
+        warnings.append("本稿为返工上限自动选优稿，投稿前请人工通读确认")
+    for flag in story.get("risk_flags") or []:
+        warnings.append(str(flag))
+    if story.get("typo_unresolved"):
+        warnings.append(f"有 {len(story['typo_unresolved'])} 处错别字未能自动修正，"
+                        "投稿前请人工校对")
+    submitted_ver = story.get("submitted_version_number")
+    if submitted_ver and story.get("current_version_number") \
+            and int(submitted_ver) != int(story["current_version_number"]):
+        warnings.append("当前版本与已投稿版本不一致，档位按首次投稿字数定，"
+                        "改稿后请确认平台口径")
+    checklist = [
+        {"key": "word_count", "label": "完本字数达到一般签约申请约6000字条件（不保证签约）",
+         "passed": actual >= SIGNING_MIN_WORDS,
+         "detail": f"实际 {actual} 字"},
+        {"key": "tier", "label": "字数落入目标活动档位（第五期，非长期通用）",
+         "passed": bool(wt["matches_target"]),
+         "detail": f"目标{TIER_LABELS.get(story.get('target_tier'), '')}，"
+                   f"实际「{wt['label']}」"},
+        {"key": "first_submission_tier", "label": "确认档位按首次投稿字数定",
+         "passed": actual >= SIGNING_MIN_WORDS,
+         "detail": "首次投稿前定稿字数，不要投稿后再靠改字数换档"},
+        {"key": "title", "label": "标题候选（人设+冲突+悬念）",
+         "passed": bool(titles), "detail": "；".join(titles[:3])},
+        {"key": "synopsis", "label": "简介完整",
+         "passed": bool(str(story.get("synopsis") or "").strip()),
+         "detail": str(story.get("synopsis") or "")[:80]},
+        {"key": "genre_tags", "label": "题材与标签已填",
+         "passed": bool(story.get("genre")),
+         "detail": f"{story.get('genre') or ''} / {'、'.join(story.get('tags') or [])}"},
+        {"key": "ready", "label": "正文生成完成（ready）",
+         "passed": story.get("status") == "ready",
+         "detail": f"状态 {story.get('status')}"},
+        {"key": "entry", "label": "投稿入口与评估周期（官方为准）",
+         "passed": True,
+         "detail": "番茄作家助手App「作品-短故事」或邮件投稿，评估约3-5个工作日；"
+                   "规则为第三方来源整理，投稿前以官方公告为准"},
+        {"key": "activity_deadline", "label": "2027-01-31前完成签约（非仅投稿）",
+         "passed": story.get("submission_status") in ("submitted", "signed"),
+         "detail": "千字万金第五期活动须在截止前完成签约，保底需编辑评估、"
+                   "非自动获得，不把最高档当预期收入"},
+        {"key": "quality_score",
+         "label": "严格审核总分达到投稿线90分（长篇85分口径不适用）",
+         "passed": bool((story.get("submission_quality") or {}).get("passed")),
+         "detail": (f"投稿质量分 {(story.get('submission_quality') or {}).get('score')}，"
+                    f"投稿线 {(story.get('submission_quality') or {}).get('pass_score', SHORT_STORY_PASS_SCORE)}，"
+                    f"关键维度下限 {KEY_DIMENSION_FLOOR}")
+                   if story.get("submission_quality")
+                   else "尚未生成审查，暂无投稿质量分"},
+    ]
+    trial_node = compute_trial_reading_node(body, story.get("outline")) \
+        if body else None
+    metrics_in = story.get("submission_metrics") or {}
+    review_metrics = {
+        "reads": metrics_in.get("reads"),
+        "signed": metrics_in.get("signed"),
+        "income": metrics_in.get("income"),
+        "updated_at": metrics_in.get("updated_at"),
+        "note": metrics_in.get("note") or "",
+    }
+    return {
+        "story_id": story.get("_id") or story.get("id"),
+        "titles": titles,
+        "title": story.get("title") or "",
+        "subtitle": story.get("subtitle") or "",
+        "synopsis": story.get("synopsis") or "",
+        "genre": story.get("genre") or "",
+        "tags": list(story.get("tags") or []),
+        "actual_words": actual,
+        "target_tier": story.get("target_tier"),
+        "target_words": story.get("target_words"),
+        "tier": wt, "tier_key": wt["tier"], "word_tier": wt,
+        "status": story.get("status"),
+        "submission_status": story.get("submission_status") or "not_submitted",
+        "copy_text": format_publish_text(story.get("title") or "", body)
+                     if body else "",
+        "checklist": checklist,
+        "trial_reading_node": trial_node,
+        "review_metrics": review_metrics,
+        "metrics": review_metrics,
+        "submission_quality": story.get("submission_quality"),
+        "pass_score": (story.get("submission_quality") or {}).get(
+            "pass_score", SHORT_STORY_PASS_SCORE),
+        "checklist_text": [
+            f"{'✓' if c['passed'] else '✗'} {c['label']}：{c['detail']}"
+            for c in checklist],
+        "warnings": warnings,
+    }
+
+
+def serialize_story(story: dict, *, detail: bool = False,
+                    task: dict | None = None,
+                    versions: list[dict] | None = None) -> dict:
+    """短故事对外序列化：列表不带正文，详情带正文/大纲/版本/审查/投稿包。"""
+    doc = dict(story)
+    if not detail:
+        doc.pop("content", None)
+        doc.pop("reviews", None)
+        doc.pop("submission_package", None)
+        doc.pop("topic_snapshot", None)
+    out = serialize(doc)
+    out["word_tier"] = word_tier(out.get("actual_words") or 0,
+                                 out.get("target_tier"),
+                                 out.get("target_words"))
+    out.setdefault("subtitle", "")
+    out.setdefault("tags", [])
+    out.setdefault("progress", {"stage": out.get("status"), "percent": 0})
+    out.setdefault("stage", (out.get("progress") or {}).get("stage")
+                   or out.get("status"))
+    out["status_label"] = STATUS_LABELS.get(out.get("status"),
+                                            out.get("status") or "")
+    out["submission_status_label"] = SUBMISSION_STATUS_LABELS.get(
+        out.get("submission_status"), out.get("submission_status") or "")
+    out["stage_label"] = STAGE_LABELS.get(out.get("stage"),
+                                          out.get("stage") or "")
+    out["metrics"] = out.get("submission_metrics")
+    if detail:
+        out.setdefault("outline", None)
+        out.setdefault("setting_card", None)
+        out.setdefault("title_candidates", [])
+        out.setdefault("reviews", [])
+        out["versions"] = versions or []
+        out["submission_package"] = build_submission_package(story)
+        out["task"] = serialize(task) if task else None
+    return out
+
+
+# ==================== 投稿质量分 / 多指标选优 / 严格门禁 ====================
+# Qin 定版：短故事投稿线 90 分（独立常量/设置 short_story_pass_score，
+# 默认90），与长篇 quality_pass_score=85 明确区分、互不影响。
+# 进投稿包 ready 须同时满足：严格审核总分（审查总分与投稿质量分）>=90、
+# 无 critical、无连续性 major、无合规红线、关键维度（开篇钩子/解锁/
+# 冲突/反转/结局兑现）不低于下限80。低于90自动返工，耗尽淘汰留痕，
+# 宁缺毋滥，不沿用长篇自动选优放行口径。
+SHORT_STORY_PASS_SCORE = 90.0
+SUBMISSION_SCORE_LINE = SHORT_STORY_PASS_SCORE  # 兼容旧命名
+KEY_DIMENSION_FLOOR = 80.0
+KEY_DIMENSIONS = ("hook", "unlock", "conflict", "reversal", "ending")
+DIMENSION_LABELS = {
+    "hook": "开篇钩子", "unlock": "30%解锁点", "conflict": "冲突清晰度",
+    "reversal": "反转合理性", "ending": "结局情绪兑现",
+    "continuity": "连续性", "water": "重复注水", "typo": "错别字",
+    "compliance": "合规", "tier": "字数档位",
+}
+STATUS_LABELS = {
+    "draft": "草稿", "queued": "排队中", "generating": "生成中",
+    "reviewing": "严格审核中", "revising": "返工中", "ready": "可投稿",
+    "failed": "失败", "eliminated": "已淘汰/不建议投稿",
+}
+SUBMISSION_STATUS_LABELS = {
+    "not_submitted": "未投稿", "submitted": "已投稿",
+    "signed": "已签约", "rejected": "已拒稿",
+}
+STAGE_LABELS = {
+    "topic_selection": "市场选题", "tier_decision": "档位决策",
+    "outline": "策划大纲", "generating": "分段生成",
+    "reviewing": "严格审核", "revising": "返工",
+    "proofreading": "校对", "submission_package": "投稿包",
+    "submitted": "人工投稿回填", "data_review": "数据复盘",
+    "ready": "可投稿", "failed": "失败", "eliminated": "已淘汰",
+    "draft": "草稿", "queued": "排队中",
+}
+
+
+def _clamp100(v: float) -> float:
+    return round(max(0.0, min(100.0, float(v))), 1)
+
+
+def _evidenced(issue: dict) -> bool:
+    """防误杀：evidence_verified=false 的 major/critical 不作淘汰依据。"""
+    return issue.get("evidence_verified") is not False
+
+
+def evaluate_submission_gate(metrics: dict, *,
+                             pass_score: float = SHORT_STORY_PASS_SCORE,
+                             dimension_floor: float = KEY_DIMENSION_FLOOR) -> dict:
+    """投稿门禁纯函数：总分>=pass_score(90) + 关键维度>=下限(80) +
+    无硬项淘汰原因，才 passed。89分不进、90分达标进、90分关键维度
+    低于下限不进、90分连续性major不进（硬项在 elimination_reasons）。"""
+    score = float(metrics.get("score", metrics.get("submission_score") or 0))
+    review_total = float(metrics.get("review_total") or 0)
+    dims = metrics.get("dimensions") or {}
+    reasons = [dict(r) for r in metrics.get("elimination_reasons") or []]
+    codes = {r.get("code") for r in reasons}
+    if score < pass_score and "score_below_line" not in codes:
+        reasons.append({"code": "score_below_line", "dimension": "score",
+                        "label": f"投稿质量分 {score} 低于投稿线 {pass_score}",
+                        "severity": "major", "evidence": f"score={score}"})
+    if review_total and review_total < pass_score \
+            and "review_total_below_line" not in codes:
+        reasons.append({
+            "code": "review_total_below_line", "dimension": "score",
+            "label": f"严格审核总分 {review_total} 低于投稿线 {pass_score}",
+            "severity": "major", "evidence": f"review_total={review_total}"})
+    for key in KEY_DIMENSIONS:
+        value = dims.get(key)
+        if isinstance(value, (int, float)) and value < dimension_floor \
+                and f"dimension_floor_{key}" not in codes:
+            reasons.append({
+                "code": f"dimension_floor_{key}", "dimension": key,
+                "label": f"关键维度「{DIMENSION_LABELS[key]}」{value} "
+                         f"低于下限 {dimension_floor}",
+                "severity": "major", "evidence": f"{key}={value}"})
+    return {"passed": not reasons, "score": score,
+            "review_total": review_total, "pass_score": float(pass_score),
+            "dimension_floor": float(dimension_floor),
+            "elimination_reasons": reasons}
+
+
+def compute_quality_metrics(text: str, outline: list[dict] | None,
+                            scores: dict | None,
+                            det_issues: list[dict] | None, *,
+                            all_issues: list[dict] | None = None,
+                            originality_issues: list[dict] | None = None,
+                            violations: list[dict] | None = None,
+                            target_tier: str | None = None,
+                            target_words: int | None = None,
+                            compliance_passed: bool = True,
+                            originality_passed: bool = True,
+                            pass_score: float = SHORT_STORY_PASS_SCORE) -> dict:
+    """严格审核多指标合成（确定性+LLM双轨，证据验真后计硬项）。
+
+    dimensions: hook/unlock/conflict/reversal/ending/continuity/water/
+    typo/compliance/tier。投稿质量分 = 审查总分40% + 十维度加权60%；
+    门禁另要求审查总分与投稿质量分均>=90（见 evaluate_submission_gate）。
+    """
+    body = (text or "").strip()
+    scores = scores or {}
+    det = det_issues or []
+    issues = all_issues if all_issues is not None else det
+    o_issues = originality_issues or []
+    viols = violations or []
+
+    def dim(key, default=70.0):
+        try:
+            v = float(scores.get(key, default))
+        except (TypeError, ValueError):
+            v = default
+        return _clamp100(v)
+
+    def det_major(kind):
+        return any(i.get("type") == kind and i.get("severity") == "major"
+                   for i in det)
+
+    opening = body[:300]
+    hook_cats = sum([
+        bool(checks._SHORT_HOOK_CONFLICT.search(opening)),
+        bool(re.search(r"[？?]", opening)),
+        bool(re.search(r"“[^”]{2,}”|「[^」]{2,}」", opening))])
+    hook = _clamp100(30 + hook_cats * 14 + dim("readability") * 0.28
+                     - (30 if det_major("开篇钩子") else 0))
+    segs = [s for s in (outline or []) if isinstance(s, dict)]
+    has_unlock = any(str(s.get("unlock_point") or "").strip() for s in segs)
+    has_reversal = any(str(s.get("reversal") or "").strip() for s in segs)
+    front = body[:max(300, int(len(body) * 0.30))]
+    unlock_signal = bool(checks._SHORT_UNLOCK.search(front))
+    unlock = _clamp100(35 + (25 if has_unlock else 0)
+                       + (25 if unlock_signal else 0)
+                       + dim("plot_advance") * 0.15
+                       - (30 if det_major("解锁点") else 0))
+    conflict = _clamp100(dim("plot_advance") * 0.6
+                         + dim("coherence") * 0.25
+                         + (15 if has_unlock else 0)
+                         - (15 if det_major("解锁点") else 0))
+    reversal = _clamp100(dim("plot_advance") * 0.55
+                         + dim("coherence") * 0.25
+                         + (10 if has_reversal else 0)
+                         + (10 if unlock_signal else 0)
+                         - (15 if det_major("解锁点") else 0))
+    ending_text = body[-800:]
+    ending = _clamp100(dim("readability") * 0.45 + dim("character") * 0.3
+                       + (25 if checks._SHORT_ENDING.search(ending_text) else 0)
+                       - (30 if det_major("结尾反转") else 0))
+    continuity_majors = [i for i in issues
+                         if i.get("severity") == "major" and _evidenced(i)
+                         and checks.is_continuity_issue(i)]
+    continuity = _clamp100(100 - len(continuity_majors) * 35
+                           - sum(1 for i in issues
+                                 if i.get("severity") == "critical"
+                                 and _evidenced(i)) * 40)
+    water = 100.0
+    for i in det + o_issues:
+        if i.get("type") in ("重复表达", "短故事库重复", "短故事相似",
+                             "与长篇章节相似", "短故事局部相似",
+                             "与长篇章节局部相似"):
+            water -= 18 if i.get("severity") == "major" else 6
+        elif i.get("type") == "注水":
+            water -= 20 if i.get("severity") == "major" else 8
+        elif i.get("type") == "章节结构" and i.get("severity") == "major":
+            water -= 10
+        elif i.get("type") == "对话占比":
+            water -= 5
+    water = _clamp100(water)
+    typo_count = sum(1 for i in issues if checks.is_typo_issue(i))
+    typo = _clamp100(100 - typo_count * 8)
+    compliance_hard = [v for v in viols
+                       if v.get("severity") in ("critical", "major")
+                       and _evidenced(v)]
+    compliance = 100.0 if compliance_passed and not compliance_hard else \
+        _clamp100(60 - len(compliance_hard) * 20)
+    actual = count_cjk_words(body)
+    wt = word_tier(actual, target_tier, target_words)
+    if wt["matches_target"]:
+        tier = 100.0
+    elif wt["tier"] == "signable_below_incentive":
+        tier = 60.0
+    elif wt["tier"] == "between_tiers":
+        tier = 40.0
+    elif wt["tier"] in ("below_signing", "over_limit"):
+        tier = 0.0
+    elif wt["incentive_tier"]:
+        tier = 50.0  # 落入另一活动档位，与目标不一致
+    else:
+        tier = 70.0
+    dimensions = {"hook": hook, "unlock": unlock, "conflict": conflict,
+                  "reversal": reversal, "ending": ending,
+                  "continuity": continuity, "water": water, "typo": typo,
+                  "compliance": compliance, "tier": tier}
+    weights = {"hook": 15, "unlock": 15, "conflict": 10, "reversal": 15,
+               "ending": 15, "continuity": 10, "water": 5, "typo": 5,
+               "compliance": 5, "tier": 5}
+    dim_weighted = sum(dimensions[k] * weights[k] for k in weights) / 100
+    review_total = _clamp100(
+        sum(dim(k) for k, _ in QUALITY_DIMS) / len(QUALITY_DIMS)) \
+        if scores else 0.0
+    score = _clamp100(review_total * 0.40 + dim_weighted * 0.60)
+    # 硬项淘汰原因（结构化；证据不足 major 不计，防误杀）
+    reasons: list[dict] = []
+
+    def reason(code, dimension, label, evidence=""):
+        reasons.append({"code": code, "dimension": dimension,
+                        "label": label, "severity": "major",
+                        "evidence": str(evidence)[:160]})
+
+    for i in issues + o_issues + viols:
+        if i.get("severity") == "critical" and _evidenced(i):
+            reason("critical_issue", "continuity",
+                   f"存在 critical 问题：{i.get('type') or '未分类'}",
+                   i.get("evidence") or "")
+            break
+    if continuity_majors:
+        reason("continuity_major", "continuity",
+               f"存在 {len(continuity_majors)} 条连续性 major（阻断投稿）",
+               continuity_majors[0].get("evidence") or "")
+    if compliance_hard or not compliance_passed:
+        reason("compliance_redline", "compliance",
+               "合规红线未通过（有证据 major/critical 或合规判定不通过）",
+               (compliance_hard[0].get("evidence") if compliance_hard else ""))
+    if not originality_passed:
+        reason("originality_failed", "water",
+               "原创性审查未通过（重复/相似硬伤）")
+    for kind, code, dimension in (
+            ("开篇钩子", "hook_missing", "hook"),
+            ("解锁点", "unlock_missing", "unlock"),
+            ("结尾反转", "ending_missing", "ending"),
+            ("注水", "water_major", "water")):
+        hit = next((i for i in det if i.get("type") == kind
+                    and i.get("severity") == "major"), None)
+        if hit:
+            reason(code, dimension, f"{kind}确定性检查未通过",
+                   hit.get("evidence") or "")
+    if wt["tier"] in ("below_signing", "over_limit", "between_tiers") \
+            or (target_tier and wt["matches_target"] is False):
+        reason("tier_mismatch", "tier",
+               f"字数档位不达标：实际{actual}字落入「{wt['label']}」"
+               + (f"，目标{TIER_LABELS.get(target_tier, '')}"
+                  if target_tier else ""),
+               ";".join(wt["warnings"]))
+    trial = compute_trial_reading_node(body, outline) if body else None
+    if body and actual >= SIGNING_MIN_WORDS and trial is None:
+        reason("trial_node_invalid", "unlock",
+               "试读节点不合规：无法在前30%之后、结尾之前取到段落边界")
+    metrics = {
+        "score": score, "submission_score": score,
+        "review_total": review_total,
+        "pass_score": float(pass_score),
+        "submission_line": float(pass_score),
+        "dimension_floor": KEY_DIMENSION_FLOOR,
+        "dimensions": dimensions,
+        # 兼容旧指标命名（选优记录/前端旧字段）
+        "opening_attraction": hook, "conflict_clarity": conflict,
+        "reversal_rationality": reversal, "ending_payoff": ending,
+        "repetition_water": water,
+        "elimination_reasons": reasons,
+    }
+    gate = evaluate_submission_gate(metrics, pass_score=pass_score)
+    metrics["passed"] = gate["passed"]
+    metrics["passed_submission_line"] = gate["passed"]
+    metrics["elimination_reasons"] = gate["elimination_reasons"]
+    metrics["gate"] = gate
+    return metrics
+
+
+# ==================== 试读节点 ====================
+def compute_trial_reading_node(content: str,
+                              outline: list[dict] | None = None) -> dict | None:
+    """推荐试读节点：落在解锁/反转之前，位置约束硬性保证。
+
+    - 不在前30%段落内（word_offset 占比 >30%）；
+    - 不在最后一段之后（paragraph_index < 总段数，试读后仍有正文）；
+    - 优先停在35%-65%之间首个强反转信号段落之前，制造付费/完读悬念；
+      无信号时取最接近全文40%的段落边界。
+    paragraph_index 为试读结束段的序号（1起，含该段）。
+    """
+    paras = [p.strip() for p in re.split(r"\n\s*\n", (content or "").strip())
+             if p.strip()]
+    if len(paras) < 3:
+        return None
+    counts = [count_cjk_words(p) for p in paras]
+    total = sum(counts)
+    if total < 1000:
+        return None
+    cum, acc = [], 0
+    for c in counts:
+        acc += c
+        cum.append(acc)
+    # 候选结束段：占比>30% 且不是最后一段
+    candidates = [i for i in range(len(paras) - 1)
+                  if cum[i] / total > 0.30]
+    if not candidates:
+        return None
+    chosen, reason = None, ""
+    for i in candidates:
+        pct = cum[i] / total
+        if pct < 0.35:
+            continue
+        if pct > 0.65:
+            break
+        nxt = paras[i + 1] if i + 1 < len(paras) else ""
+        if checks._SHORT_UNLOCK.search(nxt) or \
+                re.search(r"突然|忽然|竟然|没想到|原来|真相|秘密|摊牌|揭穿", nxt):
+            chosen = i
+            reason = "停在下一段解锁/反转揭晓之前，保留悬念引导继续阅读"
+            break
+    if chosen is None:
+        chosen = min(candidates, key=lambda i: abs(cum[i] / total - 0.40))
+        reason = "取全文约40%段落边界为试读节点，已过前30%解锁区、未到结尾"
+    return {
+        "word_offset": cum[chosen],
+        "percent": round(cum[chosen] / total * 100, 1),
+        "paragraph_index": chosen + 1,
+        "paragraph_total": len(paras),
+        "excerpt": paras[chosen][-80:],
+        "reason": reason,
+    }
+
+
+# ==================== Agent 专用提示词（复用现有角色与模型任务类型） ====================
+def _story_brief(story: dict) -> str:
+    snap = story.get("topic_snapshot") or {}
+    parts = [
+        f"标题：{story.get('title') or '未定'}",
+        f"题材：{story.get('genre') or '未分类'}",
+        f"目标档位：{TIER_LABELS.get(story.get('target_tier'), '')}"
+        f"（{TIER_RANGES.get(story.get('target_tier'), ('', ''))[0]}-"
+        f"{TIER_RANGES.get(story.get('target_tier'), ('', ''))[1]}字），"
+        f"目标字数：{story.get('target_words')}字",
+        f"简介：{story.get('synopsis') or ''}",
+        f"梗概：{story.get('premise') or ''}",
+    ]
+    if snap:
+        parts.append("选题信息：" + safe_json_dumps(
+            {k: snap.get(k) for k in ("core_conflict", "hook", "protagonist",
+                                      "originality_notes", "target_audience")
+             if snap.get(k)}, ensure_ascii=False)[:1200])
+    if story.get("tags"):
+        parts.append("标签：" + "、".join(story["tags"]))
+    return "\n".join(parts)
+
+
+async def outline_agent(db: Database, story: dict, task_id: str | None) -> dict:
+    """剧情规划 Agent（plot_plan）出五段式大纲+简化设定卡+标题候选。"""
+    proportions = genre_proportions(story.get("genre") or "")
+    prop_text = "、".join(f"{n}{int(p * 100)}%"
+                          for n, p in zip(SEGMENT_NAMES, proportions))
+    system = (
+        "【任务:short_story_outline】你是中文网络小说生产系统 Novel Factory 的"
+        "剧情规划 Agent（兼总编口径），为番茄短故事设计五段式大纲与简化设定卡。"
+        "所有内容必须原创，禁止照搬任何已有作品。只输出合法 JSON，不要围栏解释。\n"
+        f"五段式固定为：{'/'.join(SEGMENT_NAMES)}；本题材比例参考 {prop_text}，"
+        "前两段合计约30%，最强解锁点（身份/真相/能力/关系反转）必须落在前30%内。"
+        "题材方向优先女性成长/年代言情/脑洞/玄幻仙侠/宫斗宅斗等，兼顾 IP 短剧/漫剧"
+        "改编的场景感与对白密度。" + AVOID_RULES + "\n"
+        "输出 JSON 结构：{\"title_candidates\":[str x5， 人设+冲突+悬念],"
+        "\"synopsis\":str,\"setting_card\":{\"characters\":[{\"name\":str,"
+        "\"role\":\"主角|配角|反派|其他\",\"identity\":str,\"personality\":str,"
+        "\"motivation\":str}],\"world\":str,\"core_conflict\":str,"
+        "\"ending_reversal\":str,\"theme\":str},"
+        "\"outline\":[{\"name\":str,\"target_words\":int,\"hook\":str,"
+        "\"unlock_point\":str,\"reversal\":str,\"summary\":str} x5]}")
+    user = (_story_brief(story)
+            + f"\n请按目标 {story.get('target_words')} 字设计五段式大纲，"
+              "每段 target_words 之和约等于目标字数；困境钩子段写清开篇核心困境，"
+              "矛盾升级段标注解锁点，秘密揭露/重大选择段写清秘密与选择，"
+              "冲突爆发/核心反转段写清反转，情绪兑现/收束段写清情绪兑现与留白/回环。")
+    res = await call_json(db, task_type="plot_plan", agent="plot_planner",
+                          system=system, user=user,
+                          project_id=story["_id"], task_id=task_id,
+                          temperature=0.85, max_tokens=5000)
+    parsed = res["parsed"] if isinstance(res["parsed"], dict) else {}
+    if not (parsed.get("outline") or parsed.get("segments")):
+        raise LLMJsonError("短故事大纲 Agent 未返回 outline")
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="plot_planner", status="success",
+                        input_summary=f"短故事《{story.get('title')}》五段式大纲",
+                        output={"segments": len(parsed.get("outline") or [])},
+                        llm=res, extra={"stage": "short_story_outline"})
+    return parsed
+
+
+async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
+                              system: str, user: str, story_id: str,
+                              task_id: str | None, target_words: int,
+                              temperature: float = 0.9) -> str:
+    """分段纯文本调用：截断/字数不足续写拼接（复用 _call_plain_chapter 思路，
+    ctx 适配为 story id）。最多续写3次，续写失败保留已有段落交审查判定。"""
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+    content, res = "", {}
+    for attempt in range(2):
+        res = await call_llm(db, task_type=task_type, agent="writer",
+                             messages=messages, project_id=story_id,
+                             task_id=task_id, temperature=temperature,
+                             max_tokens=8192)
+        try:
+            _t, content = parse_plain_chapter(res["content"], "",
+                                              allow_title=False)
+        except ValueError:
+            content = ""
+        if content:
+            break
+        if attempt == 0:
+            messages = messages + [{"role": "user", "content": (
+                "上一次输出格式不对或为空。请只输出本段小说正文纯文本，"
+                "不要标题、不要 JSON、不要围栏、不要解释。")}]
+    if not content:
+        raise LLMJsonError("模型未返回有效短故事段落正文")
+    min_words = max(200, int(target_words * 0.75))
+    continuations = 0
+    while continuations < 3:
+        words = count_cjk_words(content)
+        truncated = res.get("finish_reason") == "length"
+        if words >= min_words and not (truncated and words < target_words):
+            break
+        if words >= int(target_words * 1.15):
+            break
+        continuations += 1
+        cont = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": (
+                "下面是本段已经写好的正文结尾部分，本段尚未写完"
+                "（被截断或篇幅不足）。\n【已写正文结尾】\n"
+                f"{content[-2500:]}\n请从断点处自然续写把本段写完整"
+                f"（本段目标约 {target_words} 字），只输出续写正文纯文本，"
+                "不要重复已写内容，不要标题，不要 JSON，不要解释。")},
+        ]
+        try:
+            res = await call_llm(db, task_type=task_type, agent="writer",
+                                 messages=cont, project_id=story_id,
+                                 task_id=task_id, temperature=temperature,
+                                 max_tokens=8192)
+            _t, more = parse_plain_chapter(res["content"], "",
+                                           allow_title=False)
+        except Exception:
+            break
+        more = _strip_overlap(content.rstrip(), more.strip())
+        if not more:
+            break
+        content = content.rstrip() + "\n\n" + more
+    return normalize_paragraphs(content)
+
+
+def _segment_system(marker: str, role: str) -> str:
+    return (f"【任务:{marker}】你是中文网络小说生产系统 Novel Factory 的{role}，"
+            "创作番茄短故事正文。所有内容必须原创，禁止照搬任何已有作品。"
+            "只输出本段小说正文纯文本：不要标题、不要 JSON、不要围栏、不要解释。"
+            "短句短段、每段1-3句通常不超过200字、对白独立成段、段间空行、"
+            "中文全角标点、对白用中文引号“”。" + AVOID_RULES)
+
+
+async def segment_agent(db: Database, story: dict, outline: list[dict],
+                        setting_card: dict, index: int, prev_tail: str,
+                        task_id: str | None) -> str:
+    seg = outline[index]
+    system = _segment_system("short_story_segment", "主笔 Agent")
+    user = (
+        _story_brief(story)
+        + f"\n【设定卡】{safe_json_dumps(setting_card, ensure_ascii=False)[:1800]}"
+        + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2500]}"
+        + f"\n【本段】第{index + 1}段/共5段（{seg['name']}），"
+          f"本段目标字数：{seg['target_words']}字。职责：{SEGMENT_GUIDES[index]}。"
+          f"本段概要：{seg.get('summary') or ''}"
+          + (f"；钩子：{seg['hook']}" if seg.get("hook") else "")
+          + (f"；解锁点（必须写进本段并让处境实质变化）：{seg['unlock_point']}"
+             if seg.get("unlock_point") else "")
+          + (f"；反转：{seg['reversal']}" if seg.get("reversal") else "")
+        + (f"\n【上一段结尾（自然衔接，不要重复）】\n{prev_tail[-800:]}"
+           if prev_tail else "\n【开篇】第一段直接进入核心困境，不要背景铺陈。")
+        + f"\n请写第{index + 1}段完整正文，约{seg['target_words']}字。")
+    content = await _call_plain_segment(
+        db, marker="short_story_segment", task_type="chapter_draft",
+        system=system, user=user, story_id=story["_id"], task_id=task_id,
+        target_words=int(seg["target_words"]))
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="writer", status="success",
+                        input_summary=f"短故事第{index + 1}段（{seg['name']}）正文",
+                        output={"word_count": count_cjk_words(content)},
+                        extra={"stage": "short_story_segment",
+                               "segment_index": index})
+    return content
+
+
+async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
+                               setting_card: dict, index: int, segment_text: str,
+                               issues: list[dict], round_no: int,
+                               prev_tail: str, task_id: str | None) -> str:
+    seg = outline[index] if index < len(outline) else {}
+    target = max(300, count_cjk_words(segment_text))
+    compact = [{"no": i + 1, "type": it.get("type"),
+                "category": it.get("category"), "severity": it.get("severity"),
+                "evidence": it.get("evidence"), "location": it.get("location"),
+                "suggestion": it.get("suggestion")}
+               for i, it in enumerate(issues or []) if isinstance(it, dict)]
+    system = _segment_system("short_story_revise", "主笔 Agent（返工阶段）")
+    user = (
+        _story_brief(story)
+        + f"\n【设定卡】{safe_json_dumps(setting_card, ensure_ascii=False)[:1500]}"
+        + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2000]}"
+        + f"\n【本段】第{index + 1}段/共5段（{seg.get('name') or ''}），"
+          f"本段目标字数：{target}字（保持篇幅±15%）。"
+        + (f"\n【上一段结尾（衔接参考）】\n{prev_tail[-600:]}" if prev_tail else "")
+        + f"\n【本段当前正文】\n{segment_text}"
+        + f"\n【审稿意见（第{round_no}轮返工，共{len(compact)}条，"
+          "与本段相关者须逐条关闭；开篇钩子/前30%解锁/结尾反转/注水问题优先）】\n"
+        + safe_json_dumps(compact, ensure_ascii=False)[:6000]
+        + f"\n请输出修订后的第{index + 1}段完整正文（不要只给片段），"
+          "从第一句完整写起，不得从残句开始。")
+    content = await _call_plain_segment(
+        db, marker="short_story_revise", task_type="chapter_revise",
+        system=system, user=user, story_id=story["_id"], task_id=task_id,
+        target_words=target, temperature=0.85)
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="writer", status="success",
+                        input_summary=f"短故事第{round_no}轮返工第{index + 1}段",
+                        output={"word_count": count_cjk_words(content)},
+                        extra={"stage": "short_story_revise",
+                               "segment_index": index, "round": round_no})
+    return content
+
+
+# ---- 三路审查专用函数（角色/模型任务类型沿用现有，提示词加短故事标准） ----
+def _review_context(story: dict, outline: list[dict],
+                    setting_card: dict) -> str:
+    return (_story_brief(story)
+            + f"\n【设定卡】{safe_json_dumps(setting_card, ensure_ascii=False)[:1500]}"
+            + f"\n【五段式大纲】{safe_json_dumps(outline, ensure_ascii=False)[:2000]}")
+
+
+def _chunks(text: str, size: int = 16000) -> list[str]:
+    from .agents import _text_chunks
+    return _text_chunks(text, size)
+
+
+async def quality_review_short(db: Database, story: dict, outline: list[dict],
+                               setting_card: dict, text: str, *,
+                               task_id: str | None, round_no: int,
+                               version_number: int) -> dict:
+    system = (
+        "【任务:short_story_quality_review】你是 Novel Factory 的质量审查 Agent，"
+        "独立审稿番茄短故事，六维度评分并给出原文证据。只输出合法 JSON。\n"
+        "短故事标准：开篇300-500字核心困境/反转钩子（创作经验）、前30%最强解锁点、"
+        "五段式推进（困境钩子/矛盾升级/秘密揭露·重大选择/冲突爆发·核心反转/"
+        "情绪兑现·收束）、结尾反转/留白/回环、短句短段对白独立、无注水重复；"
+        "连续性硬伤（时间线/人物状态/与大纲设定矛盾）标 category=continuity、"
+        "severity 至少 major；逐字校对错别字标 category=typo 并给 original/"
+        "replacement；只有致命硬伤标 critical，普通 major/minor 不阻断达标稿。\n"
+        "输出 JSON：{\"scores\":{\"plot_advance\":0-100,\"character\":0-100,"
+        "\"language\":0-100,\"scene_detail\":0-100,\"readability\":0-100,"
+        "\"coherence\":0-100},\"issues\":[{\"type\":str,"
+        "\"category\":\"typo|continuity|other\","
+        "\"severity\":\"critical|major|minor\",\"evidence\":\"逐字引用原文\","
+        "\"location\":str,\"original\":str,\"replacement\":str,"
+        "\"suggestion\":str}],\"summary\":str}")
+    chunks = _chunks(text)
+    weighted = {k: 0.0 for k, _ in QUALITY_DIMS}
+    total_weight, all_issues, summaries, last_res = 0, [], [], {}
+    for idx, chunk in enumerate(chunks):
+        user = (_review_context(story, outline, setting_card)
+                + (f"\n【分片审查】全文分{len(chunks)}片，本片第{idx + 1}片，"
+                   "只审本片，不要因看不到其他片报缺失。" if len(chunks) > 1 else "")
+                + f"\n【待审短故事 v{version_number} 第{round_no}轮】"
+                  f"《{story.get('title')}》\n{chunk}\n请审查并严格输出 JSON。")
+        parsed = None
+        for _attempt in range(2):
+            res = await call_json(db, task_type="quality_review",
+                                  agent="quality_reviewer", system=system,
+                                  user=user, project_id=story["_id"],
+                                  task_id=task_id, temperature=0.2,
+                                  max_tokens=6000)
+            last_res = res
+            cand = res["parsed"] if isinstance(res["parsed"], dict) else {}
+            raw_scores = cand.get("scores")
+            valid = isinstance(raw_scores, dict) and all(
+                k in raw_scores and not isinstance(raw_scores[k], bool)
+                and isinstance(raw_scores[k], (int, float))
+                and 0 <= float(raw_scores[k]) <= 100
+                for k, _ in QUALITY_DIMS)
+            chunk_issues = None
+            if valid:
+                try:
+                    chunk_issues = checks.validate_review_issues(
+                        cand.get("issues"), field="issues")
+                except checks.ReviewValidationError:
+                    valid = False
+            if valid:
+                parsed = cand
+                parsed["_issues"] = checks.verify_evidence(chunk_issues, chunk)
+                break
+            user += ("\n上一次输出无效（scores/issues 畸形）。请重新输出完整 JSON："
+                     "scores 六维度0-100，severity 只能 critical/major/minor，"
+                     "evidence 逐字引用原文。")
+        if parsed is None:
+            raise LLMJsonError("短故事质量审查输出无效，拒绝猜测判定")
+        weight = max(1, len(chunk))
+        total_weight += weight
+        for k, _ in QUALITY_DIMS:
+            weighted[k] += float(parsed["scores"][k]) * weight
+        all_issues.extend(parsed.get("_issues") or [])
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    scores = {k: round(weighted[k] / total_weight, 1) for k, _ in QUALITY_DIMS}
+    total = round(sum(scores.values()) / len(QUALITY_DIMS), 1)
+    issues = checks.merge_issues(all_issues)
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="quality_reviewer", status="success",
+                        input_summary=f"短故事 v{version_number} 第{round_no}轮质量审查",
+                        output={"scores": scores, "total": total,
+                                "issues": issues}, llm=last_res)
+    return {"scores": scores, "llm_total": total, "issues": issues,
+            "summary": "；".join(summaries), "llm": last_res}
+
+
+async def originality_review_short(db: Database, story: dict,
+                                   outline: list[dict], setting_card: dict,
+                                   text: str, *, task_id: str | None,
+                                   round_no: int, version_number: int,
+                                   compare_docs: list[dict]) -> dict:
+    system = (
+        "【任务:short_story_originality_review】你是 Novel Factory 的原创性审查 "
+        "Agent，检查短故事与短故事库/长篇章节的重复、相似与过度借鉴。"
+        "只输出合法 JSON。检测不是绝对原创证明，不得声称绝对原创；"
+        "水字、抄袭、重复可能取消活动激励，须严格指出。\n"
+        "输出 JSON：{\"risk_level\":\"低|中|高\","
+        "\"similarities\":[{\"source\":str,\"evidence\":str,\"similarity\":str}],"
+        "\"issues\":[{\"type\":str,\"severity\":\"critical|major|minor\","
+        "\"evidence\":\"逐字引用原文\",\"suggestion\":str}],\"summary\":str}")
+    chunks = _chunks(text)
+    risks, similarities, all_issues, summaries, last_res = [], [], [], [], {}
+    for idx, chunk in enumerate(chunks):
+        user = (_review_context(story, outline, setting_card)
+                + (f"\n【分片审查】全文分{len(chunks)}片，本片第{idx + 1}片。"
+                   if len(chunks) > 1 else "")
+                + f"\n【待检短故事 v{version_number} 第{round_no}轮】\n{chunk}\n"
+                + "【系统相似度初筛（8-gram重合，含短故事库与长篇章节）】"
+                + safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]
+                + "\n请输出原创性审查 JSON。")
+        parsed = None
+        for _attempt in range(2):
+            res = await call_json(db, task_type="originality_review",
+                                  agent="originality_reviewer", system=system,
+                                  user=user, project_id=story["_id"],
+                                  task_id=task_id, temperature=0.2,
+                                  max_tokens=5000)
+            last_res = res
+            cand = res["parsed"] if isinstance(res["parsed"], dict) else {}
+            try:
+                if checks.strict_risk(cand.get("risk_level")) is None:
+                    raise checks.ReviewValidationError("risk_level 未知")
+                chunk_issues = checks.validate_review_issues(
+                    cand.get("issues"), field="issues")
+                if not isinstance(cand.get("similarities"), list) or \
+                        any(not isinstance(x, dict)
+                            for x in cand["similarities"]):
+                    raise checks.ReviewValidationError("similarities 畸形")
+            except checks.ReviewValidationError:
+                user += ("\n上一次输出结构无效。请重新输出：risk_level 只能低/中/高，"
+                         "issues/similarities 为数组，evidence 逐字引用原文。")
+                continue
+            parsed = cand
+            parsed["_issues"] = checks.verify_evidence(chunk_issues, chunk)
+            break
+        if parsed is None:
+            raise LLMJsonError("短故事原创性审查输出无效，拒绝猜测判定")
+        risks.append(checks.strict_risk(parsed.get("risk_level")))
+        similarities.extend(parsed["similarities"])
+        all_issues.extend(parsed.get("_issues") or [])
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    risk = max(risks, key=lambda r: {"无": 0, "低": 1, "未知": 2, "中": 3,
+                                     "高": 4}.get(r, 2)) if risks else "未知"
+    issues = checks.merge_issues(all_issues)
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="originality_reviewer", status="success",
+                        input_summary=f"短故事 v{version_number} 原创性审查",
+                        output={"risk_level": risk, "issues": issues},
+                        llm=last_res)
+    return {"risk_level": risk, "similarities": similarities,
+            "issues": issues, "summary": "；".join(summaries), "llm": last_res}
+
+
+async def compliance_review_short(db: Database, story: dict,
+                                  outline: list[dict], setting_card: dict,
+                                  text: str, *, task_id: str | None,
+                                  round_no: int, version_number: int,
+                                  prefilter_hits: list[dict]) -> dict:
+    system = (
+        "【任务:short_story_compliance_review】你是 Novel Factory 的合规审查 "
+        "Agent，独立执行且一票否决：法律法规、平台内容要求、未成年人保护、"
+        "版权与人物侵权。只输出合法 JSON。短故事特别避开校园暴力、过度灵异"
+        "恐怖、犯罪细节描写；存在 critical/major 违规必须 passed=false。\n"
+        "输出 JSON：{\"passed\":bool,\"risk_level\":\"无|低|中|高\","
+        "\"violations\":[{\"category\":str,"
+        "\"severity\":\"critical|major|minor\",\"evidence\":\"引用原文\","
+        "\"reason\":str,\"suggestion\":str}],\"summary\":str}")
+    chunks = _chunks(text)
+    risks, all_violations, summaries, last_res = [], [], [], {}
+    all_passed = True
+    for idx, chunk in enumerate(chunks):
+        user = (_review_context(story, outline, setting_card)
+                + (f"\n【分片审查】全文分{len(chunks)}片，本片第{idx + 1}片。"
+                   if len(chunks) > 1 else "")
+                + f"\n【待审短故事 v{version_number} 第{round_no}轮】\n{chunk}\n"
+                + (f"【系统初筛命中（须逐条核实，命中不等于违规）】"
+                   f"{safe_json_dumps(prefilter_hits, ensure_ascii=False)[:1500]}\n"
+                   if prefilter_hits else "")
+                + "请输出合规审查 JSON。")
+        parsed, passed = None, None
+        for _attempt in range(2):
+            res = await call_json(db, task_type="compliance_review",
+                                  agent="compliance_reviewer", system=system,
+                                  user=user, project_id=story["_id"],
+                                  task_id=task_id, temperature=0.1,
+                                  max_tokens=5000)
+            last_res = res
+            cand = res["parsed"] if isinstance(res["parsed"], dict) else {}
+            passed = checks.normalize_bool(cand.get("passed"))
+            try:
+                if checks.strict_risk(cand.get("risk_level")) is None:
+                    raise checks.ReviewValidationError("risk_level 未知")
+                chunk_v = checks.validate_review_issues(
+                    cand.get("violations"), field="violations")
+            except checks.ReviewValidationError:
+                passed, chunk_v = None, []
+            if passed is not None:
+                parsed = cand
+                parsed["_violations"] = checks.verify_evidence(chunk_v, chunk)
+                break
+            user += ("\n上一次输出无效。请重新输出：passed 必须是 true/false，"
+                     "risk_level 只能无/低/中/高，evidence 逐字引用原文。")
+        if parsed is None:
+            raise LLMJsonError("短故事合规审查输出无效，拒绝猜测通过与否")
+        risk = checks.strict_risk(parsed.get("risk_level"))
+        risks.append(risk)
+        violations = parsed.get("_violations") or []
+        all_violations.extend(violations)
+        if risk == "高" or any(v.get("severity") in ("critical", "major")
+                               for v in violations):
+            passed = False
+        all_passed = all_passed and bool(passed)
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    risk = max(risks, key=lambda r: {"无": 0, "低": 1, "未知": 2, "中": 3,
+                                     "高": 4}.get(r, 2)) if risks else "未知"
+    violations = checks.merge_issues(all_violations)
+    await log_agent_run(db, project_id=story["_id"], task_id=task_id,
+                        agent="compliance_reviewer", status="success",
+                        input_summary=f"短故事 v{version_number} 合规审查",
+                        output={"passed": all_passed, "risk_level": risk,
+                                "violations": violations}, llm=last_res)
+    return {"passed": all_passed, "risk_level": risk,
+            "violations": violations, "summary": "；".join(summaries),
+            "llm": last_res}
+
+
+# ==================== 生产管线 ====================
+async def mark_story_failed(db: Database, task: dict, reason: str) -> None:
+    """任务失败/取消/超时副作用：短故事置 failed（不触碰长篇章节）。
+    已 ready/eliminated 的故事不降级；active_task_id 不匹配时不覆盖。"""
+    story_id = (task.get("payload") or {}).get("story_id") or task.get("project_id")
+    if not story_id:
+        return
+    story = await db.col("short_stories").find_one({"_id": story_id})
+    if not story or story.get("status") in ("ready", "eliminated"):
+        return
+    if story.get("active_task_id") not in (None, task.get("_id")):
+        return
+    await db.col("short_stories").update_one(
+        {"_id": story_id, "status": {"$nin": ["ready", "eliminated"]}},
+        {"$set": {"status": "failed", "error": str(reason)[:500],
+                  "active_task_id": None,
+                  "progress": {"stage": "failed", "percent": 100,
+                               "error": str(reason)[:200]},
+                  "updated_at": now()}})
+
+
+def _generation_key(story: dict, outline: list[dict]) -> str:
+    raw = safe_json_dumps({"outline": outline,
+                           "target_words": story.get("target_words"),
+                           "premise": story.get("premise") or ""})
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+async def _add_short_version(db: Database, story_id: str, version_number: int,
+                             title: str, content: str, source: str,
+                             task_id: str | None,
+                             extra: dict | None = None) -> dict:
+    """落短故事版本（幂等）：同 story+version 已存在则复用已落版本。"""
+    existing = await db.col("short_story_versions").find_one(
+        {"story_id": story_id, "version_number": version_number})
+    if existing:
+        return existing
+    doc = {"_id": _det_id("sver_", story_id, version_number),
+           "story_id": story_id, "version_number": version_number,
+           "title": title, "content": content,
+           "word_count": count_cjk_words(content), "source": source,
+           "task_id": task_id, "created_at": now(),
+           "shingle_hashes": shingle_hashes(content)}
+    if extra:
+        doc.update(extra)
+    try:
+        await db.col("short_story_versions").insert_one(doc)
+    except DuplicateKeyError:
+        existing = await db.col("short_story_versions").find_one(
+            {"story_id": story_id, "version_number": version_number})
+        if existing:
+            return existing
+        raise
+    return doc
+
+
+async def _next_version_number(db: Database, story_id: str) -> int:
+    latest = await db.col("short_story_versions").find_one(
+        {"story_id": story_id}, sort=[("version_number", -1)])
+    return int((latest or {}).get("version_number") or 0) + 1
+
+
+async def _originality_for_short(db: Database, story: dict, text: str,
+                                 settings: dict) -> dict:
+    """原创性候选：短故事库内其他篇（shingle 索引）+ 长篇已归档章节。"""
+    current_hashes = shingle_hashes(text)
+    story_docs: list[dict] = []
+    if current_hashes:
+        pipeline = [
+            {"$match": {"_id": {"$ne": story["_id"]},
+                        "shingle_hashes": {"$in": current_hashes}}},
+            {"$project": {"title": 1,
+                          "overlap_count": {"$size": {"$setIntersection":
+                                                      ["$shingle_hashes",
+                                                       current_hashes]}},
+                          "hash_count": {"$size": {"$ifNull":
+                                                   ["$shingle_hashes", []]}}}}]
+        async for d in db.col("short_stories").aggregate(pipeline):
+            story_docs.append({
+                "chapter_id": d["_id"], "story_id": d["_id"],
+                "source_type": "short_story", "source_id": d["_id"],
+                "project_id": d["_id"], "chapter_number": None,
+                "title": d.get("title") or "",
+                "overlap_count": d.get("overlap_count", 0),
+                "hash_count": d.get("hash_count", 0)})
+        # 存量短故事无哈希时有限回退现算（不全量拉正文）
+        async for d in db.col("short_stories").find(
+                {"_id": {"$ne": story["_id"]}, "content": {"$ne": ""},
+                 "$or": [{"shingle_hashes": {"$exists": False}},
+                         {"shingle_hashes": []}, {"shingle_hashes": None}]},
+                {"title": 1, "content": 1}).limit(20):
+            story_docs.append({
+                "chapter_id": d["_id"], "story_id": d["_id"],
+                "source_type": "short_story", "source_id": d["_id"],
+                "project_id": d["_id"], "chapter_number": None,
+                "title": d.get("title") or "",
+                "shingle_hashes": shingle_hashes(d.get("content") or "")})
+    _own, chapter_docs = await _originality_candidates(
+        db, story["_id"], 0, current_hashes)
+    for d in chapter_docs:
+        d["source_type"] = "chapter"
+        d["source_id"] = d.get("chapter_id")
+    story_sim = checks.originality_similarity(text, story_docs, current_hashes)
+    chapter_sim = checks.originality_similarity(text, chapter_docs,
+                                                current_hashes)
+    issues: list[dict] = []
+    internal_thr = float(settings.get("originality_internal_threshold", 0.55))
+    cross_thr = float(settings.get("originality_cross_threshold", 0.55))
+    for s_ in story_sim["top"][:2]:
+        if s_["score"] >= internal_thr:
+            issues.append({"type": "短故事相似", "severity": "major",
+                           "evidence": f"与短故事《{s_['title']}》8-gram重合度 {s_['score']}",
+                           "evidence_verified": True, "source": "deterministic",
+                           "suggestion": "改写高度相似片段，避免重复/抄袭取消激励"})
+    for s_ in chapter_sim["top"][:2]:
+        if s_["score"] >= cross_thr:
+            issues.append({"type": "与长篇章节相似", "severity": "major",
+                           "evidence": f"与长篇第{s_['chapter_number']}章《{s_['title']}》8-gram重合度 {s_['score']}",
+                           "evidence_verified": True, "source": "deterministic",
+                           "suggestion": "核实是否为过度借鉴并改写"})
+    # 局部相似：对重合最高的候选取正文算滑窗峰值/最长重合
+    for docs, kind, col in ((story_docs, "短故事局部相似", "short_stories"),
+                            (chapter_docs, "与长篇章节局部相似", "chapters")):
+        for cand in sorted(docs, key=lambda d: -(d.get("overlap_count") or 0))[:3]:
+            if not cand.get("overlap_count"):
+                continue
+            other = await db.col(col).find_one(
+                {"_id": cand.get("source_id")}, {"content": 1, "title": 1})
+            if not other or not other.get("content"):
+                continue
+            loc = checks.local_similarity(text, other["content"])
+            if loc["longest_run"] >= 120 or loc["window_peak"] >= 0.8:
+                issues.append({
+                    "type": kind, "severity": "major",
+                    "evidence": (f"与《{other.get('title') or ''}》局部高度相似："
+                                 f"最长连续重合 {loc['longest_run']} 字，"
+                                 f"滑窗峰值 {loc['window_peak']}"),
+                    "location": "局部段落", "evidence_verified": True,
+                    "source": "deterministic",
+                    "suggestion": "改写局部照抄/高度相似段落"})
+    return {"story_similarity": story_sim, "chapter_similarity": chapter_sim,
+            "compare_docs": story_sim["top"] + chapter_sim["top"],
+            "issues": issues,
+            "max_score": max(story_sim["max_score"], chapter_sim["max_score"])}
+
+
+def _dedupe_det(issues: list[dict]) -> list[dict]:
+    out, seen = [], set()
+    for i in issues:
+        key = (i.get("type"), i.get("severity"),
+               str(i.get("evidence") or "")[:60])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(i)
+    return out
+
+
+async def produce_short_story(db: Database, task: dict) -> dict:
+    """短故事生产主流程：档位决策校验→大纲→分段生成→三路审查↔返工→
+    校对→ready+投稿包；投稿质量分低于投稿线且返工耗尽→eliminated。
+    每阶段持久化 checkpoint + story.progress，断点重入不重复生成
+    已完成段/版本。"""
+    settings = await db.get_settings()
+    task_id = task["_id"]
+    story_id = (task.get("payload") or {}).get("story_id") or task.get("project_id")
+    checkpoint: dict = dict(task.get("checkpoint") or {})
+    owner, token = task.get("locked_by"), task.get("execution_token")
+
+    def _expect() -> dict | None:
+        expect = {}
+        if owner:
+            expect["locked_by"] = owner
+        if token:
+            expect["execution_token"] = token
+        return expect or None
+
+    async def save(**fields):
+        await _save_checkpoint(db, task_id, checkpoint, locked_by=owner,
+                               execution_token=token, **fields)
+
+    async def check_point():
+        await _pause_if_requested(db, task_id, locked_by=owner,
+                                  execution_token=token)
+
+    async def set_story(**fields):
+        fields["updated_at"] = now()
+        await db.col("short_stories").update_one(
+            {"_id": story_id}, {"$set": fields})
+
+    async def transition(to_status: str, reason: str, **extra):
+        fresh = await _refresh_task(db, task_id)
+        ok = await db.transition_task(fresh, to_status, reason,
+                                      extra_set=extra or None,
+                                      expect=_expect())
+        if (owner or token) and not ok:
+            raise LeaseLost("任务租约已转移，旧执行体中止")
+        if to_status in ("APPROVED", "FAILED"):
+            await db.col("agent_tasks").update_one(
+                {"_id": task_id}, {"$set": {"finished_at": now()}})
+
+    story = await db.col("short_stories").find_one({"_id": story_id})
+    if not story:
+        raise ValueError("短故事不存在")
+    # 档位决策校验（先定档再策划）：目标档位/字数不一致直接失败留痕，
+    # 不带着错档位生成。默认档位在创建时已定为超短优先。
+    validate_target(story.get("target_tier") or "ultra_short",
+                    int(story.get("target_words") or 0))
+    # 陈旧重复任务守卫：故事已 ready 且完成时间不早于本任务创建，
+    # 说明本任务是重复入队，幂等跳过不重复生成版本。
+    if story.get("status") in ("ready", "eliminated") \
+            and not checkpoint.get("stage") \
+            and story.get("ready_at") and task.get("created_at") \
+            and story["ready_at"] >= task["created_at"]:
+        checkpoint["stage"] = "done"
+        await save(result={"story_id": story_id, "skipped": True,
+                           "status": story["status"]})
+        await transition("APPROVED", "短故事已完成，重复任务幂等跳过")
+        return {"skipped": True, "story_id": story_id,
+                "status": story["status"]}
+    if checkpoint.get("stage") == "done":
+        await transition("APPROVED", "检查点已完成，补齐任务终态")
+        return checkpoint.get("result") or {"done": True, "story_id": story_id}
+    if checkpoint.get("stage") in ("failed", "eliminated"):
+        # 人工重试：保留大纲/段落/最新稿，从审查或生成继续
+        checkpoint["stage"] = "review" if checkpoint.get("current_content") \
+            else "generating"
+        checkpoint["rework_count"] = 0
+        checkpoint["round"] = int(checkpoint.get("round") or 0)
+        await save()
+
+    max_rework = int(task.get("max_rework")
+                     or settings.get("max_rework_rounds", 3))
+    # 短故事投稿线90（short_story_pass_score），不用长篇85口径
+    pass_score = float(settings.get("short_story_pass_score",
+                                    SHORT_STORY_PASS_SCORE))
+    target_words = int(story["target_words"])
+    await set_story(active_task_id=task_id, error=None)
+
+    # ---------- 1. 五段式大纲 + 设定卡 ----------
+    outline = checkpoint.get("outline") or story.get("outline")
+    setting_card = checkpoint.get("setting_card") or story.get("setting_card")
+    if not outline:
+        await set_story(status="generating", stage="outline",
+                        progress={"stage": "outline", "percent": 10,
+                                  "segments_done": 0, "segments_total": 5})
+        checkpoint["stage"] = "outline"
+        await save()
+        await check_point()
+        raw = await outline_agent(db, story, task_id)
+        snap = story.get("topic_snapshot") or {}
+        outline, corrections = normalize_outline(
+            raw.get("outline") or raw.get("segments"), target_words,
+            premise=story.get("premise") or story.get("synopsis") or "",
+            core_conflict=(raw.get("setting_card") or {}).get("core_conflict")
+                          or snap.get("core_conflict") or "",
+            genre=story.get("genre") or "")
+        setting_card = normalize_setting_card(raw.get("setting_card"), story)
+        titles = []
+        for t in raw.get("title_candidates") or []:
+            t = str(t or "").strip()[:60]
+            if t and t not in titles:
+                titles.append(t)
+        checkpoint.update({"outline": outline, "setting_card": setting_card,
+                           "title_candidates": titles,
+                           "outline_corrections": corrections,
+                           "stage": "generating"})
+        story_updates = {"outline": outline, "setting_card": setting_card,
+                         "title_candidates": titles,
+                         "outline_corrections": corrections}
+        if raw.get("synopsis") and not story.get("synopsis"):
+            story_updates["synopsis"] = str(raw["synopsis"])[:500]
+        await set_story(**story_updates)
+        story = await db.col("short_stories").find_one({"_id": story_id})
+        await save()
+    else:
+        # 已归一化大纲直接复用（重复归一化会漂移段字数、使分段断点失效）；
+        # 仅当结构校验不合格时才重新归一化修正。
+        corrections = []
+        if validate_outline(outline, target_words):
+            outline, corrections = normalize_outline(
+                outline, target_words,
+                premise=story.get("premise") or "",
+                core_conflict=(setting_card or {}).get("core_conflict") or "",
+                genre=story.get("genre") or "")
+        setting_card = normalize_setting_card(setting_card, story)
+        checkpoint.update({"outline": outline, "setting_card": setting_card})
+        if story.get("outline") != outline:
+            await set_story(outline=outline, setting_card=setting_card,
+                            outline_corrections=corrections)
+    problems = validate_outline(outline, target_words)
+    if problems:
+        raise LLMError("五段式大纲校验未通过：" + "；".join(problems))
+
+    # ---------- 2. 分段生成正文 ----------
+    gen_key = _generation_key(story, outline)
+    segments: dict = {}
+    if checkpoint.get("generation_key") == gen_key:
+        segments = dict(checkpoint.get("segments") or {})
+    elif story.get("generation_key") == gen_key:
+        segments = dict(story.get("generation_segments") or {})
+    checkpoint["generation_key"] = gen_key
+    checkpoint["segments"] = segments
+    if checkpoint.get("stage") in (None, "outline", "generating") \
+            and not checkpoint.get("current_content"):
+        await set_story(status="generating", stage="generating")
+        prev_tail = ""
+        for i in range(5):
+            key = str(i)
+            if segments.get(key):
+                prev_tail = segments[key]
+                continue
+            await check_point()
+            await set_story(progress={
+                "stage": "generating",
+                "percent": 10 + int(40 * len(segments) / 5),
+                "segment_index": i, "segments_done": len(segments),
+                "segments_total": 5})
+            content = await segment_agent(db, story, outline, setting_card,
+                                          i, prev_tail, task_id)
+            segments[key] = content
+            prev_tail = content
+            checkpoint["segments"] = segments
+            checkpoint["stage"] = "generating"
+            await save()
+            await set_story(generation_segments=segments,
+                            generation_key=gen_key,
+                            progress={"stage": "generating",
+                                      "percent": 10 + int(40 * len(segments) / 5),
+                                      "segment_index": i,
+                                      "segments_done": len(segments),
+                                      "segments_total": 5})
+        text = "\n\n".join(normalize_paragraphs(segments[str(i)])
+                           for i in range(5))
+        ver_no = await _next_version_number(db, story_id)
+        ver = await _add_short_version(db, story_id, ver_no,
+                                       story.get("title") or "", text,
+                                       "draft", task_id)
+        if ver.get("content") != text:
+            ver_no = await _next_version_number(db, story_id)
+            ver = await _add_short_version(db, story_id, ver_no,
+                                           story.get("title") or "", text,
+                                           "draft", task_id)
+        checkpoint.update({"stage": "review", "current_content": ver["content"],
+                           "current_title": ver.get("title") or story.get("title"),
+                           "current_version_id": ver["_id"],
+                           "current_version_number": int(ver["version_number"]),
+                           "round": int(checkpoint.get("round") or 0),
+                           "rework_count": int(checkpoint.get("rework_count") or 0)})
+        await save()
+        await set_story(status="reviewing", stage="reviewing", content=ver["content"],
+                        actual_words=count_cjk_words(ver["content"]),
+                        current_version_id=ver["_id"],
+                        current_version_number=int(ver["version_number"]),
+                        version_count=int(ver["version_number"]),
+                        shingle_hashes=shingle_hashes(ver["content"]),
+                        progress={"stage": "reviewing", "percent": 55,
+                                  "segments_done": 5, "segments_total": 5})
+
+    # ---------- 3. 三路审查 ↔ 返工 ----------
+    while checkpoint.get("stage") in ("review", "revising"):
+        await check_point()
+        story = await db.col("short_stories").find_one({"_id": story_id})
+        if checkpoint.get("stage") == "revising":
+            rnd = int(checkpoint.get("rework_count") or 0) + 1
+            revision = checkpoint.get("revision") or {}
+            if revision.get("round") != rnd:
+                revision = {"round": rnd, "segments": {},
+                            "source_version_number":
+                                checkpoint.get("current_version_number")}
+                checkpoint["revision"] = revision
+            rev_segments = dict(revision.get("segments") or {})
+            source_parts = split_text_by_outline(
+                checkpoint.get("current_content") or "", outline)
+            await set_story(status="revising", stage="revising",
+                            progress={"stage": "revising", "percent": 60,
+                                      "round": rnd,
+                                      "rework_count": rnd - 1,
+                                      "segments_done": len(rev_segments),
+                                      "segments_total": 5})
+            fresh = await _refresh_task(db, task_id)
+            if fresh.get("status") != "REVISING":
+                await transition("REVISING", f"第{rnd}轮返工开始")
+            prev_tail = ""
+            for i in range(5):
+                key = str(i)
+                if rev_segments.get(key):
+                    prev_tail = rev_segments[key]
+                    continue
+                await check_point()
+                content = await revise_segment_agent(
+                    db, story, outline, setting_card, i, source_parts[i],
+                    checkpoint.get("pending_issues") or [], rnd,
+                    prev_tail, task_id)
+                rev_segments[key] = content
+                prev_tail = content
+                revision["segments"] = rev_segments
+                checkpoint["revision"] = revision
+                await save()
+                await set_story(progress={
+                    "stage": "revising", "percent": 60 + int(15 * len(rev_segments) / 5),
+                    "round": rnd, "segments_done": len(rev_segments),
+                    "segments_total": 5})
+            text = "\n\n".join(normalize_paragraphs(rev_segments[str(i)])
+                               for i in range(5))
+            ver_no = await _next_version_number(db, story_id)
+            ver = await _add_short_version(
+                db, story_id, ver_no, story.get("title") or "", text,
+                "revision", task_id, {"round": rnd})
+            if ver.get("content") != text:
+                ver_no = await _next_version_number(db, story_id)
+                ver = await _add_short_version(
+                    db, story_id, ver_no, story.get("title") or "", text,
+                    "revision", task_id, {"round": rnd})
+            checkpoint.update({
+                "stage": "review", "current_content": ver["content"],
+                "current_version_id": ver["_id"],
+                "current_version_number": int(ver["version_number"]),
+                "rework_count": rnd, "pending_issues": [], "revision": {}})
+            await save()
+            await set_story(status="reviewing", stage="reviewing", content=ver["content"],
+                            actual_words=count_cjk_words(ver["content"]),
+                            current_version_id=ver["_id"],
+                            current_version_number=int(ver["version_number"]),
+                            version_count=int(ver["version_number"]),
+                            shingle_hashes=shingle_hashes(ver["content"]))
+            await transition("RUNNING", f"第{rnd}轮返工完成，重新进入审查",
+                             rework_count=rnd)
+            continue
+
+        # 本轮审查（每轮重读设置）
+        settings = await db.get_settings()
+        if not task.get("max_rework_explicit"):
+            max_rework = int(settings.get("max_rework_rounds", 3))
+        # 短故事投稿线90（short_story_pass_score），不用长篇85口径
+        pass_score = float(settings.get("short_story_pass_score",
+                                        SHORT_STORY_PASS_SCORE))
+        text = checkpoint.get("current_content") or ""
+        ver_no = int(checkpoint.get("current_version_number") or 1)
+        round_no = int(checkpoint.get("round") or 0) + 1
+        await set_story(status="reviewing", stage="reviewing",
+                        progress={"stage": "reviewing", "percent": 55,
+                                  "round": round_no,
+                                  "rework_count": int(checkpoint.get("rework_count") or 0),
+                                  "segments_done": 5, "segments_total": 5})
+        fresh = await _refresh_task(db, task_id)
+        if fresh.get("status") != "REVIEWING":
+            await transition("REVIEWING", f"第{round_no}轮审查开始")
+        protected = [c["name"] for c in (setting_card or {}).get("characters", [])
+                     if c.get("name")]
+        heur = checks.quality_heuristics(
+            text, word_count_min=max(SIGNING_MIN_WORDS,
+                                     int(target_words * 0.90)),
+            word_count_max=target_words,
+            word_count_tolerance_ratio=float(
+                settings.get("word_count_tolerance_ratio") or 1.15),
+            protected_terms=protected)
+        short_issues = checks.short_story_checks(text, outline, target_words)
+        det_issues = _dedupe_det(heur["issues"] + short_issues)
+        for di in det_issues:
+            di.setdefault("evidence_verified", True)
+            di.setdefault("source", "deterministic")
+        orig = await _originality_for_short(db, story, text, settings)
+        for d in heur["duplicate_paragraphs"]:
+            orig["issues"].append({
+                "type": "短故事库重复", "severity": "major",
+                "evidence": d["evidence"], "evidence_verified": True,
+                "source": "deterministic",
+                "suggestion": "删除或改写重复段落（重复可能取消激励）"})
+        pre_hits = checks.compliance_prefilter(text)
+
+        q_res, o_res, c_res = await asyncio.gather(
+            quality_review_short(db, story, outline, setting_card, text,
+                                 task_id=task_id, round_no=round_no,
+                                 version_number=ver_no),
+            originality_review_short(db, story, outline, setting_card, text,
+                                     task_id=task_id, round_no=round_no,
+                                     version_number=ver_no,
+                                     compare_docs=orig["compare_docs"]),
+            compliance_review_short(db, story, outline, setting_card, text,
+                                    task_id=task_id, round_no=round_no,
+                                    version_number=ver_no,
+                                    prefilter_hits=pre_hits),
+            return_exceptions=True)
+        leg_errors = []
+        for name, res in (("质量审查", q_res), ("原创性审查", o_res),
+                          ("合规审查", c_res)):
+            if isinstance(res, Exception):
+                leg_errors.append(f"{name}失败：{res}")
+        if leg_errors:
+            # 确定性结果不丢：落一条 deterministic_only 审查记录后抛错重试
+            entry = {"task_id": task_id, "round": round_no,
+                     "version_number": ver_no, "source": "deterministic_only",
+                     "passed": False, "deterministic_issues": det_issues,
+                     "errors": leg_errors, "created_at": now()}
+            reviews = [r for r in (story.get("reviews") or [])
+                       if not (r.get("task_id") == task_id
+                               and r.get("round") == round_no
+                               and r.get("version_number") == ver_no)]
+            reviews.append(entry)
+            await set_story(reviews=reviews)
+            checkpoint["round"] = round_no
+            await save()
+            raise LLMError("；".join(leg_errors))
+
+        q, o, c = q_res, o_res, c_res
+        issues = checks.merge_issues(
+            det_issues, checks.verify_evidence(q["issues"], text))
+        q_eval = evaluate_quality(
+            scores=q["scores"], total=q["llm_total"], pass_score=pass_score,
+            issues=issues, det_issues=det_issues,
+            dimension_floor=float(settings.get("quality_dimension_floor", 50)
+                                  if settings.get("quality_dimension_floor")
+                                  is not None else 50))
+        q_passed = q_eval["passed"]
+        if q_passed:
+            issues = downgrade_passed_majors(issues, det_issues)
+        o_issues = checks.merge_issues(
+            orig["issues"], checks.verify_evidence(o["issues"], text))
+        o_passed = evaluate_originality(
+            risk_level=o.get("risk_level", "低"), issues=o_issues,
+            internal_max_score=orig["story_similarity"]["max_score"],
+            cross_max_score=orig["chapter_similarity"]["max_score"],
+            internal_threshold=float(
+                settings.get("originality_internal_threshold", 0.55)),
+            cross_threshold=float(
+                settings.get("originality_cross_threshold", 0.55)))["passed"]
+        violations = checks.merge_issues(
+            checks.verify_evidence(c["violations"], text), pre_hits)
+        # 防误杀：合规红线只认有证据 major/critical 或风险高；
+        # evidence_verified=false 的 major 与模型自报 passed=false
+        # 单独出现不淘汰（与长篇一票否决口径的差异在此明示）。
+        c_hard = checks.normalize_risk(c.get("risk_level")) == "高" \
+            or any(v.get("severity") in ("critical", "major")
+                   and v.get("evidence_verified") is not False
+                   for v in violations if v not in pre_hits)
+        c_passed = not c_hard
+        metrics = compute_quality_metrics(
+            text, outline, q["scores"], det_issues,
+            all_issues=issues, originality_issues=o_issues,
+            violations=violations, target_tier=story.get("target_tier"),
+            target_words=target_words, compliance_passed=c_passed,
+            originality_passed=o_passed, pass_score=pass_score)
+        submission_passed = metrics["passed_submission_line"]
+        checkpoint["round"] = round_no
+        crit_count = sum(1 for i in issues + o_issues + violations
+                         if i.get("severity") == "critical"
+                         and i.get("evidence_verified") is not False)
+        candidates = [x for x in checkpoint.get("review_candidates", [])
+                      if x.get("version_number") != ver_no]
+        candidates.append({
+            "version_number": ver_no,
+            "version_id": checkpoint.get("current_version_id"),
+            "title": story.get("title"), "total": q["llm_total"],
+            "scores": q["scores"], "critical_count": crit_count,
+            "continuity_major_count": q_eval["continuity_major_count"],
+            "quality_passed": q_passed, "originality_passed": o_passed,
+            "compliance_passed": c_passed,
+            "submission_passed": submission_passed,
+            "metrics": metrics,
+            "selection_score": round(metrics["score"]
+                                         - 5 * len(metrics["elimination_reasons"]), 1),
+            "issues": issues, "originality_issues": o_issues,
+            "violations": violations, "round": round_no})
+        checkpoint["review_candidates"] = candidates
+        review_entry = {
+            "task_id": task_id, "round": round_no, "version_number": ver_no,
+            "source": "llm+deterministic",
+            "passed": bool(q_passed and o_passed and c_passed
+                           and submission_passed),
+            "quality": {"scores": q["scores"], "total": q["llm_total"],
+                        "passed": q_passed, "issues": issues,
+                        "deterministic_issues": det_issues,
+                        "summary": q["summary"],
+                        "continuity_major_count":
+                            q_eval["continuity_major_count"]},
+            "originality": {"risk_level": o.get("risk_level"),
+                            "passed": o_passed, "issues": o_issues,
+                            "similarities": o.get("similarities", []),
+                            "story_similarity": orig["story_similarity"],
+                            "chapter_similarity": orig["chapter_similarity"],
+                            "summary": o["summary"]},
+            "compliance": {"passed": c_passed,
+                           "risk_level": c.get("risk_level"),
+                           "violations": violations, "summary": c["summary"]},
+            "metrics": metrics,
+            "submission_quality": metrics,
+            "created_at": now(),
+        }
+        reviews = [r for r in (story.get("reviews") or [])
+                   if not (r.get("task_id") == task_id
+                           and r.get("round") == round_no
+                           and r.get("version_number") == ver_no)]
+        reviews.append(review_entry)
+        await set_story(reviews=reviews, submission_quality=metrics)
+        await save()
+
+        all_passed = q_passed and o_passed and c_passed and submission_passed
+        auto_selected = None
+        if not all_passed:
+            rework_done = int(checkpoint.get("rework_count") or 0)
+            if rework_done < max_rework:
+                pending = issues + o_issues + violations
+                if not submission_passed:
+                    pending = pending + [{
+                        "type": "投稿质量", "category": "short_story",
+                        "severity": "major", "evidence_verified": True,
+                        "evidence": (f"投稿质量分 {metrics['score']} / "
+                                     f"严格审核总分 {metrics['review_total']}，"
+                                     f"投稿线 {pass_score}；"
+                                     + "；".join(r["label"] for r in
+                                                 metrics["elimination_reasons"])),
+                        "location": "全篇",
+                        "suggestion": "优先补开篇吸引力、冲突清晰度、反转合理性、"
+                                      "结局情绪兑现并删重复注水"}]
+                checkpoint.update({"stage": "revising",
+                                   "pending_issues": pending})
+                await save()
+                await transition(
+                    "REVISING",
+                    f"第{round_no}轮审查未通过（质量{q['llm_total']}，"
+                    f"投稿质量分{metrics['submission_score']}，原创{o_passed}，"
+                    f"合规{c_passed}），进入第{rework_done + 1}轮返工")
+                continue
+            # 返工耗尽：多指标自动选优；选优后仍低于投稿线→淘汰不凑数
+            best = select_best_candidate(candidates)
+            bver = await db.col("short_story_versions").find_one(
+                {"story_id": story_id,
+                 "version_number": best["version_number"]})
+            if bver:
+                text = bver.get("content") or text
+                checkpoint["current_version_id"] = bver["_id"]
+            ver_no = int(best["version_number"])
+            issues = best.get("issues") or issues
+            metrics = best.get("metrics") or metrics
+            risk_flags = []
+            if best.get("critical_count"):
+                risk_flags.append(f"含 {best['critical_count']} 条 critical 自动放行")
+            if best.get("continuity_major_count"):
+                risk_flags.append(
+                    f"含 {best['continuity_major_count']} 条连续性 major 自动放行")
+            if not best.get("compliance_passed"):
+                risk_flags.append("合规未通过自动放行，存在平台审核风险")
+            if not best.get("quality_passed"):
+                risk_flags.append(f"质量分 {best.get('total')} 未达标自动放行")
+            if not best.get("originality_passed"):
+                risk_flags.append("原创性未通过自动放行")
+            auto_selected = {
+                "version_number": ver_no, "total": best.get("total"),
+                "selection_score": best.get("selection_score"),
+                "metrics": metrics,
+                "critical_count": best.get("critical_count"),
+                "rework_rounds": rework_done, "risk_flags": risk_flags,
+                "reason": "返工上限多指标自动选优", "at": now()}
+            checkpoint.update({"auto_selected": auto_selected,
+                               "current_content": text,
+                               "current_version_number": ver_no})
+            if not metrics.get("passed_submission_line"):
+                # 淘汰：保留正文/版本/审查留痕，不进 ready 投稿包
+                checkpoint["stage"] = "eliminated"
+                result = {"story_id": story_id, "status": "eliminated",
+                          "version_number": ver_no,
+                          "submission_score": metrics.get("submission_score"),
+                          "auto_selected": auto_selected}
+                await save(result=result)
+                story_now = await db.col("short_stories").find_one(
+                    {"_id": story_id})
+                pkg = build_submission_package(
+                    {**story_now, "status": "eliminated",
+                     "submission_quality": metrics,
+                     "auto_selected": auto_selected,
+                     "risk_flags": risk_flags}, text)
+                await set_story(
+                    status="eliminated", stage="eliminated", content=text,
+                    elimination={
+                        "reasons": metrics.get("elimination_reasons") or [],
+                        "score": metrics.get("score"),
+                        "review_total": metrics.get("review_total"),
+                        "pass_score": pass_score,
+                        "dimension_floor": KEY_DIMENSION_FLOOR,
+                        "dimensions": metrics.get("dimensions"),
+                        "version_number": ver_no, "at": now(),
+                        "note": "返工耗尽仍未达投稿线90，淘汰/不建议投稿，"
+                                "不进投稿包ready"},
+                    actual_words=count_cjk_words(text),
+                    current_version_id=checkpoint.get("current_version_id"),
+                    current_version_number=ver_no, version_count=ver_no,
+                    shingle_hashes=shingle_hashes(text),
+                    auto_selected=auto_selected, risk_flags=risk_flags,
+                    submission_quality=metrics, submission_package=pkg,
+                    active_task_id=None, ready_at=now(),
+                    generation_segments={}, generation_key=None,
+                    progress={"stage": "eliminated", "percent": 100,
+                              "round": round_no,
+                              "submission_score":
+                                  metrics.get("submission_score")})
+                await db.log(
+                    "short_story",
+                    f"短故事《{story.get('title')}》投稿质量分 "
+                    f"{metrics.get('submission_score')} 低于投稿线 "
+                    f"{pass_score}，返工耗尽标记淘汰/不建议投稿",
+                    level="WARNING", project_id=story_id, task_id=task_id)
+                await transition(
+                    "APPROVED",
+                    f"返工耗尽多指标选优后投稿质量分"
+                    f"{metrics.get('submission_score')}仍低于投稿线，"
+                    "标记淘汰/不建议投稿")
+                return result
+            q_passed = o_passed = c_passed = submission_passed = True
+
+        # ---------- 4. 校对修正 → ready + 投稿包 ----------
+        await set_story(stage="proofreading",
+                        progress={"stage": "proofreading", "percent": 90,
+                                  "round": round_no})
+        typo_issues = [i for i in issues if checks.is_typo_issue(i)]
+        typo_applied, typo_unresolved = [], []
+        if typo_issues:
+            new_text, applied, skipped = checks.apply_typo_fixes(
+                text, typo_issues, protected_terms=protected)
+            if applied:
+                old_hard = {(i.get("type"), str(i.get("evidence"))[:60])
+                            for i in det_issues
+                            if i.get("severity") in ("critical", "major")}
+                new_heur = checks.quality_heuristics(
+                    new_text,
+                    word_count_min=max(SIGNING_MIN_WORDS,
+                                       int(target_words * 0.90)),
+                    word_count_max=target_words,
+                    protected_terms=protected)
+                new_short = checks.short_story_checks(
+                    new_text, outline, target_words)
+                new_hard = [i for i in new_heur["issues"] + new_short
+                            if i.get("severity") in ("critical", "major")
+                            and (i.get("type"),
+                                 str(i.get("evidence"))[:60]) not in old_hard]
+                old_hits = {(h.get("category"),
+                             str(h.get("evidence"))[:60]) for h in pre_hits}
+                new_hits = [h for h in checks.compliance_prefilter(new_text)
+                            if (h.get("category"),
+                                str(h.get("evidence"))[:60]) not in old_hits]
+                if new_hard or new_hits:
+                    typo_unresolved = skipped + [{
+                        "original": a["original"],
+                        "replacement": a["replacement"],
+                        "reason": "自动修正会引入新的确定性/合规问题，未自动修正"} 
+                        for a in applied]
+                else:
+                    new_ver_no = await _next_version_number(db, story_id)
+                    ver = await _add_short_version(
+                        db, story_id, new_ver_no, story.get("title") or "",
+                        new_text, "typo_correction", task_id,
+                        {"typo_corrections": applied,
+                         "typo_unresolved": skipped,
+                         "source_version": ver_no})
+                    if ver.get("content") == new_text:
+                        text = new_text
+                        ver_no = int(ver["version_number"])
+                        checkpoint["current_version_id"] = ver["_id"]
+                        typo_applied, typo_unresolved = applied, skipped
+                    else:
+                        typo_unresolved = skipped + [{
+                            "reason": "校对版本落库冲突，未自动修正，需人工校对"}]
+            else:
+                typo_unresolved = skipped
+        checkpoint.update({"stage": "done", "current_content": text,
+                           "current_version_number": ver_no,
+                           "typo_corrections": typo_applied,
+                           "typo_unresolved": typo_unresolved})
+        result = {"story_id": story_id, "status": "ready",
+                  "version_number": ver_no,
+                  "actual_words": count_cjk_words(text),
+                  "submission_score": metrics.get("submission_score"),
+                  "auto_selected": auto_selected}
+        await save(result=result)
+        story_now = await db.col("short_stories").find_one({"_id": story_id})
+        risk_flags = (auto_selected or {}).get("risk_flags") or []
+        pkg = build_submission_package(
+            {**story_now, "status": "ready",
+             "current_version_number": ver_no,
+             "submission_quality": metrics,
+             "auto_selected": auto_selected, "risk_flags": risk_flags,
+             "typo_unresolved": typo_unresolved}, text)
+        await set_story(
+            status="ready", stage="submission_package", content=text,
+            actual_words=count_cjk_words(text),
+            current_version_id=checkpoint.get("current_version_id"),
+            current_version_number=ver_no, version_count=ver_no,
+            shingle_hashes=shingle_hashes(text),
+            auto_selected=auto_selected, risk_flags=risk_flags,
+            submission_quality=metrics, submission_package=pkg,
+            typo_corrections=typo_applied, typo_unresolved=typo_unresolved,
+            active_task_id=None, ready_at=now(), error=None,
+            generation_segments={}, generation_key=None,
+            progress={"stage": "submission_package", "percent": 100,
+                      "round": round_no,
+                      "segments_done": 5, "segments_total": 5,
+                      "submission_score": metrics.get("submission_score")})
+        await db.log("short_story",
+                     f"短故事《{story.get('title')}》生成完成："
+                     f"{count_cjk_words(text)}字，投稿质量分"
+                     f"{metrics.get('submission_score')}",
+                     project_id=story_id, task_id=task_id)
+        await transition(
+            "APPROVED",
+            f"短故事生成完成并进入 ready（投稿质量分"
+            f"{metrics.get('submission_score')}）"
+            + ("；返工上限多指标自动选优" if auto_selected else ""))
+        return result
+    raise LLMError("短故事管线状态异常，未进入审查循环")

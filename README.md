@@ -2,7 +2,7 @@
 
 面向番茄小说平台的本地可部署 AI 小说生产系统：多项目隔离、多模型接入与主备切换、14 个专业 Agent 协作、10 维验收保障、20 个中文前端页面。后端 Python 3.12 + FastAPI + MongoDB，前端 Vue 3 + TypeScript + Vite + Element Plus + ECharts。
 
-> 当前版本已在 Windows 11 本机完成真实运行验证：前后端默认监听 `0.0.0.0`（后端 8010、前端 5173），可用本机局域网 IP 访问（启动脚本会打印实际地址；构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（31 个集合、83 个索引），不影响机器上其它已有数据库。
+> 当前版本已在 Windows 11 本机完成真实运行验证：前后端默认监听 `0.0.0.0`（后端 8010、前端 5173），可用本机局域网 IP 访问（启动脚本会打印实际地址；构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（33 个集合、91 个索引），不影响机器上其它已有数据库。
 
 ---
 
@@ -79,6 +79,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pip install
 - **移动端适配**：按视口宽度自动识别（≤768px 手机侧栏收为抽屉、769–1024px 平板图标栏、桌面布局不变），卡片单列、表格横向滚动、对话框不超屏，局域网手机浏览器可直接使用。
 - **20 个中文前端页面**：系统总览、项目列表、项目详情、市场研究、题材选题、故事圣经、人物、剧情、章节（正文/版本对比/审稿意见）、Agent、任务中心（暂停/恢复/重试/取消/自动刷新）、质量审查、原创性审查、合规审查、发布管理、运营分析、模型管理、成本管理、系统配置、日志中心。所有页面读取真实后端接口，支持分页/搜索/筛选，无数据时显示“未知/暂无数据”，不编造业务指标。
 - **主动市场研究（默认开启）**：首次启动预置起点人气榜、起点月票榜与两个番茄榜单第三方公开快照，worker 按 `market_auto_interval_hours`（默认 24 小时）周期采集启用来源，解析榜单元数据并按日快照去重/计算排名涨跌，自动更新趋势、生成市场报告并把选题候选写入选题池（标注市场研究来源与榜单依据，不自动采用）。市场页首屏显示上次/下次运行、来源健康、最新趋势与候选，可点「立即研究」；关注题材、间隔与开关可在市场页或系统配置修改，关闭 `market_auto_enabled` 即停周期研究。CSV 手工导入与单页采集降为次级补充入口。
+- **番茄短故事**：独立集合 `short_stories`/`short_story_versions` 与长篇数据隔离，全流程闭环（市场选题→档位决策默认超短→五段式大纲按题材比例→分段生成→严格审核→返工/多指标选优/淘汰→校对→投稿包含试读节点→人工投稿回填→数据复盘），每环 `stage` 可见、checkpoint 幂等恢复；**投稿线严格审核总分 ≥90 分**（`short_story_pass_score`，与长篇 85 分口径区分）且关键维度不低于 80、无 critical/连续性 major/合规红线才进投稿包 ready，低于 90 自动返工、耗尽标记淘汰不凑数；规则口径与用法见 `docs/08-番茄短故事规则与用法.md`（第三方来源，投稿前以官方为准）。
 - **运营分析**：仅使用用户合法导入的真实数据（CSV，支持中英文表头）与系统真实成本；未导入指标显示未知（null）；计算阅读/留存/收益/章节表现与项目投入产出（ROI），生成运营建议。
 
 ---
@@ -91,7 +92,8 @@ D:\NovelFactory
 │  ├─ app/
 │  │  ├─ main.py            FastAPI 入口、lifespan（worker + 定时备份）、静态托管 frontend/dist
 │  │  ├─ config.py          路径/环境变量/默认配置/14 个 Agent 角色
-│  │  ├─ db.py              MongoDB 访问层、31 集合、52 个业务索引、任务状态流转、备份
+│  │  ├─ db.py              MongoDB 访问层、33 集合、58 个业务索引、任务状态流转、备份
+│  │  ├─ short_story.py     番茄短故事：档位决策/五段大纲/分段生成/严格审核90分投稿线/淘汰/投稿包
 │  │  ├─ market_auto.py     主动市场研究：预置榜单、合规采集、快照解析、周期调度、报告与选题候选
 │  │  ├─ security.py        Fernet 密钥加密、掩码、日志脱敏
 │  │  ├─ llm.py             模型链解析、调用日志、重试/主备切换、预算、能力探测、健康检查
@@ -103,7 +105,7 @@ D:\NovelFactory
 │  │  ├─ export.py          项目完整导出（Markdown/JSON/manifest/zip）
 │  │  ├─ worker.py          任务 worker：租约/心跳/回收/原子领取/真并发任务池/任务超时/多种 handler
 │  │  ├─ netguard.py        出站地址校验：市场采集 SSRF 防护、模型 base_url 校验
-│  │  └─ routers/           projects, market, topics, story, chapters, tasks, publishing, operations, system
+│  │  └─ routers/           projects, market, topics, story, chapters, tasks, publishing, operations, system, short_stories
 │  ├─ scripts/              import_opencode_key.py（可选本地凭据导入）、real_model_e2e.py（真实模型端到端验证）
 │  ├─ tests/                mock_llm.py、conftest.py、helpers.py 及 test_*.py 回归测试（见下）
 │  └─ requirements.txt
@@ -132,6 +134,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pytest test
 - `tests/test_handoff.py`：交接清单回归（thinking_mode 三档与 400 去参重试、超时默认、质量收敛与单维度护栏、自动续写有界、失败用量估算、正文首句残缺）。
 - `tests/test_paragraphs.py` / `test_typos.py` / `test_wordcount_split.py`：段落规范化与复制格式、错别字校对修正、字数容忍带与自动拆章回归。
 - `tests/test_audit_fixes.py`：四路全面审计 34 项修复回归（截断续写、延迟模型超时切备用、取消落账、LLM typo 整管线、设置/模型校验参数化、labels 枚举完整性与 format.ts 镜像静态断言等）。
+- `tests/test_short_story.py`：番茄短故事回归（档位判定/默认超短/五段大纲与解锁点/开篇300字钩子检查/投稿线90分门禁含89分不进与关键维度下限/连续性major阻断/证据不足不淘汰/试读节点约束/多指标选优/全流程 ready 与投稿包/89分返工耗尽淘汰/字数不足阻断投稿/候选转入/与长篇数据隔离/checkpoint 断点恢复/同故事防重复）。
 - `tests/test_market_auto.py`：主动市场研究回归（预置来源种子/删除不复活、榜单解析、robots 禁止跳过、同日快照去重与排名涨跌、周期到期触发、立即研究全流程与候选不自动采用；HTTP 全 mock/本地模拟）。
 
 最近一次完整运行结果见 `docs/04-八阶段交付与验收测试报告.md`。
@@ -206,4 +209,5 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 - `docs/05-部署运维手册.md`
 - `docs/06-真实模型端到端验证报告.md`
 - `docs/07-遗留问题与交接说明.md`
+- `docs/08-番茄短故事规则与用法.md`
 - `docs/evidence/real_model_e2e.json`（真实模型端到端验证原始证据，不含密钥）

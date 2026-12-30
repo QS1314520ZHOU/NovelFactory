@@ -26,6 +26,7 @@ COLLECTIONS = [
     "publishing_jobs", "publishing_records", "performance_metrics", "model_configs",
     "model_usage", "system_settings", "system_logs", "task_logs", "ops_reports",
     "chapter_splits", "market_research_runs",
+    "short_stories", "short_story_versions",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -67,6 +68,7 @@ _SETTING_RANGES = {
     "worker_concurrency": (1, 16), "project_concurrency": (1, 8),
     "task_lease_seconds": (1, 7200), "task_timeout_seconds": (1, 7200),
     "max_rework_rounds": (0, 5), "quality_pass_score": (50, 100),
+    "short_story_pass_score": (50, 100),
     "quality_dimension_floor": (0, 100), "word_count_min": (100, 20000),
     "rework_word_count_min": (100, 20000), "word_count_max": (500, 30000),
     "max_llm_calls_per_task": (1, 500), "default_max_tokens": (256, 128000),
@@ -225,6 +227,18 @@ class Database:
         await idx("market_research_runs", [("started_at", DESCENDING)], name="ix_market_run_time")
         await idx("market_research_runs", [("active_key", ASCENDING)], unique=True, sparse=True,
                   name="uq_market_run_active")
+        # 番茄短故事：与长篇 projects/chapters 数据隔离，独立集合与索引
+        await idx("short_stories", [("status", ASCENDING), ("updated_at", DESCENDING)],
+                  name="ix_short_story_status")
+        await idx("short_stories", [("genre", ASCENDING), ("updated_at", DESCENDING)],
+                  name="ix_short_story_genre")
+        await idx("short_stories", [("submission_status", ASCENDING), ("updated_at", DESCENDING)],
+                  name="ix_short_story_submission")
+        await idx("short_stories", [("shingle_hashes", ASCENDING)], name="ix_short_story_shingle")
+        await idx("short_story_versions", [("story_id", ASCENDING), ("version_number", ASCENDING)],
+                  unique=True, name="uq_short_version_story_number")
+        await idx("short_story_versions", [("story_id", ASCENDING), ("created_at", DESCENDING)],
+                  name="ix_short_version_story_time")
 
     async def _settings_version(self) -> int | None:
         """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""

@@ -896,3 +896,140 @@ def reader_experience_checks(text: str, protagonist_names=None) -> list[dict]:
             "location": "全章",
             "suggestion": "开篇/推进/钩子/主角行动/注水多项不达标，请整体返工提升可读性"})
     return signals
+
+
+# ============ 番茄短故事确定性检查 ============
+# 信号词只作确定性初筛：命中不证明钩子/反转写得好，未命中提示返工补强；
+# 分级口径：开篇钩子与前30%解锁点缺失为 major（短故事完读/付费解锁的
+# 核心结构），结尾/对话占比/注水弱信号为 minor，重复与段长硬伤 major。
+_SHORT_HOOK_CONFLICT = re.compile(
+    r"离婚|辞职|背叛|出轨|陷害|逼|威胁|警告|质问|争吵|打|杀|死|逃|追|拦|"
+    r"破产|欠债|被赶|开除|退婚|悔婚|夺|抢|骗|瞒|藏|秘密|真相|危机|危险|"
+    r"出事|来人|敲门|脚步|突然|忽然|却|竟|没想到|原来|重生|穿越|觉醒|系统")
+_SHORT_UNLOCK = re.compile(
+    r"原来|竟然|没想到|真相|秘密|身份|解锁|觉醒|系统|重生|穿越|证据|录音|"
+    r"遗嘱|亲生|假的|不是[^。！？]{0,12}而是|反击|翻盘|底牌|马甲|掉马|"
+    r"离婚|辞职|决裂|摊牌|揭穿|发现|得知|认出|想起|恢复记忆|能力|空间|"
+    r"金手指|预知|读心|透视|签到|抽奖|面板|任务")
+_SHORT_ENDING = re.compile(
+    r"原来|竟然|没想到|最后|多年后|回头|门外|脚步|未完|……|—|[？?]|真相|"
+    r"不是[^。！？]{0,12}而是|那封信|照片|名字|笑了|轻声|低声|转身|"
+    r"新的人生|重新开始|再也没有|从此|余生|回环|当初|那一年|“[^”]{2,}”")
+
+
+def _short_issue(kind: str, severity: str, evidence: str, location: str,
+                 suggestion: str) -> dict:
+    return {"type": kind, "category": "short_story", "severity": severity,
+            "evidence": evidence[:120], "location": location,
+            "suggestion": suggestion, "evidence_verified": True,
+            "source": "deterministic"}
+
+
+def short_story_checks(text: str, outline: list[dict] | None = None,
+                       target_words: int = 0) -> list[dict]:
+    """短故事结构确定性检查：开篇钩子/前30%解锁点/结尾反转留白/注水/段长。
+
+    outline 为五段式大纲（每段含 target_words/unlock_point）；解锁点位置
+    按段目标字数累计占比判定，同时查正文前30%是否有转折信号词。
+    字数/重复段/错别字/首句完整性由 quality_heuristics 覆盖，调用方合并。
+    """
+    body = (text or "").strip()
+    issues: list[dict] = []
+    if not body:
+        return [_short_issue("内容完整性", "major", "正文为空", "全篇",
+                             "生成完整短故事正文后再审查")]
+    wc = count_cjk_words(body)
+    # --- 开篇 300 字钩子（严格投稿标准）：冲突/反转/疑问/危机/对白 ---
+    opening = body[:300]
+    hook_cats = 0
+    if _SHORT_HOOK_CONFLICT.search(opening):
+        hook_cats += 1
+    if re.search(r"[？?]", opening):
+        hook_cats += 1
+    if re.search(r"“[^”]{2,}”|「[^」]{2,}」", opening):
+        hook_cats += 1
+    if hook_cats == 0:
+        issues.append(_short_issue(
+            "开篇钩子", "major", opening[:80], "开篇300字",
+            "开篇300字内须抛出核心困境/冲突/反转并带对白或疑问（300-500字抛冲突为创作经验），"
+            "不要以背景铺陈、景物描写开场"))
+    elif hook_cats == 1:
+        issues.append(_short_issue(
+            "开篇钩子", "minor", opening[:80], "开篇300字",
+            "开篇钩子信号偏弱，建议叠加核心困境+反转/疑问+对白，"
+            "让读者在前500字知道主角面临什么、为什么必须看下去"))
+    # --- 前30%解锁点：大纲标注位置 + 正文转折信号 ---
+    segs = [s for s in (outline or []) if isinstance(s, dict)]
+    if segs:
+        total_target = sum(int(s.get("target_words") or 0) for s in segs) \
+            or target_words or wc
+        acc = 0
+        unlock_at = None
+        for s in segs:
+            seg_words = int(s.get("target_words") or 0)
+            if str(s.get("unlock_point") or "").strip() and unlock_at is None:
+                unlock_at = (acc + seg_words) / total_target if total_target else 1.0
+            acc += seg_words
+        if unlock_at is None:
+            issues.append(_short_issue(
+                "解锁点", "major", "五段式大纲未标注 unlock_point", "大纲",
+                "在大纲前30%（钩子/引入段）标注最强解锁点：身份/真相/能力/"
+                "关系反转等让读者愿意继续付费或完读的关键信息"))
+        elif unlock_at > 0.30 + 1e-9:
+            issues.append(_short_issue(
+                "解锁点", "major",
+                f"大纲首个解锁点落在约 {unlock_at:.0%} 处，晚于前30%",
+                "大纲",
+                "把最强解锁点提前到全文前30%以内，后段只做推进与爆发，"
+                "不要把核心反转全部压到结尾"))
+    front = body[:max(300, int(len(body) * 0.30))]
+    if wc >= 3000 and not _SHORT_UNLOCK.search(front):
+        issues.append(_short_issue(
+            "解锁点", "major", front[:80], "正文前30%",
+            "正文前30%未检出解锁/转折信号（真相、身份、能力、证据、"
+            "摊牌等），请把大纲解锁点写进正文并让主角处境发生实质变化"))
+    # --- 结尾反转/留白/回环 ---
+    ending = body[-800:]
+    if wc >= 3000 and not _SHORT_ENDING.search(ending):
+        issues.append(_short_issue(
+            "结尾反转", "major", ending[-80:], "结尾800字",
+            "结尾须有反转、留白或回环（呼应开篇意象/一句新信息改变"
+            "前文理解），不要平铺直叙收尾或只做总结"))
+    # --- 注水：填充套话密度、对话占比异常 ---
+    filler = sum(body.count(f) for f in _FILLER_MARKERS)
+    per_1k = filler / max(1.0, wc / 1000)
+    if per_1k >= 25:
+        issues.append(_short_issue(
+            "注水", "major", f"填充套话 {filler} 处（约 {per_1k:.1f}/千字）",
+            "全篇", "删减空洞抒情与重复心理描写，用事件、对白与信息变化推进；"
+                    "水字数、重复内容可能取消激励"))
+    elif per_1k >= 14:
+        issues.append(_short_issue(
+            "注水", "minor", f"填充套话 {filler} 处（约 {per_1k:.1f}/千字）",
+            "全篇", "填充性套话偏多，建议删减空洞抒情，短句短段推进"))
+    profile = language_profile(body)
+    if wc >= 6000 and profile["dialogue_count"] == 0:
+        issues.append(_short_issue(
+            "对话占比", "minor", "全篇没有人物对话", "全篇",
+            "短故事以对白推进冲突，对白独立成段；无对白易显梗概化"))
+    elif profile["dialogue_ratio"] > 0.65:
+        issues.append(_short_issue(
+            "对话占比", "minor",
+            f"对话占比约 {profile['dialogue_ratio']:.0%}，叙述与动作不足",
+            "全篇", "对白占比过高，补动作、场景与信息变化，避免通篇聊天凑字"))
+    elif wc >= 6000 and 0 < profile["dialogue_ratio"] < 0.02:
+        issues.append(_short_issue(
+            "对话占比", "minor",
+            f"对话占比约 {profile['dialogue_ratio']:.1%}，对白过少",
+            "全篇", "增加关键冲突对白并独立成段，提升短剧/漫剧改编的场景感"))
+    # --- 段长（与 quality_heuristics 同口径，调用方合并去重） ---
+    paras = split_paragraphs(body)
+    huge = [i + 1 for i, p in enumerate(paras) if len(p) > 800]
+    if huge or (wc >= 2000 and profile["avg_paragraph_len"] > 300):
+        ev = (f"第 {huge[:3]} 段单段超过 800 字" if huge else
+              f"平均段长 {profile['avg_paragraph_len']} 字、仅 {len(paras)} 段")
+        issues.append(_short_issue(
+            "章节结构", "major", ev, "段落结构",
+            "重新分段：短句短段、每段1-3句、通常不超过200字，"
+            "对白独立成段，段间空行分隔"))
+    return issues

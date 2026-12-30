@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
+from .. import short_story as short_story_mod
 from ..production import cancel_split_children, enqueue_task, validate_task_payload
 from ..utils import now, page_args, paged, serialize, status_cn
 
@@ -44,7 +45,13 @@ async def list_tasks(page: int = 1, page_size: int = 15, project_id: str = "", s
         item = serialize(t)
         if t.get("project_id"):
             p = await db.col("projects").find_one({"_id": t["project_id"]}, {"name": 1})
-            item["project_name"] = (p or {}).get("name", "")
+            if p:
+                item["project_name"] = p.get("name", "")
+            elif t.get("task_type") == "write_short_story":
+                st = await db.col("short_stories").find_one(
+                    {"_id": t["project_id"]}, {"title": 1})
+                item["project_name"] = (st or {}).get("title", "")
+                item["short_story_title"] = item["project_name"]
         items.append(item)
     status_counts = {}
     async for row in db.col("agent_tasks").aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
@@ -57,11 +64,18 @@ async def list_tasks(page: int = 1, page_size: int = 15, project_id: str = "", s
 
 @router.post("")
 async def create_task(payload: TaskCreate, db: Database = Depends(get_db)):
-    if payload.task_type not in ("write_chapter", "plan_novel", "publish_prepare"):
-        raise HTTPException(status_code=400, detail="任务类型仅支持章节生产、整本策划、发布包准备")
-    if payload.task_type in ("write_chapter", "plan_novel", "publish_prepare") and not payload.project_id:
-        raise HTTPException(status_code=400, detail="该任务类型需要指定项目")
-    if payload.project_id and not await db.col("projects").find_one({"_id": payload.project_id}):
+    if payload.task_type not in ("write_chapter", "plan_novel",
+                                 "publish_prepare", "write_short_story"):
+        raise HTTPException(status_code=400, detail="任务类型仅支持章节生产、整本策划、发布包准备、短故事生产")
+    if not payload.project_id:
+        raise HTTPException(status_code=400, detail="该任务类型需要指定项目/短故事")
+    if payload.task_type == "write_short_story":
+        story_id = (payload.payload or {}).get("story_id") or payload.project_id
+        if not await db.col("short_stories").find_one({"_id": story_id}):
+            raise HTTPException(status_code=404, detail="短故事不存在")
+        payload.project_id = story_id
+        payload.payload = {**(payload.payload or {}), "story_id": story_id}
+    elif not await db.col("projects").find_one({"_id": payload.project_id}):
         raise HTTPException(status_code=404, detail="项目不存在")
     try:
         clean_payload = validate_task_payload(payload.task_type, payload.payload)
@@ -193,6 +207,9 @@ async def cancel_task(task_id: str, db: Database = Depends(get_db)):
                                          "PUBLISHED", "QUARANTINED"]}},
                     {"$set": {"status": "FAILED", "publish_status": "blocked",
                               "updated_at": now()}})
+            elif t.get("task_type") == "write_short_story":
+                await short_story_mod.mark_story_failed(
+                    db, t, "任务被用户取消")
         if not done:
             # 刚被 worker 领取：改走标志位，检查点生效
             await db.col("agent_tasks").update_one(
