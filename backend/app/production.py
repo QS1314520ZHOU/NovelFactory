@@ -15,6 +15,7 @@ from .db import Database, DuplicateKeyError
 from .llm import LLMError
 from .checks import normalize_risk
 from .utils import chapter_heading, count_cjk_words, iso, new_id, normalize_paragraphs, now, shingle_hashes, task_type_cn, write_text_lf
+from .volumes import adjust_volumes_for_split, project_volumes
 
 logger = logging.getLogger("novelfactory.production")
 
@@ -745,7 +746,7 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                   "source_word_count": wc, "status": "in_progress", "reason": reason,
                   "new_chapter_id": new_chapter_id, "new_chapter_number": new_number,
                   "part1_words": point["part1_words"], "part2_words": point["part2_words"],
-                  "plans_shifted": False, "tasks_shifted": False, "target_incremented": False,
+                  "plans_shifted": False, "tasks_shifted": False, "target_incremented": False, "volumes_shifted": False,
                   "created_at": (record or {}).get("created_at") or now(), "updated_at": now()}
         await db.col("chapter_splits").update_one(
             {"_id": split_id}, {"$set": record}, upsert=True)
@@ -805,6 +806,19 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                 claim, {"$set": {"split_target_incremented_by": split_id,
                                  "updated_at": now()}})
         await _mark("target_incremented")
+    # 3b) 卷范围随章号顺延（后半留原卷，所在卷结束章+1、后续卷整体+1；
+    # 标记与写入同一 update 原子抢占，崩溃重入不重复顺延）
+    if not record.get("volumes_shifted"):
+        proj_now = await db.col("projects").find_one({"_id": project_id})
+        if proj_now and proj_now.get("volumes"):
+            adjusted = adjust_volumes_for_split(
+                project_volumes(proj_now), chapter_number)
+            await db.col("projects").update_one(
+                {"_id": project_id, "split_volumes_shifted_by": {"$ne": split_id}},
+                {"$set": {"volumes": adjusted,
+                          "split_volumes_shifted_by": split_id,
+                          "updated_at": now()}})
+        await _mark("volumes_shifted")
     # 4) 拆分计划（由拆分内容生成，不编造剧情：概要取后半开头，标记待策划细化）
     excerpt = point["part2"].replace("\n", " ")[:120]
     await db.col("chapter_plans").update_one(

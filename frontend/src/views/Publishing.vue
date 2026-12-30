@@ -84,6 +84,9 @@
                 <div class="text-muted">{{ row.project_name || row.project_id }}</div>
               </template>
             </el-table-column>
+            <el-table-column label="所属卷" width="170" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.volume_display_name || '未分卷' }}</template>
+            </el-table-column>
             <el-table-column label="状态" width="170">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
             </el-table-column>
@@ -145,19 +148,26 @@
             <el-descriptions-item label="创建时间">{{ fmtTime(jobDetail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="更新时间">{{ fmtTime(jobDetail.updated_at) }}</el-descriptions-item>
           </el-descriptions>
-          <div class="nf-card-title mt-12">章节发布记录</div>
-          <el-table :data="jobDetail.records || []" size="small" max-height="320">
-            <el-table-column label="章" width="70" prop="chapter_number" />
-            <el-table-column label="状态" width="160">
-              <template #default="{ row }"><StatusTag :value="row.status" /></template>
-            </el-table-column>
-            <el-table-column label="标题" min-width="180" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.title || '—' }}</template>
-            </el-table-column>
-            <el-table-column label="URL" min-width="180" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.url || '—' }}</template>
-            </el-table-column>
-          </el-table>
+          <div class="nf-card-title mt-12">章节发布记录（按卷分组）</div>
+          <template v-for="g in jobRecordGroups" :key="g.name">
+            <div class="nf-card-title mt-12">
+              <span>{{ g.name }}</span>
+              <el-button size="small" text type="primary" @click="copyVolumeName(g)">复制卷名</el-button>
+            </div>
+            <el-table :data="g.records" size="small" max-height="320">
+              <el-table-column label="章" width="70" prop="chapter_number" />
+              <el-table-column label="状态" width="160">
+                <template #default="{ row }"><StatusTag :value="row.status" /></template>
+              </el-table-column>
+              <el-table-column label="标题" min-width="180" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.title || row.chapter_title || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="URL" min-width="180" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.url || '—' }}</template>
+              </el-table-column>
+            </el-table>
+          </template>
+          <EmptyHint v-if="!jobRecordGroups.length" text="暂无发布记录" />
         </template>
       </div>
     </el-dialog>
@@ -175,7 +185,24 @@
               <JsonBlock :value="pkg.checks || {}" />
             </el-descriptions-item>
           </el-descriptions>
-          <div class="nf-card-title">发布清单</div>
+          <div class="nf-card-title">分卷（番茄后台按卷建卷）</div>
+          <el-table :data="pkg.manifest?.volumes || pkg.meta?.volumes || []" size="small">
+            <el-table-column label="卷" min-width="200">
+              <template #default="{ row }">{{ row.display_name || '未分卷' }}</template>
+            </el-table-column>
+            <el-table-column label="章范围" width="160">
+              <template #default="{ row }">{{ row.start_chapter ? `第${row.start_chapter}-${row.end_chapter || '…'}章` : '范围待补' }}</template>
+            </el-table-column>
+            <el-table-column label="本包章节" min-width="160">
+              <template #default="{ row }">{{ (row.chapter_numbers || []).join('、') || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="110">
+              <template #default="{ row }">
+                <el-button size="small" text type="primary" @click="copyVolumeName({ name: row.display_name, title: row.title, number: row.number })">复制卷名</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div class="nf-card-title mt-12">发布清单</div>
           <JsonBlock :value="pkg.manifest || {}" />
           <div class="nf-card-title mt-12">文件列表（{{ (pkg.files || []).length }}）</div>
           <el-table :data="pkg.files || []" size="small" max-height="220">
@@ -231,7 +258,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
 import { fmtTime, itemsOf, publishText } from '../format'
@@ -282,6 +309,30 @@ const markFailForm = reactive({ failure_reason: '' })
 
 const denyVisible = ref(false)
 const denyText = ref('')
+
+const jobRecordGroups = computed(() => {
+  const groups: any[] = []
+  for (const r of jobDetail.value?.records || []) {
+    const name = r.volume_display_name || '未分卷'
+    let g = groups.find((x) => x.name === name)
+    if (!g) {
+      g = { name, title: r.volume_title || '', number: r.volume_number, records: [] }
+      groups.push(g)
+    }
+    g.records.push(r)
+  }
+  return groups
+})
+
+async function copyVolumeName(g: any) {
+  const name = (g.title || '').trim() || (g.number ? `第${g.number}卷` : g.name || '')
+  try {
+    await navigator.clipboard.writeText(name)
+    ElMessage.success(`卷名「${name}」已复制，可粘贴到番茄后台建卷`)
+  } catch (e) {
+    ElMessage.error('复制失败：浏览器剪贴板不可用')
+  }
+}
 
 async function copyChapter(row: any) {
   if (!row.chapter_id) return

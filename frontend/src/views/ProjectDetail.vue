@@ -77,6 +77,44 @@
         </el-form>
       </div>
 
+      <div class="nf-card" style="margin-bottom: 16px">
+        <div class="nf-card-title">
+          <span>分卷管理（番茄后台按卷建卷、填卷名）</span>
+          <span>
+            <el-button size="small" :loading="volumeSyncing" @click="syncVolumes">从大纲同步分卷</el-button>
+            <el-button size="small" @click="addVolume">新增一卷</el-button>
+          </span>
+        </div>
+        <el-table :data="volumeRows" size="small">
+          <el-table-column label="卷号" width="100">
+            <template #default="{ row }"><el-input-number v-model="row.number" :min="1" :max="200" controls-position="right" style="width: 86px" /></template>
+          </el-table-column>
+          <el-table-column label="卷名（可空）" min-width="180">
+            <template #default="{ row }"><el-input v-model="row.title" maxlength="60" placeholder="如：外门账房" /></template>
+          </el-table-column>
+          <el-table-column label="起始章" width="120">
+            <template #default="{ row }"><el-input-number v-model="row.start_chapter" :min="1" controls-position="right" style="width: 104px" placeholder="待补" /></template>
+          </el-table-column>
+          <el-table-column label="结束章" width="120">
+            <template #default="{ row }"><el-input-number v-model="row.end_chapter" :min="1" controls-position="right" style="width: 104px" placeholder="未完" /></template>
+          </el-table-column>
+          <el-table-column label="简介" min-width="200">
+            <template #default="{ row }"><el-input v-model="row.summary" maxlength="500" placeholder="可选" /></template>
+          </el-table-column>
+          <el-table-column label="操作" width="170" fixed="right">
+            <template #default="{ row, $index }">
+              <el-button size="small" text type="primary" @click="copyVolumeName(row)">复制卷名</el-button>
+              <el-button size="small" text type="danger" :disabled="volumeRows.length <= 1" @click="volumeRows.splice($index, 1)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div class="text-muted" style="margin: 8px 0">
+          章范围不能重叠；结束章留空表示本卷未完（后面不能再有卷）。保存后章节自动按章号归卷；
+          人工保存过的分卷不会被大纲同步覆盖。{{ project?.volumes_manual ? '当前为人工分卷。' : '当前为默认/大纲分卷。' }}
+        </div>
+        <el-button type="primary" :loading="volumeSaving" @click="saveVolumes">保存分卷</el-button>
+      </div>
+
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">章节状态分布</div>
@@ -108,7 +146,7 @@
           </div>
           <el-table :data="overview.recent_chapters || []" size="small" @row-click="(r: any) => $router.push('/chapters')" style="cursor: pointer">
             <el-table-column label="章节" min-width="170" show-overflow-tooltip>
-              <template #default="{ row }">第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}</template>
+              <template #default="{ row }">{{ row.volume_display_name ? row.volume_display_name + ' · ' : '' }}第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}</template>
             </el-table-column>
             <el-table-column label="状态" width="140">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -239,6 +277,9 @@ const saving = ref(false)
 const editForm = reactive<any>({})
 
 const autoForm = reactive<any>({ auto_continue: false, auto_continue_max_chapters: 10 })
+const volumeRows = ref<any[]>([])
+const volumeSaving = ref(false)
+const volumeSyncing = ref(false)
 const autoSaving = ref(false)
 const produceVisible = ref(false)
 const producing = ref(false)
@@ -291,6 +332,7 @@ async function loadAll() {
       cost_limit: p?.cost_limit ?? 0,
       status: p?.status || '',
     })
+    volumeRows.value = (p?.volumes || []).map((v: any) => ({ ...v }))
     Object.assign(autoForm, {
       auto_continue: !!p?.auto_continue,
       auto_continue_max_chapters: p?.auto_continue_max_chapters ?? 10,
@@ -314,6 +356,62 @@ async function save() {
     /* 拦截器已提示 */
   } finally {
     saving.value = false
+  }
+}
+
+function addVolume() {
+  const last = volumeRows.value[volumeRows.value.length - 1]
+  volumeRows.value.push({
+    number: (last?.number || 0) + 1,
+    title: '',
+    start_chapter: last?.end_chapter ? last.end_chapter + 1 : null,
+    end_chapter: null,
+    summary: '',
+  })
+}
+
+async function copyVolumeName(row: any) {
+  const name = (row.title || '').trim() || `第${row.number}卷`
+  try {
+    await navigator.clipboard.writeText(name)
+    ElMessage.success(`卷名「${name}」已复制，可粘贴到番茄后台建卷`)
+  } catch (e) {
+    ElMessage.error('复制失败：浏览器剪贴板不可用')
+  }
+}
+
+async function saveVolumes() {
+  volumeSaving.value = true
+  try {
+    const res: any = await put(`/api/projects/${projectId.value}/volumes`, {
+      volumes: volumeRows.value.map((v: any) => ({
+        number: v.number,
+        title: v.title || '',
+        start_chapter: v.start_chapter ?? null,
+        end_chapter: v.end_chapter ?? null,
+        summary: v.summary || '',
+      })),
+    })
+    volumeRows.value = (res?.volumes || []).map((v: any) => ({ ...v }))
+    ElMessage.success('分卷已保存，章节已按章号归卷')
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示中文校验错误 */
+  } finally {
+    volumeSaving.value = false
+  }
+}
+
+async function syncVolumes() {
+  volumeSyncing.value = true
+  try {
+    const res: any = await post(`/api/projects/${projectId.value}/volumes/sync-from-plan`)
+    ElMessage.success(res?.reason || '分卷同步完成')
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    volumeSyncing.value = false
   }
 }
 

@@ -14,6 +14,7 @@ from ..deps import get_db, ok
 from ..publishing import (NO_AUTO_PUBLISH_NOTE, deny_auto_publish, mark_publish_failed, mark_published,
                           prepare_publish_job, zip_package)
 from ..utils import page_args, paged, serialize
+from ..volumes import chapter_volume_fields, project_volumes
 
 router = APIRouter(prefix="/publishing", tags=["publishing"])
 
@@ -68,7 +69,13 @@ async def get_job(job_id: str, db: Database = Depends(get_db)):
     if not j:
         raise HTTPException(status_code=404, detail="发布任务不存在")
     data = serialize(j)
-    data["records"] = [serialize(r) async for r in db.col("publishing_records").find({"job_id": job_id}).sort("chapter_number", 1)]
+    proj = await db.col("projects").find_one({"_id": j.get("project_id")}, {"volumes": 1})
+    vols = project_volumes(proj)
+    data["records"] = []
+    async for r in db.col("publishing_records").find({"job_id": job_id}).sort("chapter_number", 1):
+        item = serialize(r)
+        item.update(chapter_volume_fields(vols, r.get("chapter_number")))
+        data["records"].append(item)
     return ok(data)
 
 
@@ -124,8 +131,9 @@ async def list_records(page: int = 1, page_size: int = 15, project_id: str = "",
     items = []
     async for r in db.col("publishing_records").find(q).sort([("created_at", -1), ("chapter_number", 1)]).skip(skip).limit(limit):
         item = serialize(r)
-        p = await db.col("projects").find_one({"_id": r.get("project_id")}, {"name": 1})
+        p = await db.col("projects").find_one({"_id": r.get("project_id")}, {"name": 1, "volumes": 1})
         item["project_name"] = (p or {}).get("name", "")
+        item.update(chapter_volume_fields(project_volumes(p), r.get("chapter_number")))
         items.append(item)
     data = paged(items, total, page, page_size)
     data["status_counts"] = {}

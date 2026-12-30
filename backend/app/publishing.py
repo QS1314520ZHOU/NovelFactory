@@ -13,6 +13,7 @@ from . import checks, config
 from .agents import publishing_meta_agent
 from .db import Database, DuplicateKeyError
 from .utils import chapter_heading, count_cjk_words, format_publish_text, iso, new_id, normalize_paragraphs, now, parse_dt, safe_json_dumps, write_text_lf
+from .volumes import chapter_volume_fields, project_volumes, volume_display_name
 
 NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
                         "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
@@ -84,8 +85,9 @@ def _format_ok(content: str, word_count_min: int = 500) -> tuple[bool, list[str]
     return (not problems), problems
 
 
-def _package_fingerprint(chapters: list[dict]) -> str:
+def _package_fingerprint(chapters: list[dict], volumes: list[dict] | None = None) -> str:
     h = hashlib.sha256()
+    h.update(safe_json_dumps(volumes or []).encode())
     for c in sorted(chapters, key=lambda x: x.get("chapter_number") or 0):
         h.update(f"{c['_id']}|{c.get('version_count')}|{c.get('title')}|".encode())
         h.update((c.get("content") or "").encode())
@@ -141,7 +143,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
                     f"第{c['chapter_number']}章（{c.get('status')}）" for c in not_final))
     key = "job:" + ",".join(sorted(c["_id"] for c in chapters))
     existing = await db.col("publishing_jobs").find_one({"project_id": project_id, "idempotency_key": key})
-    fingerprint = _package_fingerprint(chapters)
+    fingerprint = _package_fingerprint(chapters, project_volumes(project))
     if existing and existing.get("package_path") and Path(existing["package_path"]).exists() \
             and existing.get("package_fingerprint") == fingerprint:
         # 半成品补齐：records 与章节状态（不降级已发布）
@@ -232,22 +234,47 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
                       format_publish_text(c.get("title", ""), c.get("content", ""), c["chapter_number"]))
         write_text_lf(pkg_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
                       f"# {chapter_heading(c['chapter_number'], c.get('title', ''))}\n\n{normalize_paragraphs(c.get('content', ''))}\n")
+        vf = chapter_volume_fields(project_volumes(project), c["chapter_number"])
         manifest_chapters.append({"chapter_id": c["_id"], "chapter_number": c["chapter_number"],
                                   "title": c.get("title"), "file": f"chapters/{fname}",
-                                  "word_count": c.get("word_count"), "version": c.get("version_count")})
+                                  "word_count": c.get("word_count"), "version": c.get("version_count"),
+                                  "volume_number": vf["volume_number"],
+                                  "volume_title": vf["volume_title"],
+                                  "volume_display_name": vf["volume_display_name"]})
+    volumes_summary = []
+    for v in project_volumes(project):
+        in_vol = [mc for mc in manifest_chapters if mc["volume_number"] == v["number"]]
+        volumes_summary.append({**v, "display_name": volume_display_name(v),
+                                "chapter_numbers": [mc["chapter_number"] for mc in in_vol]})
+    ungrouped = [mc["chapter_number"] for mc in manifest_chapters if not mc["volume_number"]]
+    if ungrouped:
+        volumes_summary.append({"number": None, "title": "", "start_chapter": None,
+                                "end_chapter": None, "summary": "",
+                                "display_name": "未分卷", "chapter_numbers": ungrouped})
     publish_meta = {"title": book_title, "description": book_desc, "tags": meta.get("tags", []),
+                    "volumes": volumes_summary,
                     "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
                     "note": NO_AUTO_PUBLISH_NOTE, "chapters": manifest_chapters,
                     "checks": checks_result, "generated_at": iso(now())}
     (pkg_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     info_md = [f"# 《{book_title}》发布包", "", f"- 题材：{project.get('genre', '')}", f"- 标签：{'、'.join(meta.get('tags', []))}",
                f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
-               f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表", ""]
-    for mc in manifest_chapters:
-        info_md.append(f"- {chapter_heading(mc['chapter_number'], mc['title'] or '')}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
+               f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表（按卷分组）", ""]
+    for vs in volumes_summary:
+        rng = ""
+        if vs.get("start_chapter"):
+            rng = f"（第{vs['start_chapter']}-{vs['end_chapter'] or '…'}章）"
+        info_md += [f"### {vs['display_name']}{rng}", ""]
+        if vs.get("title"):
+            info_md.append(f"- 卷名（番茄后台建卷填）：{vs['title']}")
+        for mc in [m for m in manifest_chapters
+                   if (m["volume_number"] or None) == (vs["number"] or None)]:
+            info_md.append(f"- {chapter_heading(mc['chapter_number'], mc['title'] or '')}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
+        info_md.append("")
     (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
-                "book_title": book_title, "created_at": iso(now()), "chapters": manifest_chapters,
+                "book_title": book_title, "created_at": iso(now()), "volumes": volumes_summary,
+                "chapters": manifest_chapters,
                 "checks": checks_result, "mode": "manual_export"}
     (pkg_dir / "manifest.json").write_text(safe_json_dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -11,14 +11,23 @@ from pydantic import BaseModel
 from ..db import Database
 from ..deps import get_db, ok
 from ..utils import format_publish_text, now, page_args, paged, serialize, split_paragraphs
+from ..volumes import chapter_volume_fields, project_volumes
 
 router = APIRouter(tags=["chapters"])
 
 
 # ---------------- 章节 ----------------
+async def _volumes_map(db: Database, project_ids) -> dict:
+    out = {}
+    for pid in {p for p in project_ids if p}:
+        proj = await db.col("projects").find_one({"_id": pid}, {"volumes": 1, "name": 1})
+        out[pid] = (project_volumes(proj), (proj or {}).get("name", ""))
+    return out
+
+
 @router.get("/chapters")
 async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = "", status: str = "",
-                        search: str = "", db: Database = Depends(get_db)):
+                        search: str = "", volume: int = 0, db: Database = Depends(get_db)):
     q: dict = {}
     if project_id:
         q["project_id"] = project_id
@@ -26,13 +35,38 @@ async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = ""
         q["status"] = status
     if search:
         q["$or"] = [{"title": {"$regex": re.escape(search), "$options": "i"}}, {"summary": {"$regex": re.escape(search), "$options": "i"}}]
-    total = await db.col("chapters").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = []
-    async for c in db.col("chapters").find(q, {"content": 0, "shingle_hashes": 0}).sort([("project_id", 1), ("chapter_number", 1)]).skip(skip).limit(limit):
-        item = serialize(c)
-        item["has_content"] = True
-        items.append(item)
+    if volume:
+        # 按卷筛选：归属按章号计算，取候选后过滤再分页
+        candidates = [c async for c in db.col("chapters").find(
+            q, {"content": 0, "shingle_hashes": 0}).sort([("project_id", 1), ("chapter_number", 1)])]
+        vmap = await _volumes_map(db, [c.get("project_id") for c in candidates])
+        matched = []
+        for c in candidates:
+            volumes, pname = vmap.get(c.get("project_id"), ([], ""))
+            fields = chapter_volume_fields(volumes, c.get("chapter_number"))
+            if fields["volume_number"] == volume:
+                item = serialize(c)
+                item.update(fields)
+                item["project_name"] = pname
+                item["has_content"] = True
+                matched.append(item)
+        total = len(matched)
+        items = matched[skip:skip + limit]
+    else:
+        total = await db.col("chapters").count_documents(q)
+        raw = [c async for c in db.col("chapters").find(
+            q, {"content": 0, "shingle_hashes": 0}).sort(
+            [("project_id", 1), ("chapter_number", 1)]).skip(skip).limit(limit)]
+        vmap = await _volumes_map(db, [c.get("project_id") for c in raw])
+        items = []
+        for c in raw:
+            volumes, pname = vmap.get(c.get("project_id"), ([], ""))
+            item = serialize(c)
+            item.update(chapter_volume_fields(volumes, c.get("chapter_number")))
+            item["project_name"] = pname
+            item["has_content"] = True
+            items.append(item)
     data = paged(items, total, page, page_size)
     data["facets"] = {"statuses": ["RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "FAILED", "QUARANTINED"]}
     return ok(data)
@@ -44,6 +78,9 @@ async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
     if not c:
         raise HTTPException(status_code=404, detail="章节不存在")
     data = serialize(c)
+    proj = await db.col("projects").find_one({"_id": c.get("project_id")}, {"volumes": 1, "name": 1})
+    data.update(chapter_volume_fields(project_volumes(proj), c.get("chapter_number")))
+    data["project_name"] = (proj or {}).get("name", "")
     # 段间空行的可粘贴文本（前端「复制正文」用，粘贴到番茄后台保留段落）
     data["publish_text"] = format_publish_text(c.get("title", ""), c.get("content", ""), c.get("chapter_number"))
     data["reviews"] = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]

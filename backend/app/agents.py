@@ -13,6 +13,7 @@ from .context import context_as_prompt
 from .db import Database
 from .llm import LLMJsonError, call_json, call_llm
 from .utils import count_cjk_words, new_id, now, parse_json_loose, safe_json_dumps
+from .volumes import default_volumes, sync_volumes_from_plan
 
 COMMON_RULES = (
     "你是中文网络小说生产系统 Novel Factory 的专业 Agent。必须只输出合法 JSON（不要 Markdown 代码围栏、不要额外解释）。"
@@ -145,7 +146,7 @@ async def adopt_topic(db: Database, candidate_id: str, project_id: str | None = 
                 "_id": project_id, "name": f"未命名作品-{new_id()[:6]}", "genre": cand.get("genre", ""),
                 "description": cand.get("premise", ""), "target_audience": cand.get("target_audience", ""),
                 "status": "planning", "total_outline": "", "style_guide": "", "target_chapters": 200,
-                "cost_limit": 0.0, "model_overrides": {}, "auto_continue": False,
+                "cost_limit": 0.0, "model_overrides": {}, "volumes": default_volumes(), "volumes_manual": False, "auto_continue": False,
                 "auto_continue_max_chapters": 10, "auto_continue_count": 0,
                 "auto_continue_stop_reason": None, "created_at": now(), "updated_at": now(),
             })
@@ -275,6 +276,11 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
                 "style_guide": plan.get("style_guide", ""), "unresolved_conflicts": [], "facts": [],
                 "version": 1, "created_at": now(), "updated_at": now()})
             bible = await db.col("story_bibles").find_one({"project_id": project_id})
+    # 大纲分卷同步成分卷管理（人工分卷不覆盖；失败不阻断策划）
+    try:
+        await sync_volumes_from_plan(db, project_id, plan.get("volume_plan"))
+    except Exception:
+        pass
     if not bible.get("world_background") and not bible.get("rules"):
         wb = await world_builder_agent(db, project, plan, task_id)
         await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {

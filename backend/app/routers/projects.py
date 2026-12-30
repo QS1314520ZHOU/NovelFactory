@@ -12,6 +12,7 @@ from ..db import Database
 from ..deps import get_db, ok
 from ..production import enqueue_task
 from ..utils import cost_match, new_id, now, page_args, paged, serialize
+from ..volumes import chapter_volume_fields, default_volumes, enrich_project, project_volumes, sync_volumes_from_plan, validate_volumes
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -49,6 +50,10 @@ class ProjectUpdate(BaseModel):
     status: str | None = None
     auto_continue: bool | None = None
     auto_continue_max_chapters: int | None = Field(default=None, ge=1, le=1000)
+
+
+class VolumesIn(BaseModel):
+    volumes: list[dict] = []
 
 
 class ProduceRequest(BaseModel):
@@ -95,7 +100,7 @@ async def list_projects(page: int = 1, page_size: int = 12, search: str = "", st
         active_tasks = await db.col("agent_tasks").count_documents({"project_id": p["_id"], "status": {"$in": ACTIVE_TASK_STATES}})
         cost_agg = await db.col("model_usage").aggregate([
             {"$match": cost_match({"project_id": p["_id"]})}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
-        item = serialize(p)
+        item = enrich_project(serialize(p))
         item["stats"] = {"chapters": ch_count, "archived_chapters": archived, "active_tasks": active_tasks,
                          "cost": round(cost_agg[0]["cost"], 6) if cost_agg else 0.0}
         items.append(item)
@@ -109,11 +114,12 @@ async def create_project(payload: ProjectCreate, db: Database = Depends(get_db))
     data = payload.model_dump()
     data["model_overrides"] = await _validate_model_overrides(db, data.get("model_overrides"))
     doc = {"_id": new_id("proj_"), **data, "status": "draft",
+           "volumes": default_volumes(), "volumes_manual": False,
            "auto_continue_count": 0, "auto_continue_stop_reason": None,
            "created_at": now(), "updated_at": now()}
     await db.col("projects").insert_one(doc)
     await db.log("project", f"创建小说项目《{payload.name}》", project_id=doc["_id"])
-    return ok(serialize(doc), "项目已创建")
+    return ok(enrich_project(serialize(doc)), "项目已创建")
 
 
 @router.get("/{project_id}")
@@ -121,7 +127,48 @@ async def get_project(project_id: str, db: Database = Depends(get_db)):
     p = await db.col("projects").find_one({"_id": project_id})
     if not p:
         raise HTTPException(status_code=404, detail="项目不存在")
-    return ok(serialize(p))
+    return ok(enrich_project(serialize(p)))
+
+
+@router.get("/{project_id}/volumes")
+async def get_volumes(project_id: str, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    data = enrich_project(serialize(p))
+    return ok({"volumes": data["volumes"], "volumes_manual": data["volumes_manual"]})
+
+
+@router.put("/{project_id}/volumes")
+async def update_volumes(project_id: str, payload: VolumesIn, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    try:
+        volumes = validate_volumes(payload.volumes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    manual = bool(payload.volumes)
+    res = await db.col("projects").update_one({"_id": project_id}, {"$set": {
+        "volumes": volumes, "volumes_manual": manual,
+        "volumes_source": "manual" if manual else "default", "updated_at": now()}})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    await db.log("project", f"更新分卷（{len(volumes)} 卷）", project_id=project_id)
+    data = enrich_project(serialize(await db.col("projects").find_one({"_id": project_id})))
+    return ok({"volumes": data["volumes"], "volumes_manual": data["volumes_manual"]},
+              "分卷已保存")
+
+
+@router.post("/{project_id}/volumes/sync-from-plan")
+async def sync_volumes(project_id: str, db: Database = Depends(get_db)):
+    try:
+        result = await sync_volumes_from_plan(db, project_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    result = dict(result)
+    result["volumes"] = enrich_project({"volumes": result["volumes"]})["volumes"]
+    return ok(result, result.get("reason") or "分卷同步完成")
 
 
 @router.put("/{project_id}")
@@ -149,7 +196,7 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
         res = await db.col("projects").update_one({"_id": project_id}, {"$set": updates})
         if res.matched_count == 0:
             raise HTTPException(status_code=404, detail="记录不存在")
-    return ok(serialize(await db.col("projects").find_one({"_id": project_id})), "项目已更新")
+    return ok(enrich_project(serialize(await db.col("projects").find_one({"_id": project_id}))), "项目已更新")
 
 
 @router.delete("/{project_id}")
@@ -185,8 +232,13 @@ async def project_overview(project_id: str, db: Database = Depends(get_db)):
     cost_agg = await db.col("model_usage").aggregate([
         {"$match": cost_match({"project_id": project_id})},
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
-    recent_chapters = [serialize(c) async for c in db.col("chapters").find(
-        {"project_id": project_id}, {"content": 0}).sort("chapter_number", -1).limit(5)]
+    _vols = project_volumes(p)
+    recent_chapters = []
+    async for c in db.col("chapters").find(
+            {"project_id": project_id}, {"content": 0}).sort("chapter_number", -1).limit(5):
+        item = serialize(c)
+        item.update(chapter_volume_fields(_vols, c.get("chapter_number")))
+        recent_chapters.append(item)
     recent_tasks = [serialize(t) async for t in db.col("agent_tasks").find(
         {"project_id": project_id}, {"checkpoint": 0}).sort("created_at", -1).limit(6)]
     # 质量均分口径：只计 LLM 审查（排除 deterministic_only 的 0 分记录），
@@ -196,7 +248,7 @@ async def project_overview(project_id: str, db: Database = Depends(get_db)):
                     "total": {"$gt": 0}}},
         {"$group": {"_id": None, "avg": {"$avg": "$total"}, "count": {"$sum": 1}}}]).to_list(1)
     return ok({
-        "project": serialize(p),
+        "project": enrich_project(serialize(p)),
         "chapter_status": ch_status,
         "chapter_count": sum(ch_status.values()),
         "total_words": (words_agg[0]["words"] if words_agg else 0),

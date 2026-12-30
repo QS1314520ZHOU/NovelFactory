@@ -12,8 +12,11 @@
     <div class="nf-card">
       <div class="toolbar">
         <el-input v-model="search" placeholder="搜索标题 / 摘要" clearable style="width: 220px" @keyup.enter="reload" />
-        <el-select v-model="projectId" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reload">
+        <el-select v-model="projectId" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="onProjectChange">
           <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+        </el-select>
+        <el-select v-model="volume" placeholder="分卷" clearable style="width: 200px" :disabled="!projectId" @change="reload">
+          <el-option v-for="v in volumeOptions" :key="v.number" :label="v.display_name || `第${v.number}卷`" :value="v.number" />
         </el-select>
         <el-select v-model="status" placeholder="状态" clearable style="width: 180px" @change="reload">
           <el-option v-for="s in statuses" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
@@ -26,7 +29,7 @@
         <el-table-column label="章节" min-width="220" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" @click="openChapter(row)">{{ row.title || `第${row.chapter_number}章` }}</el-link>
-            <div class="text-muted">第{{ row.chapter_number }}章 · {{ row.project_name || row.project_id }}</div>
+            <div class="text-muted">{{ row.volume_display_name || '未分卷' }} · 第{{ row.chapter_number }}章 · {{ row.project_name || row.project_id }}</div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="150">
@@ -62,6 +65,7 @@
             <el-tab-pane label="正文" name="content">
               <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
                 <el-descriptions-item label="状态"><StatusTag :value="detail.status" /></el-descriptions-item>
+                <el-descriptions-item label="所属卷">{{ detail.volume_display_name || '未分卷' }}</el-descriptions-item>
                 <el-descriptions-item label="字数">{{ fmtNum(detail.word_count) }}</el-descriptions-item>
                 <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="归档路径" :span="2">{{ detail.archive_path || '暂无数据' }}</el-descriptions-item>
@@ -241,6 +245,8 @@ const pageSize = ref(12)
 const search = ref('')
 const projectId = ref('')
 const status = ref('')
+const volume = ref<any>('')
+const volumeOptions = ref<any[]>([])
 const statuses = ref<string[]>([
   'RUNNING',
   'REVIEWING',
@@ -273,6 +279,25 @@ function reset() {
   search.value = ''
   projectId.value = ''
   status.value = ''
+  volume.value = ''
+  volumeOptions.value = []
+  reload()
+}
+
+async function loadVolumeOptions() {
+  volumeOptions.value = []
+  if (!projectId.value) return
+  try {
+    const res: any = await get(`/api/projects/${projectId.value}/volumes`)
+    volumeOptions.value = res?.volumes || []
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+function onProjectChange() {
+  volume.value = ''
+  loadVolumeOptions()
   reload()
 }
 
@@ -285,6 +310,7 @@ async function load() {
       search: search.value,
       project_id: projectId.value,
       status: status.value,
+      volume: volume.value || 0,
     })
     items.value = itemsOf(data)
     total.value = data?.total ?? items.value.length
@@ -363,6 +389,7 @@ function severityClass(s: string): string {
 onMounted(() => {
   store.loadProjects()
   projectId.value = store.currentProjectId
+  loadVolumeOptions()
   load()
 })
 </script>

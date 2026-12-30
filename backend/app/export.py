@@ -8,6 +8,7 @@ from pathlib import Path
 from . import config
 from .db import Database
 from .utils import iso, new_id, normalize_paragraphs, now, safe_json_dumps, serialize, write_text_lf
+from .volumes import chapter_volume_fields, enrich_project, project_volumes, volume_display_name
 
 
 async def export_project(db: Database, project_id: str) -> dict:
@@ -47,7 +48,9 @@ async def export_project(db: Database, project_id: str) -> dict:
     def dump(path: Path, data) -> None:
         path.write_text(safe_json_dumps(serialize(data), ensure_ascii=False, indent=2), encoding="utf-8")
 
-    dump(out_dir / "project.json", project)
+    volumes = project_volumes(project)
+    dump(out_dir / "project.json", enrich_project(dict(project)))
+    dump(out_dir / "volumes.json", volumes)
     dump(out_dir / "story_bible" / "story_bible.json", bible)
     dump(out_dir / "story_bible" / "characters.json", characters)
     dump(out_dir / "story_bible" / "character_relations.json", relations)
@@ -73,6 +76,9 @@ async def export_project(db: Database, project_id: str) -> dict:
                      project.get("core_conflict") or "", "", "## 开篇卖点", "", project.get("opening_hook") or "", "",
                      "## 总体大纲", "", project.get("total_outline") or "", "", "## 分卷/阶段", ""]
     plan = bible.get("plan") or {}
+    for v in volumes:
+        rng = f"第{v['start_chapter']}-{v['end_chapter'] or '…'}章" if v.get("start_chapter") else "范围待补"
+        outline_lines.append(f"- **{volume_display_name(v)}**（{rng}）：{v.get('summary', '')}")
     for st in (plan.get("main_arc") or {}).get("stages", []) or []:
         outline_lines.append(f"- **{st.get('name', '')}**（{st.get('chapters', '')}）：{st.get('summary', '')}")
     for sa in plan.get("sub_arcs", []) or []:
@@ -108,11 +114,20 @@ async def export_project(db: Database, project_id: str) -> dict:
         ch_lines.append(f"- {r.get('from_name')} → {r.get('to_name')}：{r.get('relation', '')}（{r.get('description', '')}）")
     (out_dir / "story_bible" / "characters.md").write_text("\n".join(ch_lines) + "\n", encoding="utf-8")
 
+    book_lines = [f"# 《{project.get('name')}》", ""]
+    current_volume = object()
     for c in chapters:
         n = int(c.get("chapter_number", 0))
+        vf = chapter_volume_fields(volumes, n)
+        if vf["volume_number"] != current_volume:
+            current_volume = vf["volume_number"]
+            book_lines += [f"## {vf['volume_display_name']}", ""]
+        book_lines += [f"### 第{n}章 {c.get('title', '')}", "",
+                       normalize_paragraphs(c.get("content", "")), ""]
         write_text_lf(out_dir / "chapters" / f"chapter_{n:04d}.md",
-                      f"# 第{n}章 {c.get('title', '')}\n\n> 状态：{c.get('status')} | 字数：{c.get('word_count')} | 版本：v{c.get('version_count')}\n\n"
+                      f"# 第{n}章 {c.get('title', '')}\n\n> {vf['volume_display_name']} | 状态：{c.get('status')} | 字数：{c.get('word_count')} | 版本：v{c.get('version_count')}\n\n"
                       f"{normalize_paragraphs(c.get('content', ''))}\n")
+    write_text_lf(out_dir / "book.md", "\n".join(book_lines))
 
     manifest = {
         "project_id": project_id, "project_name": project.get("name"), "exported_at": iso(now()),
@@ -121,7 +136,9 @@ async def export_project(db: Database, project_id: str) -> dict:
                    "story_memories": len(memories), "foreshadows": len(foreshadows), "story_events": len(events),
                    "reviews": len(reviews), "originality_checks": len(originality), "compliance_checks": len(compliance),
                    "publishing_jobs": len(jobs), "publishing_records": len(records)},
+        "volumes": [{**v, "display_name": volume_display_name(v)} for v in volumes],
         "chapters": [{"chapter_number": c.get("chapter_number"), "title": c.get("title"), "status": c.get("status"),
+                      **chapter_volume_fields(volumes, c.get("chapter_number")),
                       "word_count": c.get("word_count"), "version_count": c.get("version_count"),
                       "has_content": bool(c.get("content")), "summary": bool(c.get("summary")),
                       "archive_path": c.get("archive_path")} for c in chapters],
