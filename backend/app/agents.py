@@ -13,6 +13,7 @@ from .checks import (ReviewValidationError, merge_issues, normalize_bool,
                      validate_review_issues, verify_evidence)
 from .context import context_as_prompt
 from .db import Database
+from .attribution import attribution_from_result, merge_attributions
 from .llm import LLMJsonError, call_json, call_llm
 from .utils import count_cjk_words, new_id, now, parse_json_loose, safe_json_dumps
 from .volumes import default_volumes, sync_volumes_from_plan
@@ -27,6 +28,15 @@ def S(task: str, role: str, schema: str, extra: str = "") -> str:
     return f"【任务:{task}】{COMMON_RULES}\n你的角色：{role}。\n{extra}\n输出 JSON 结构：\n{schema}"
 
 
+def _attach(parsed, res, agent, task_type, stage=None):
+    """把实际模型归属挂到解析结果（_model_attribution，落内容前由调用方弹出
+    存元数据字段，绝不进正文/大纲内容本身）。"""
+    if isinstance(parsed, dict):
+        parsed["_model_attribution"] = attribution_from_result(
+            res, agent=agent, task_type=task_type, stage=stage)
+    return parsed
+
+
 async def log_agent_run(db: Database, *, project_id: str | None, task_id: str | None, agent: str,
                         status: str, input_summary: str, output: Any = None, llm: dict | None = None,
                         error: str | None = None, extra: dict | None = None) -> str:
@@ -39,6 +49,9 @@ async def log_agent_run(db: Database, *, project_id: str | None, task_id: str | 
         "completion_tokens": ((llm or {}).get("usage") or {}).get("completion_tokens", 0),
         "cost": (llm or {}).get("cost", 0.0), "fallback_from": (llm or {}).get("fallback_from"),
         "latency_ms": (llm or {}).get("latency_ms"), "created_at": now(),
+        "model_attribution": attribution_from_result(
+            llm or {}, agent=agent,
+            stage=(extra or {}).get("stage")) if llm else None,
     }
     if extra:
         doc.update(extra)
@@ -66,7 +79,7 @@ async def market_report_agent(db: Database, *, entries: list[dict], task_id: str
                           user=user, project_id=project_id, task_id=task_id, temperature=0.4, max_tokens=3000)
     await log_agent_run(db, project_id=project_id, task_id=task_id, agent="market_researcher", status="success",
                         input_summary=f"基于{len(entries)}条市场数据生成报告", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "market_researcher", "market_report")
 
 
 # ============ 选题 ============
@@ -128,6 +141,8 @@ async def topic_agent(db: Database, *, project_id: str | None, market_report: di
             "source": source, "market_report_id": market_report_id,
             "evidence": evidence or {},
             "status": "candidate", "created_at": now(), "updated_at": now(),
+            "model_attribution": attribution_from_result(
+                res, agent="topic_selector", task_type="topic_selection"),
         }
         scored.append(item)
     scored.sort(key=lambda x: x["total_score"], reverse=True)
@@ -198,7 +213,7 @@ async def chief_editor_agent(db: Database, project: dict, task_id: str | None = 
                           project_id=project["_id"], task_id=task_id, temperature=0.8, max_tokens=4000)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="chief_editor", status="success",
                         input_summary=f"为《{project.get('name')}》设计总体方案", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "chief_editor", "plan_novel")
 
 
 async def world_builder_agent(db: Database, project: dict, plan: dict, task_id: str | None = None) -> dict:
@@ -216,7 +231,7 @@ async def world_builder_agent(db: Database, project: dict, plan: dict, task_id: 
                           project_id=project["_id"], task_id=task_id, temperature=0.8, max_tokens=3500)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="world_builder", status="success",
                         input_summary="构建世界观与规则体系", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "world_builder", "world_building")
 
 
 async def character_agent(db: Database, project: dict, plan: dict, bible: dict, task_id: str | None = None) -> dict:
@@ -232,7 +247,7 @@ async def character_agent(db: Database, project: dict, plan: dict, bible: dict, 
                           project_id=project["_id"], task_id=task_id, temperature=0.85, max_tokens=4000)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="character_designer", status="success",
                         input_summary="创建人物档案与人物关系", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "character_designer", "characters")
 
 
 async def plot_agent(db: Database, project: dict, plan: dict, bible: dict, characters: list[dict],
@@ -257,7 +272,7 @@ async def plot_agent(db: Database, project: dict, plan: dict, bible: dict, chara
                           project_id=project["_id"], task_id=task_id, temperature=0.85, max_tokens=5000)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="plot_planner", status="success",
                         input_summary=f"生成第{start_chapter}章起的{count}章计划", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "plot_planner", "plot_plan")
 
 
 async def plan_novel(db: Database, project_id: str, *, task_id: str | None = None,
@@ -272,17 +287,20 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     plan = (bible or {}).get("plan") or {}
     if not plan:
         plan = await chief_editor_agent(db, project, task_id)
+        plan_attribution = plan.pop("_model_attribution", None)
         await db.col("projects").update_one({"_id": project_id}, {"$set": {
             "total_outline": plan.get("total_outline", ""), "style_guide": plan.get("style_guide", ""),
             "core_conflict": plan.get("core_conflict", ""), "core_positioning": plan.get("core_positioning", ""),
             "opening_hook": plan.get("opening_hook", ""),
             "target_chapters": int(plan.get("target_chapters") or project.get("target_chapters") or 200),
+            "plan_attribution": plan_attribution,
             "updated_at": now()}})
         if bible:
-            await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {"plan": plan, "updated_at": now()}})
+            await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {"plan": plan, "plan_attribution": plan_attribution, "updated_at": now()}})
         else:
             await db.col("story_bibles").insert_one({
-                "_id": new_id("bible_"), "project_id": project_id, "plan": plan, "world_background": "",
+                "_id": new_id("bible_"), "project_id": project_id, "plan": plan,
+                "plan_attribution": plan_attribution, "world_background": "",
                 "power_system": "", "rules": [], "locations": [], "organizations": [], "history": [],
                 "style_guide": plan.get("style_guide", ""), "unresolved_conflicts": [], "facts": [],
                 "version": 1, "created_at": now(), "updated_at": now()})
@@ -294,10 +312,12 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
         pass
     if not bible.get("world_background") and not bible.get("rules"):
         wb = await world_builder_agent(db, project, plan, task_id)
+        wb_attribution = wb.pop("_model_attribution", None)
         await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {
             **{k: wb.get(k) for k in ("world_background", "power_system", "rules", "locations", "organizations",
                                       "history", "style_guide", "unresolved_conflicts")},
-            "society": wb.get("society", ""), "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
+            "society": wb.get("society", ""), "bible_attribution": wb_attribution,
+            "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
         bible = await db.col("story_bibles").find_one({"project_id": project_id})
     chars = [c async for c in db.col("characters").find({"project_id": project_id})]
     # 人物规划先落 bible.planned_characters 再逐个插入：重名去重、单条冲突跳过；
@@ -305,9 +325,12 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     planned = (bible or {}).get("planned_characters") or None
     if planned is None and not chars:
         planned = await character_agent(db, project, plan, bible, task_id)
+        planned_attribution = planned.pop("_model_attribution", None)
         await db.col("story_bibles").update_one(
             {"project_id": project_id},
-            {"$set": {"planned_characters": planned, "updated_at": now()}})
+            {"$set": {"planned_characters": planned,
+                      "characters_attribution": planned_attribution,
+                      "updated_at": now()}})
     if planned:
         existing_names = {c.get("name") for c in chars}
         seen_names: set[str] = set()
@@ -335,6 +358,8 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
                     "current_state": {"location": st.get("location", ""), "condition": st.get("condition", "正常"),
                                       "goal": st.get("goal", c.get("motivation", "")), "knowledge": [], "summary": ""},
                     "first_chapter": 1, "last_updated_chapter": 0, "version": 1,
+                    "model_attribution": (planned.get("_model_attribution")
+                                          or (bible or {}).get("characters_attribution")),
                     "created_at": now(), "updated_at": now()})
                 existing_names.add(name)
             except DuplicateKeyError:
@@ -375,6 +400,7 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     if need:
         pp = await plot_agent(db, project, plan, bible, chars, arcs, existing, start_chapter=need[0], count=len(need),
                               task_id=task_id)
+        pp_attribution = pp.pop("_model_attribution", None) if isinstance(pp, dict) else None
         saved = 0
         for p in (pp.get("plans") or [])[:len(need)]:
             try:
@@ -389,6 +415,7 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
                           "summary": p.get("summary", ""), "scenes": p.get("scenes", []),
                           "key_events": p.get("key_events", []), "character_focus": p.get("character_focus", []),
                           "foreshadow_actions": p.get("foreshadow_actions", []), "ending_hook": p.get("ending_hook", ""),
+                          "model_attribution": pp_attribution,
                           "updated_at": now()},
                  "$setOnInsert": {"_id": new_id("plan_"), "project_id": project_id, "chapter_number": cn,
                                   "status": "planned", "created_at": now()}}, upsert=True)
@@ -412,7 +439,7 @@ async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
                         input_summary=f"第{ctx['chapter_number']}章场景计划", output=res["parsed"], llm=res,
                         extra={"stage": "scene_plan"})
-    return res["parsed"]
+    return _attach(res["parsed"], res, "writer", "scene_plan")
 
 
 def _writer_rules(word_min: int, word_max: int) -> str:
@@ -504,10 +531,12 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
     """
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     title, content, res = fallback_title, "", {}
+    calls: list[dict] = []
     for attempt in range(2):
         res = await call_llm(db, task_type=task_type, agent="writer", messages=messages,
                              project_id=ctx["project_id"], task_id=task_id,
                              temperature=temperature, max_tokens=8192)
+        calls.append(res)
         try:
             title, content = parse_plain_chapter(res["content"], fallback_title)
         except ValueError:
@@ -544,6 +573,7 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
                                  messages=cont_messages, project_id=ctx["project_id"],
                                  task_id=task_id, temperature=temperature,
                                  max_tokens=min(8192, max(1024, remaining * 2)))
+            calls.append(res)
             _t, more = parse_plain_chapter(res["content"], title, allow_title=False)
         except Exception:
             break  # 续写失败保留已有草稿，交审查判定字数/完整性
@@ -551,6 +581,8 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
         if not more:
             break
         content = content.rstrip() + "\n\n" + more
+    if calls:
+        res = {**res, "_calls": calls}
     return title, content, res
 
 
@@ -572,7 +604,9 @@ async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str |
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
                         input_summary=f"第{ctx['chapter_number']}章正文草稿", output={"title": title,
                         "word_count": count_cjk_words(content)}, llm=res, extra={"stage": "draft"})
-    return {"title": title, "content": content, "llm": res}
+    return {"title": title, "content": content, "llm": res,
+            "model_attribution": attribution_from_result(
+                res, agent="writer", task_type="chapter_draft", stage="draft")}
 
 
 async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict], round_no: int,
@@ -637,7 +671,10 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
                                        if polish else f"第{ctx['chapter_number']}章第{round_no}轮返工"),
                         output={"title": title, "word_count": count_cjk_words(content), "changes": []},
                         llm=res, extra={"stage": "polish" if polish else "revision", "round": round_no})
-    return {"title": title, "content": content, "changes": [], "llm": res}
+    return {"title": title, "content": content, "changes": [], "llm": res,
+            "model_attribution": attribution_from_result(
+                res, agent="writer", task_type="chapter_revise",
+                stage="polish" if polish else "revision")}
 
 
 QUALITY_DIMS = [("plot_advance", "情节推进"), ("character", "人物表现"), ("language", "语言自然度"),
@@ -722,6 +759,7 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
     all_issues: list[dict] = []
     summaries: list[str] = []
     last_res: dict = {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (context_as_prompt(ctx) + _chunk_note(idx, len(chunks))
                 + f"\n【待审章节】《{title}》\n{chunk}\n"
@@ -752,6 +790,7 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
                     valid = False
             if valid:
                 parsed = candidate
+                ok_calls.append(res)
                 parsed["_validated_issues"] = verify_evidence(chunk_issues, chunk)
                 break
             user = user + ("\n上一次输出无效（scores 缺失/非数值/越界，或 issues 畸形/"
@@ -781,7 +820,12 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
                         output={"scores": scores, "total": total, "issues": issues, "coverage": coverage},
                         llm=last_res)
     return {"scores": scores, "llm_total": total, "issues": issues,
-            "summary": "；".join(summaries), "coverage": coverage, "llm": last_res}
+            "summary": "；".join(summaries), "coverage": coverage, "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="quality_reviewer",
+                                         task_type="quality_review")
+                 for c in ok_calls],
+                agent="quality_reviewer", task_type="quality_review")}
 
 
 async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
@@ -797,6 +841,7 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
     all_issues: list[dict] = []
     summaries: list[str] = []
     last_res: dict = {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (context_as_prompt(ctx, profile="slim") + _chunk_note(idx, len(chunks))
                 + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{chunk}\n"
@@ -826,6 +871,7 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
                                "evidence 必须逐字引用原文。")
                 continue
             parsed = candidate
+            ok_calls.append(res)
             break
         if parsed is None:
             raise LLMJsonError("原创性审查输出结构无效（risk/issues 畸形），拒绝猜测判定")
@@ -841,7 +887,12 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 原创性审查",
                         output={"risk_level": risk, "issues": issues, "coverage": coverage}, llm=last_res)
     return {"risk_level": risk, "similarities": similarities,
-            "issues": issues, "summary": "；".join(summaries), "coverage": coverage, "llm": last_res}
+            "issues": issues, "summary": "；".join(summaries), "coverage": coverage, "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="originality_reviewer",
+                                         task_type="originality_review")
+                 for c in ok_calls],
+                agent="originality_reviewer", task_type="originality_review")}
 
 
 async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
@@ -859,6 +910,7 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
     summaries: list[str] = []
     all_passed = True
     last_res: dict = {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (context_as_prompt(ctx, profile="slim") + _chunk_note(idx, len(chunks))
                 + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{chunk}\n"
@@ -885,6 +937,7 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
                 chunk_violations = []
             if passed is not None:
                 parsed = candidate
+                ok_calls.append(res)
                 parsed["_validated_violations"] = verify_evidence(
                     chunk_violations, chunk)
                 break
@@ -913,7 +966,12 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
                                 "coverage": coverage}, llm=last_res)
     return {"passed": all_passed, "risk_level": risk,
             "violations": violations, "summary": "；".join(summaries),
-            "coverage": coverage, "llm": last_res}
+            "coverage": coverage, "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="compliance_reviewer",
+                                         task_type="compliance_review")
+                 for c in ok_calls],
+                agent="compliance_reviewer", task_type="compliance_review")}
 
 
 # ============ 记忆管理 ============
@@ -1033,6 +1091,7 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
     chunks = _text_chunks(text, 9000)
     parts: list[dict] = []
     last_res: dict = {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (context_as_prompt(ctx) + _chunk_note(idx, len(chunks))
                 + f"\n【已定稿章节】《{title}》\n{chunk}\n"
@@ -1044,6 +1103,7 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
             last_res = res
             try:
                 validated = validate_memory(res["parsed"])
+                ok_calls.append(res)
                 break
             except ValueError as e:
                 user = user + (f"\n上一次输出结构无效（{e}）。请严格按给定 JSON 结构重新输出，"
@@ -1054,6 +1114,10 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
         parts.append(validated)
     merged = _merge_memory(parts)
     merged["coverage"] = _coverage(text, chunks, 9000)
+    merged["_model_attribution"] = merge_attributions(
+        [attribution_from_result(c, agent="memory_manager",
+                                 task_type="memory_extract") for c in ok_calls],
+        agent="memory_manager", task_type="memory_extract")
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="memory_manager", status="success",
                         input_summary=f"第{ctx['chapter_number']}章记忆提取", output=merged, llm=last_res)
     return merged
@@ -1071,7 +1135,7 @@ async def publishing_meta_agent(db: Database, project: dict, chapters: list[dict
                           project_id=project["_id"], task_id=task_id, temperature=0.6, max_tokens=1500)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="publishing_manager", status="success",
                         input_summary="生成发布元数据", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "publishing_manager", "publishing_meta")
 
 
 # ============ 运营分析 ============
@@ -1087,4 +1151,4 @@ async def ops_analyst_agent(db: Database, project: dict, metrics: list[dict], co
                           project_id=project["_id"], task_id=task_id, temperature=0.3, max_tokens=2500)
     await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="ops_analyst", status="success",
                         input_summary="基于真实数据分析并给出建议", output=res["parsed"], llm=res)
-    return res["parsed"]
+    return _attach(res["parsed"], res, "ops_analyst", "ops_analysis")

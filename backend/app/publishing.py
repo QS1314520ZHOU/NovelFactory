@@ -322,7 +322,9 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
         volumes_summary.append({"number": None, "title": "", "start_chapter": None,
                                 "end_chapter": None, "summary": "",
                                 "display_name": "未分卷", "chapter_numbers": ungrouped})
+    meta_attribution = meta.pop("_model_attribution", None)
     publish_meta = {"title": book_title, "description": book_desc, "tags": meta.get("tags", []),
+                    "meta_attribution": meta_attribution,
                     "volumes": volumes_summary,
                     "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
                     "note": NO_AUTO_PUBLISH_NOTE, "chapters": manifest_chapters,
@@ -349,6 +351,7 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
         info_md.append("")
     (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
+                "meta_attribution": meta_attribution,
                 "book_title": book_title, "created_at": iso(now()), "volumes": volumes_summary,
                 "chapters": manifest_chapters,
                 "checks": checks_result, "mode": "manual_export"}

@@ -6,6 +6,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..attribution import attribution_from_usage, model_summary
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
 from .. import short_story as short_story_mod
@@ -96,8 +97,20 @@ async def get_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=404, detail="任务不存在")
     data = serialize(t)
     data["logs"] = [serialize(l) async for l in db.col("task_logs").find({"task_id": task_id}).sort("created_at", 1)]
-    data["runs"] = [serialize(r) async for r in db.col("agent_runs").find({"task_id": task_id}).sort("created_at", 1)]
-    data["llm_calls"] = [serialize(u) async for u in db.col("model_usage").find({"task_id": task_id}).sort("created_at", 1)]
+    runs = [r async for r in db.col("agent_runs").find({"task_id": task_id}).sort("created_at", 1)]
+    for r in runs:
+        if not (r.get("model_attribution") or {}).get("model_name") and r.get("model_name"):
+            r["model_attribution"] = attribution_from_usage(
+                {**r, "call_id": r.get("call_id")}, agent=r.get("agent") or "")
+    data["runs"] = serialize(runs)
+    calls = [u async for u in db.col("model_usage").find({"task_id": task_id}).sort("created_at", 1)]
+    for u in calls:
+        u["model_attribution"] = attribution_from_usage(u)
+        u["provider_label"] = u["model_attribution"]["provider_label"]
+        u["fallback_used"] = u["model_attribution"]["fallback_used"]
+    data["llm_calls"] = serialize(calls)
+    data["model_summary"] = serialize(await model_summary(db, task_id=task_id))
+    data["model_composition"] = data["model_summary"]
     return ok(data)
 
 

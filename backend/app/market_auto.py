@@ -705,6 +705,7 @@ async def _create_report(db: Database, entries: list[dict], *,
         focus_keywords=focus_keywords)
     doc = {
         "_id": new_id("mrep_"),
+        "model_attribution": report.pop("_model_attribution", None),
         "title": report.get("title") or "自动市场研究报告",
         "period": report.get("period", ""),
         "summary": report.get("summary", ""),

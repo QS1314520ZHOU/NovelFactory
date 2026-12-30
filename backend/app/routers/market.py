@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..agents import market_report_agent
+from ..attribution import ensure_attribution
 from ..db import Database, DuplicateKeyError
 from ..market_auto import (MarketFetchError, ensure_preset_sources,
                            fetch_public_html, market_auto_status,
@@ -385,7 +386,12 @@ async def market_analysis(db: Database = Depends(get_db)):
 async def list_reports(page: int = 1, page_size: int = 10, db: Database = Depends(get_db)):
     total = await db.col("market_reports").count_documents({})
     skip, limit = page_args(page, page_size)
-    items = [serialize(r) async for r in db.col("market_reports").find({}).sort("created_at", -1).skip(skip).limit(limit)]
+    items = []
+    async for r in db.col("market_reports").find({}).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(r)
+        item["model_attribution"] = serialize(await ensure_attribution(
+            db, r, agent="market_researcher", task_type="market_report"))
+        items.append(item)
     return ok(paged(items, total, page, page_size))
 
 
@@ -401,6 +407,7 @@ async def generate_report(payload: ReportIn, db: Database = Depends(get_db)):
         raise HTTPException(status_code=502, detail=f"市场报告生成失败：{str(e)[:200]}")
     doc = {
         "_id": new_id("mrep_"), "title": payload.title or report.get("title") or "市场研究报告",
+        "model_attribution": report.pop("_model_attribution", None),
         "period": report.get("period", ""), "summary": report.get("summary", ""),
         "hot_genres": report.get("hot_genres", []), "reader_preferences": report.get("reader_preferences", []),
         "competition_analysis": report.get("competition_analysis", {}),
@@ -422,7 +429,10 @@ async def get_report(report_id: str, db: Database = Depends(get_db)):
     r = await db.col("market_reports").find_one({"_id": report_id})
     if not r:
         raise HTTPException(status_code=404, detail="报告不存在")
-    return ok(serialize(r))
+    item = serialize(r)
+    item["model_attribution"] = serialize(await ensure_attribution(
+        db, r, agent="market_researcher", task_type="market_report"))
+    return ok(item)
 
 
 @router.delete("/reports/{report_id}")

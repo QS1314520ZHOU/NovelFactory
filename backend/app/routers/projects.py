@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .. import config
+from ..attribution import model_summary
 from ..context import build_chapter_context
 from ..db import Database
 from ..deps import get_db, ok
@@ -287,6 +288,8 @@ async def project_overview(project_id: str, db: Database = Depends(get_db)):
                     "total": {"$gt": 0}}},
         {"$group": {"_id": None, "avg": {"$avg": "$total"}, "count": {"$sum": 1}}}]).to_list(1)
     return ok({
+        "model_composition": serialize(await model_summary(db, project_id=project_id)),
+        "model_summary": serialize(await model_summary(db, project_id=project_id)),
         "project": enrich_project(serialize(p)),
         "chapter_status": ch_status,
         "chapter_count": sum(ch_status.values()),

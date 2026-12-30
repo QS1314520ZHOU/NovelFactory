@@ -8,12 +8,33 @@ import difflib
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..attribution import ensure_attribution, model_summary
 from ..db import Database
 from ..deps import get_db, ok
 from ..utils import format_publish_text, now, page_args, paged, serialize, split_paragraphs
 from ..volumes import chapter_volume_fields, project_volumes
 
 router = APIRouter(tags=["chapters"])
+
+
+async def _version_item(db, v: dict) -> dict:
+    item = serialize(v)
+    src = v.get("source")
+    tt = {"draft": "chapter_draft", "revision": "chapter_revise",
+          "final": None}.get(src)
+    agent = "quality_reviewer" if src == "typo_correction" else "writer"
+    item["model_attribution"] = serialize(await ensure_attribution(
+        db, v, agent=agent, task_type=tt or ("quality_review" if agent != "writer" else None),
+        task_types=None if tt else ["chapter_draft", "chapter_revise"],
+        stage=src))
+    return item
+
+
+async def _review_item(db, r: dict, agent: str, task_type: str) -> dict:
+    item = serialize(r)
+    item["model_attribution"] = serialize(await ensure_attribution(
+        db, r, agent=agent, task_type=task_type))
+    return item
 
 
 # ---------------- 章节 ----------------
@@ -83,11 +104,21 @@ async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
     data["project_name"] = (proj or {}).get("name", "")
     # 段间空行的可粘贴文本（前端「复制正文」用，粘贴到番茄后台保留段落）
     data["publish_text"] = format_publish_text(c.get("title", ""), c.get("content", ""), c.get("chapter_number"))
-    data["reviews"] = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
-    data["originality_checks"] = [serialize(r) async for r in db.col("originality_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
-    data["compliance_checks"] = [serialize(r) async for r in db.col("compliance_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
-    data["versions"] = [serialize(v) async for v in db.col("chapter_versions").find(
+    data["reviews"] = [await _review_item(db, r, "quality_reviewer", "quality_review")
+                       async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    data["originality_checks"] = [await _review_item(db, r, "originality_reviewer", "originality_review")
+                                  async for r in db.col("originality_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    data["compliance_checks"] = [await _review_item(db, r, "compliance_reviewer", "compliance_review")
+                                 async for r in db.col("compliance_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    _vers = [v async for v in db.col("chapter_versions").find(
         {"chapter_id": chapter_id}, {"content": 0}).sort("version_number", 1)]
+    data["versions"] = [await _version_item(db, v) for v in _vers]
+    _cur = next((v for v in data["versions"]
+                 if v.get("id") == data.get("current_version_id")
+                 or v.get("_id") == data.get("current_version_id")), None)
+    data["model_attribution"] = (_cur or {}).get("model_attribution")
+    data["model_composition"] = serialize(await model_summary(
+        db, project_id=c.get("project_id")))
     return ok(data)
 
 
@@ -95,7 +126,7 @@ async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
 async def list_versions(chapter_id: str, db: Database = Depends(get_db)):
     if not await db.col("chapters").find_one({"_id": chapter_id}):
         raise HTTPException(status_code=404, detail="章节不存在")
-    items = [serialize(v) async for v in db.col("chapter_versions").find({"chapter_id": chapter_id}, {"content": 0}).sort("version_number", 1)]
+    items = [await _version_item(db, v) async for v in db.col("chapter_versions").find({"chapter_id": chapter_id}, {"content": 0}).sort("version_number", 1)]
     return ok({"items": items, "total": len(items)})
 
 
@@ -104,7 +135,7 @@ async def get_version(version_id: str, db: Database = Depends(get_db)):
     v = await db.col("chapter_versions").find_one({"_id": version_id})
     if not v:
         raise HTTPException(status_code=404, detail="版本不存在")
-    return ok(serialize(v))
+    return ok(await _version_item(db, v))
 
 
 @router.get("/chapters/{chapter_id}/versions/compare")
@@ -132,16 +163,19 @@ async def compare_versions(chapter_id: str, from_version: int, to_version: int, 
             diff.append({"type": "changed", "old": pa[i1:i2], "new": pb[j1:j2]})
     return ok({
         "from": {"version_number": a["version_number"], "title": a.get("title"), "source": a.get("source"),
-                 "word_count": a.get("word_count"), "created_at": a.get("created_at"), "content": a.get("content", "")},
+                 "word_count": a.get("word_count"), "created_at": a.get("created_at"), "content": a.get("content", ""),
+                 "model_attribution": (await _version_item(db, a))["model_attribution"]},
         "to": {"version_number": b["version_number"], "title": b.get("title"), "source": b.get("source"),
-               "word_count": b.get("word_count"), "created_at": b.get("created_at"), "content": b.get("content", "")},
+               "word_count": b.get("word_count"), "created_at": b.get("created_at"), "content": b.get("content", ""),
+               "model_attribution": (await _version_item(db, b))["model_attribution"]},
         "stats": stats, "diff": diff,
     })
 
 
 @router.get("/chapters/{chapter_id}/reviews")
 async def chapter_reviews(chapter_id: str, db: Database = Depends(get_db)):
-    items = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    items = [await _review_item(db, r, "quality_reviewer", "quality_review")
+             async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
     return ok({"items": items, "total": len(items)})
 
 
@@ -162,7 +196,7 @@ async def list_reviews(page: int = 1, page_size: int = 12, project_id: str = "",
     skip, limit = page_args(page, page_size)
     items = []
     async for r in db.col("reviews").find(q).sort("created_at", -1).skip(skip).limit(limit):
-        item = serialize(r)
+        item = await _review_item(db, r, "quality_reviewer", "quality_review")
         item["issue_counts"] = {"critical": sum(1 for i in r.get("issues", []) if i.get("severity") == "critical"),
                                 "major": sum(1 for i in r.get("issues", []) if i.get("severity") == "major"),
                                 "minor": sum(1 for i in r.get("issues", []) if i.get("severity") == "minor")}
@@ -177,7 +211,7 @@ async def get_review(review_id: str, db: Database = Depends(get_db)):
     r = await db.col("reviews").find_one({"_id": review_id})
     if not r:
         raise HTTPException(status_code=404, detail="审稿记录不存在")
-    return ok(serialize(r))
+    return ok(await _review_item(db, r, "quality_reviewer", "quality_review"))
 
 
 # ---------------- 原创性检查 ----------------
@@ -195,7 +229,7 @@ async def list_originality(page: int = 1, page_size: int = 12, project_id: str =
     skip, limit = page_args(page, page_size)
     items = []
     async for r in db.col("originality_checks").find(q).sort("created_at", -1).skip(skip).limit(limit):
-        item = serialize(r)
+        item = await _review_item(db, r, "originality_reviewer", "originality_review")
         ch = await db.col("chapters").find_one({"_id": r.get("chapter_id")}, {"title": 1, "chapter_number": 1})
         item["chapter_title"] = (ch or {}).get("title", "")
         items.append(item)
@@ -207,7 +241,7 @@ async def get_originality(check_id: str, db: Database = Depends(get_db)):
     r = await db.col("originality_checks").find_one({"_id": check_id})
     if not r:
         raise HTTPException(status_code=404, detail="原创性检查记录不存在")
-    return ok(serialize(r))
+    return ok(await _review_item(db, r, "originality_reviewer", "originality_review"))
 
 
 # ---------------- 合规审查 ----------------
@@ -230,7 +264,7 @@ async def list_compliance(page: int = 1, page_size: int = 12, project_id: str = 
     skip, limit = page_args(page, page_size)
     items = []
     async for r in db.col("compliance_checks").find(q).sort("created_at", -1).skip(skip).limit(limit):
-        item = serialize(r)
+        item = await _review_item(db, r, "compliance_reviewer", "compliance_review")
         ch = await db.col("chapters").find_one({"_id": r.get("chapter_id")}, {"title": 1, "chapter_number": 1, "status": 1})
         item["chapter_title"] = (ch or {}).get("title", "")
         item["chapter_status"] = (ch or {}).get("status", "")
@@ -243,7 +277,7 @@ async def get_compliance(check_id: str, db: Database = Depends(get_db)):
     r = await db.col("compliance_checks").find_one({"_id": check_id})
     if not r:
         raise HTTPException(status_code=404, detail="合规检查记录不存在")
-    return ok(serialize(r))
+    return ok(await _review_item(db, r, "compliance_reviewer", "compliance_review"))
 
 
 @router.post("/compliance-checks/{check_id}/resolve")

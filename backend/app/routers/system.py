@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import config
+from ..attribution import AGENT_LABELS, attribution_from_usage, provider_label
 from ..db import Database, backup_database
 from ..deps import get_db, get_worker, ok
 from ..llm import health_check, probe_model
@@ -178,7 +179,8 @@ async def list_agents(db: Database = Depends(get_db)):
         items.append({"key": key, "name": meta["name"], "description": meta["description"],
                       "runs": c.get("runs", 0), "cost": round(c.get("cost", 0.0), 6), "tokens": c.get("tokens", 0),
                       "avg_latency_ms": round(c.get("avg_latency", 0) or 0), "task_types": tts,
-                      "assigned_model_id": next((assign.get(t) for t in tts if assign.get(t)), None)})
+                      "assigned_model_id": next((assign.get(t) for t in tts if assign.get(t)), None),
+                      "configured_model_id": next((assign.get(t) for t in tts if assign.get(t)), None)})
     return ok({"items": items, "total": len(items)})
 
 
@@ -194,7 +196,11 @@ async def list_agent_runs(page: int = 1, page_size: int = 15, project_id: str = 
         q["status"] = status
     total = await db.col("agent_runs").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = [serialize(r) async for r in db.col("agent_runs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
+    items = []
+    async for r in db.col("agent_runs").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        if not (r.get("model_attribution") or {}).get("model_name") and r.get("model_name"):
+            r["model_attribution"] = attribution_from_usage(r, agent=r.get("agent") or "")
+        items.append(serialize(r))
     return ok(paged(items, total, page, page_size))
 
 
@@ -259,6 +265,27 @@ async def list_models(db: Database = Depends(get_db)):
             {"$group": {"_id": None, "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}}}]).to_list(1)
         pm["usage"] = {"calls": usage[0]["calls"] if usage else 0, "tokens": usage[0]["tokens"] if usage else 0,
                        "cost": round(usage[0]["cost"], 6) if usage else 0.0}
+        # 实际使用（区别于 assignments 配置分配）：含失败/备用/最近使用
+        actual = await db.col("model_usage").aggregate([
+            {"$match": {"model_config_id": m["_id"]}},
+            {"$group": {"_id": None, "calls": {"$sum": 1},
+                        "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
+                        "tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"},
+                        "avg_latency_ms": {"$avg": "$latency_ms"},
+                        "fallback_calls": {"$sum": {"$cond": [{"$ifNull": ["$fallback_from", False]}, 1, 0]}},
+                        "last_called_at": {"$max": "$created_at"}}}]).to_list(1)
+        a = actual[0] if actual else {}
+        pm["actual_usage"] = {
+            "calls": a.get("calls", 0), "success_calls": a.get("success_calls", 0),
+            "failed_calls": a.get("calls", 0) - a.get("success_calls", 0),
+            "failure_rate": round((a.get("calls", 0) - a.get("success_calls", 0)) / a["calls"], 4) if a.get("calls") else 0,
+            "tokens": a.get("tokens", 0), "cost": round(a.get("cost", 0.0), 6),
+            "avg_latency_ms": round(a.get("avg_latency_ms") or 0),
+            "fallback_calls": a.get("fallback_calls", 0),
+            "last_called_at": a.get("last_called_at")}
+        pm["provider_label"] = provider_label(m.get("provider_type"))
+        pm["configured_for"] = [t for t, mid in (settings.get("model_assignments") or {}).items()
+                                if mid == m["_id"]]
         models.append(pm)
     return ok({"items": models, "total": len(models), "default_model_id": settings.get("default_model_id"),
                "assignments": settings.get("model_assignments") or {}, "task_types": TASK_TYPES,
@@ -440,9 +467,14 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
         "total_tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}, "avg_latency_ms": {"$avg": "$latency_ms"}}}]).to_list(1)
     t = totals[0] if totals else {}
     by_model = await db.col("model_usage").aggregate([
-        ok_match, {"$group": {"_id": {"id": "$model_config_id", "name": "$model_display_name", "model": "$model_name"},
-                              "calls": {"$sum": 1}, "prompt_tokens": {"$sum": "$prompt_tokens"},
+        match, {"$group": {"_id": {"id": "$model_config_id", "name": "$model_display_name",
+                                   "model": "$model_name", "provider": "$provider_type"},
+                              "calls": {"$sum": 1},
+                              "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
+                              "prompt_tokens": {"$sum": "$prompt_tokens"},
                               "completion_tokens": {"$sum": "$completion_tokens"}, "total_tokens": {"$sum": "$total_tokens"},
+                              "avg_latency_ms": {"$avg": "$latency_ms"},
+                              "fallback_calls": {"$sum": {"$cond": [{"$ifNull": ["$fallback_from", False]}, 1, 0]}},
                               "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(50)
     by_agent = await db.col("model_usage").aggregate([
         ok_match, {"$group": {"_id": "$agent", "calls": {"$sum": 1}, "total_tokens": {"$sum": "$total_tokens"},
@@ -477,7 +509,13 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
                    "total_tokens": t.get("total_tokens", 0), "cost": round(t.get("cost", 0.0), 6),
                    "avg_latency_ms": round(t.get("avg_latency_ms", 0) or 0)},
         "by_model": [{"model_config_id": r["_id"].get("id"), "name": r["_id"].get("name"), "model_name": r["_id"].get("model"),
-                      "calls": r["calls"], "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
+                      "provider_label": provider_label(r["_id"].get("provider")),
+                      "calls": r["calls"], "success_calls": r.get("success_calls", 0),
+                      "failed_calls": r["calls"] - r.get("success_calls", 0),
+                      "failure_rate": round((r["calls"] - r.get("success_calls", 0)) / r["calls"], 4) if r["calls"] else 0,
+                      "avg_latency_ms": round(r.get("avg_latency_ms") or 0),
+                      "fallback_calls": r.get("fallback_calls", 0),
+                      "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
                       "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_model],
         "by_agent": [{"agent": r["_id"], "calls": r["calls"], "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_agent],
         "by_project": [{"project_id": r["_id"], "project_name": proj_names.get(r["_id"], "未关联项目"), "calls": r["calls"],
@@ -510,6 +548,9 @@ async def costs_usage(page: int = 1, page_size: int = 20, project_id: str = "", 
     items = []
     async for u in db.col("model_usage").find(q).sort("created_at", -1).skip(skip).limit(limit):
         item = serialize(u)
+        item["model_attribution"] = serialize(attribution_from_usage(u))
+        item["provider_label"] = item["model_attribution"]["provider_label"]
+        item["agent_label"] = AGENT_LABELS.get(u.get("agent"), u.get("agent"))
         base_id = item.get("fallback_from")
         if base_id:
             bm = await db.col("model_configs").find_one({"_id": base_id}, {"name": 1})

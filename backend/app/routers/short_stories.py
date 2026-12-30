@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import short_story as ss
+from ..attribution import ensure_attribution, model_summary
 from ..db import Database
 from ..deps import get_db, ok
 from ..production import enqueue_task
@@ -225,10 +226,53 @@ async def get_short_story(story_id: str, db: Database = Depends(get_db)):
     async for v in db.col("short_story_versions").find(
             {"story_id": story_id},
             {"content": 0, "shingle_hashes": 0}).sort("version_number", 1):
-        versions.append(serialize(v))
+        item = serialize(v)
+        src = v.get("source")
+        agent = "quality_reviewer" if src == "typo_correction" else "writer"
+        tt = {"draft": "chapter_draft", "revision": "chapter_revise"}.get(src)
+        item["model_attribution"] = serialize(await ensure_attribution(
+            db, {**v, "project_id": story_id}, agent=agent,
+            task_type=tt or ("quality_review" if agent != "writer" else None),
+            task_types=None if tt else ["chapter_draft", "chapter_revise"],
+            stage=src))
+        versions.append(item)
     task = await _latest_task(db, story_id)
-    return ok(ss.serialize_story(story, detail=True, task=task,
-                                 versions=versions))
+    data = ss.serialize_story(story, detail=True, task=task,
+                              versions=versions)
+    if story.get("outline"):
+        data["outline_attribution"] = serialize(await ensure_attribution(
+            db, {**story, "project_id": story_id,
+                 "model_attribution": story.get("outline_attribution"),
+                 "task_id": (task or {}).get("_id")},
+            agent="plot_planner", task_type="plot_plan",
+            stage="short_story_outline"))
+    # 存量审查轮次每路推导
+    for entry in data.get("reviews") or []:
+        for leg, agent, tt in (("quality", "quality_reviewer", "quality_review"),
+                               ("originality", "originality_reviewer", "originality_review"),
+                               ("compliance", "compliance_reviewer", "compliance_review")):
+            sub = entry.get(leg) or {}
+            if not (sub.get("model_attribution") or {}).get("model_name"):
+                sub["model_attribution"] = serialize(await ensure_attribution(
+                    db, {"task_id": entry.get("task_id"),
+                         "project_id": story_id,
+                         "created_at": entry.get("created_at")},
+                    agent=agent, task_type=tt))
+                entry[leg] = sub
+        entry["model_attributions"] = {
+            leg: (entry.get(leg) or {}).get("model_attribution")
+            for leg in ("quality", "originality", "compliance")}
+    data["model_composition"] = serialize(await model_summary(
+        db, project_id=story_id))
+    data["model_summary"] = data["model_composition"]
+    cur = next((v for v in versions
+                if v.get("version_number") == data.get("current_version_number")),
+               None)
+    data["model_attribution"] = (cur or {}).get("model_attribution")
+    if data.get("submission_package") is not None:
+        data["submission_package"]["meta_attribution"] = data.get(
+            "outline_attribution")
+    return ok(data)
 
 
 @router.put("/{story_id}")

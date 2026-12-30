@@ -26,10 +26,11 @@
       </div>
 
       <el-table :data="items" v-loading="loading">
-        <el-table-column label="章节" min-width="220" show-overflow-tooltip>
+        <el-table-column label="章节" min-width="220">
           <template #default="{ row }">
             <el-link type="primary" @click="openChapter(row)">{{ row.title || `第${row.chapter_number}章` }}</el-link>
             <div class="text-muted">{{ row.volume_display_name || '未分卷' }} · 第{{ row.chapter_number }}章 · {{ row.project_name || row.project_id }}</div>
+            <ModelBadge :source="row" />
           </template>
         </el-table-column>
         <el-table-column label="状态" width="150">
@@ -90,6 +91,9 @@
                 <el-descriptions-item label="状态"><StatusTag :value="detail.status" /></el-descriptions-item>
                 <el-descriptions-item label="所属卷">{{ detail.volume_display_name || '未分卷' }}</el-descriptions-item>
                 <el-descriptions-item label="字数">{{ fmtNum(detail.word_count) }}</el-descriptions-item>
+                <el-descriptions-item label="写作模型" :span="2">
+                  <ModelBadge :attribution="currentVersionAttribution" :source="detail" show-missing />
+                </el-descriptions-item>
                 <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="归档路径" :span="2">{{ detail.archive_path || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item v-if="detail.auto_split" label="自动拆章" :span="2">
@@ -115,8 +119,16 @@
               </el-descriptions>
 
               <div class="nf-card-title mt-12">模型调用记录</div>
-              <JsonBlock v-if="(detail.model_records || []).length" :value="detail.model_records" />
+              <div v-if="(detail.model_records || []).length" class="nf-model-badge-row">
+                <ModelBadge v-for="(rec, i) in detail.model_records" :key="i" :source="rec" show-missing />
+              </div>
               <div v-else class="text-muted">暂无数据</div>
+              <ModelSummary
+                v-if="hasModelSummary(detail)"
+                class="mt-12"
+                title="本章模型构成"
+                :source="detail"
+              />
             </el-tab-pane>
 
             <el-tab-pane label="版本与对比" name="versions">
@@ -129,6 +141,9 @@
                 </el-table-column>
                 <el-table-column label="来源" width="130">
                   <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
+                </el-table-column>
+                <el-table-column label="写作模型" min-width="210">
+                  <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
                 </el-table-column>
                 <el-table-column label="字数" width="90">
                   <template #default="{ row }">{{ fmtNum(row.word_count) }}</template>
@@ -150,6 +165,12 @@
                   <el-option v-for="v in versions" :key="v.version_number" :label="`v${v.version_number}`" :value="v.version_number" />
                 </el-select>
                 <el-button type="primary" :loading="compareLoading" @click="doCompare">对比</el-button>
+              </div>
+              <div class="nf-model-badge-row" style="margin-bottom: 8px">
+                <span class="text-muted">v{{ fromVersion }}</span>
+                <ModelBadge :source="versionRow(fromVersion)" show-missing />
+                <span class="text-muted">v{{ toVersion }}</span>
+                <ModelBadge :source="versionRow(toVersion)" show-missing />
               </div>
               <template v-if="compare">
                 <div class="text-muted" style="margin-bottom: 8px">
@@ -182,6 +203,7 @@
                         {{ ri === 0 ? '最新' : '历史' }}
                       </el-tag>
                       轮次 {{ r.round ?? '—' }} · 版本 v{{ r.version_number ?? '—' }}
+                      <ModelBadge :source="r" show-missing />
                     </span>
                     <span>
                       <StatusTag :value="r.passed" />
@@ -215,7 +237,7 @@
               <div v-if="(detail.originality_checks || []).length">
                 <div v-for="c in detail.originality_checks" :key="c._id" class="nf-card">
                   <div class="nf-card-title">
-                    <span>检查 {{ fmtTime(c.created_at) }}</span>
+                    <span>检查 {{ fmtTime(c.created_at) }} <ModelBadge :source="c" show-missing /></span>
                     <StatusTag :value="c.passed" />
                   </div>
                   <el-descriptions :column="2" border size="small">
@@ -228,7 +250,7 @@
                       {{ c.cross_similarity?.max_score ?? '未知' }}
                     </el-descriptions-item>
                   </el-descriptions>
-                  <JsonBlock :value="c" />
+                  <JsonBlock :value="omitAttribution(c)" />
                 </div>
               </div>
               <EmptyHint v-else text="暂无原创性检查记录" />
@@ -238,10 +260,10 @@
               <div v-if="(detail.compliance_checks || []).length">
                 <div v-for="c in detail.compliance_checks" :key="c._id" class="nf-card">
                   <div class="nf-card-title">
-                    <span>检查 {{ fmtTime(c.created_at) }}</span>
+                    <span>检查 {{ fmtTime(c.created_at) }} <ModelBadge :source="c" show-missing /></span>
                     <StatusTag :value="c.passed" />
                   </div>
-                  <JsonBlock :value="c" />
+                  <JsonBlock :value="omitAttribution(c)" />
                 </div>
               </div>
               <EmptyHint v-else text="暂无合规检查记录" />
@@ -267,6 +289,9 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import ModelSummary from '../components/ModelSummary.vue'
+import { hasModelSummary, omitAttribution, pickAttribution } from '../modelAttribution'
 
 const loading = ref(false)
 const items = ref<any[]>([])
@@ -306,6 +331,20 @@ const retrying = ref('')
 const sortedReviews = computed<any[]>(() =>
   [...(detail.value?.reviews || [])].sort((a, b) =>
     String(b.created_at || '').localeCompare(String(a.created_at || ''))))
+
+function versionRow(n: number): any {
+  return versions.value.find((v: any) => Number(v.version_number) === Number(n)) || null
+}
+
+/** 正文头写作模型：章节级归属优先，否则取最新版本归属（只在元数据区展示） */
+const currentVersionAttribution = computed(() => {
+  const own = pickAttribution(detail.value)
+  if (own) return own
+  const sorted = [...versions.value].sort(
+    (a: any, b: any) => Number(b.version_number || 0) - Number(a.version_number || 0),
+  )
+  return sorted.length ? pickAttribution(sorted[0]) : null
+})
 
 async function retryChapter(row: any) {
   if (retrying.value) return

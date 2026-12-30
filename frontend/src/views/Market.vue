@@ -130,6 +130,9 @@
             </div>
             <template v-if="autoStatus?.latest_report">
               <div style="font-weight: 600">{{ autoStatus.latest_report.title }}</div>
+              <div class="nf-model-badge-row" style="margin: 4px 0">
+                <ModelBadge :source="autoStatus.latest_report" show-missing />
+              </div>
               <div class="text-muted">{{ fmtTime(autoStatus.latest_report.created_at) }} · 置信度 {{ autoStatus.latest_report.confidence ?? '未知' }}</div>
               <div class="nf-prose" style="max-height: 180px; margin-top: 8px">{{ autoStatus.latest_report.summary || '暂无摘要' }}</div>
             </template>
@@ -151,6 +154,9 @@
             </el-table-column>
             <el-table-column label="依据榜单" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">{{ (row.evidence?.rankings || []).join('、') || '市场报告' }}</template>
+            </el-table-column>
+            <el-table-column label="生成模型" min-width="200">
+              <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
             </el-table-column>
             <el-table-column label="生成时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
@@ -365,6 +371,9 @@
             <el-table-column label="数据快照" width="120">
               <template #default="{ row }">{{ row.data_snapshot?.entry_count ?? '—' }} 条</template>
             </el-table-column>
+            <el-table-column label="生成模型" min-width="200">
+              <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+            </el-table-column>
             <el-table-column label="创建时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -492,6 +501,7 @@
           <el-descriptions-item label="创建时间">{{ fmtTime(report.created_at) }}</el-descriptions-item>
           <el-descriptions-item label="数据条数">{{ report.data_snapshot?.entry_count ?? '未知' }}</el-descriptions-item>
           <el-descriptions-item label="来源" :span="2">{{ (report.sources || []).join('、') || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="生成模型" :span="2"><ModelBadge :source="report" show-missing /></el-descriptions-item>
         </el-descriptions>
 
         <div class="nf-card-title mt-12">摘要</div>
@@ -526,7 +536,7 @@
         <div v-else class="text-muted">暂无数据</div>
 
         <div class="nf-card-title mt-12">原始报告数据</div>
-        <JsonBlock v-if="report.report" :value="report.report" />
+        <JsonBlock v-if="report.report" :value="omitAttribution(report.report)" />
       </div>
     </el-dialog>
   </div>
@@ -544,6 +554,8 @@ import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import EChart from '../components/EChart.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import { omitAttribution } from '../modelAttribution'
 
 const tab = ref('overview')
 const loading = ref(false)

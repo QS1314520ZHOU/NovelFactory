@@ -345,8 +345,10 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
                      completion_tokens: int, latency_ms: int, error: str | None = None,
                      fallback_from: str | None = None, attempt: int = 1,
                      estimated: bool = False, cancelled: bool = False,
-                     thinking_downgraded: bool = False) -> dict:
+                     thinking_downgraded: bool = False,
+                     fallback_from_name: str | None = None) -> dict:
     cost = _cost(cfg, prompt_tokens, completion_tokens)
+    _tb = thinking_body(cfg, cfg.get("model_name") or "")
     rec = {
         "_id": call_id, "call_id": call_id, "project_id": project_id, "task_id": task_id,
         "agent": agent, "task_type": task_type, "model_config_id": cfg.get("_id"),
@@ -358,7 +360,12 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
         "estimated": bool(estimated),
         "cancelled": bool(cancelled),
         "thinking_downgraded": bool(thinking_downgraded),
-        "error": redact(error or "") or None, "fallback_from": fallback_from, "attempt": attempt,
+        "error": redact(error or "") or None, "fallback_from": fallback_from,
+        "fallback_from_name": fallback_from_name,
+        "is_fallback": bool(fallback_from),
+        "thinking_mode": (_tb or {}).get("type") if _tb else None,
+        "reasoning_effort": cfg.get("reasoning_effort"),
+        "attempt": attempt,
         "created_at": now(),
     }
     await db.col("model_usage").insert_one(rec)
@@ -424,6 +431,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
     call_limit = int(settings.get("max_llm_calls_per_task") or 0)
     errors: list[str] = []
     fallback_from: str | None = None
+    fallback_from_name: str | None = None
     for cfg in chain:
         api_key = cfg["_plain_key"]
         max_retries = int(cfg.get("max_retries", 1) or 0)
@@ -456,12 +464,19 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                 rec = await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id,
                                        agent=agent, task_type=task_type, cfg=cfg, success=True,
                                        prompt_tokens=usage["prompt_tokens"], completion_tokens=usage["completion_tokens"],
-                                       latency_ms=latency, fallback_from=fallback_from, attempt=attempt + 1,
+                                       latency_ms=latency, fallback_from=fallback_from, fallback_from_name=fallback_from_name, attempt=attempt + 1,
                                        thinking_downgraded=bool(isinstance(raw, dict) and raw.get("_thinking_downgraded")))
+                _tb2 = thinking_body(cfg, cfg.get("model_name") or "")
                 return {"content": content, "call_id": call_id, "model_config_id": cfg["_id"],
                         "model_name": cfg.get("model_name"), "model_display_name": cfg.get("name"),
+                        "provider_type": cfg.get("provider_type", "openai_compatible"),
                         "usage": usage, "cost": rec["cost"], "latency_ms": latency,
-                        "fallback_from": fallback_from, "attempts": attempt + 1, "finish_reason": fr,
+                        "fallback_from": fallback_from, "fallback_from_name": fallback_from_name,
+                        "is_fallback": bool(fallback_from),
+                        "thinking_mode": (_tb2 or {}).get("type") if _tb2 else None,
+                        "reasoning_effort": cfg.get("reasoning_effort"),
+                        "called_at": rec.get("created_at"),
+                        "attempts": attempt + 1, "finish_reason": fr,
                         "thinking_downgraded": bool(isinstance(raw, dict) and raw.get("_thinking_downgraded"))}
             except asyncio.CancelledError:
                 # 任务被取消（停机/超时强杀）：调用可能已产生费用，落 estimated 账
@@ -471,7 +486,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                     task_type=task_type, cfg=cfg, success=False,
                     prompt_tokens=estimate_prompt_tokens(prompt_chars), completion_tokens=0,
                     latency_ms=int((time.perf_counter() - started) * 1000),
-                    error="调用被取消（cancelled）", fallback_from=fallback_from,
+                    error="调用被取消（cancelled）", fallback_from=fallback_from, fallback_from_name=fallback_from_name,
                     attempt=attempt + 1, estimated=True, cancelled=True))
                 while not log_task.done():
                     try:
@@ -486,7 +501,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                                  task_type=task_type, cfg=cfg, success=False,
                                  prompt_tokens=estimate_prompt_tokens(prompt_chars), completion_tokens=0,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
-                                 fallback_from=fallback_from, attempt=attempt + 1, estimated=True)
+                                 fallback_from=fallback_from, fallback_from_name=fallback_from_name, attempt=attempt + 1, estimated=True)
                 errors.append(f"{cfg.get('name')}: {err}")
             except Exception as e:  # noqa: BLE001
                 err = redact(str(e), [api_key])[:300] or f"{type(e).__name__}（无错误信息）"
@@ -505,7 +520,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                                  task_type=task_type, cfg=cfg, success=False,
                                  prompt_tokens=fail_prompt, completion_tokens=fail_completion,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
-                                 fallback_from=fallback_from, attempt=attempt + 1,
+                                 fallback_from=fallback_from, fallback_from_name=fallback_from_name, attempt=attempt + 1,
                                  estimated=fail_estimated)
                 errors.append(f"{cfg.get('name')}: {err}")
                 # 鉴权/参数类错误与空内容（疑似输出长度耗尽）无需重试同一模型，直接切换备用模型
@@ -518,6 +533,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                 delay = min(60.0, float(m.group(1))) if m else min(2.0, 0.3 * (2 ** attempt))
                 await asyncio.sleep(delay + random.uniform(0, 0.2))
         fallback_from = cfg["_id"]
+        fallback_from_name = cfg.get("model_name") or cfg.get("name")
         await db.log("model_fallback", f"模型 {cfg.get('name')} 调用失败，切换备用模型", level="WARNING",
                      project_id=project_id, failed_model=cfg.get("name"), task_type=task_type)
     raise LLMError("所有模型均调用失败: " + " | ".join(errors[-4:]))

@@ -56,6 +56,9 @@
               <el-table-column label="更新至" width="90">
                 <template #default="{ row }">第{{ row.last_updated_chapter ?? 0 }}章</template>
               </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
+              </el-table-column>
               <el-table-column label="操作" width="140" fixed="right">
                 <template #default="{ row }">
                   <el-button size="small" type="primary" text @click="openEdit(row)">编辑</el-button>
@@ -85,6 +88,9 @@
               </el-table-column>
               <el-table-column label="起始章节" width="100">
                 <template #default="{ row }">{{ row.since_chapter ?? 0 }}</template>
+              </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
               </el-table-column>
               <el-table-column label="操作" width="140" fixed="right">
                 <template #default="{ row }">
@@ -169,6 +175,7 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const pid = ref('')

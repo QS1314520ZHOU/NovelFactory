@@ -42,6 +42,15 @@
         </div>
       </div>
 
+      <div class="nf-card" v-if="summary">
+        <ModelSummary
+          title="按模型汇总"
+          subtitle="调用次数 / 词元 / 费用 / 平均耗时 / 失败率"
+          :summary="summary.model_summary || summary.by_model"
+          show-empty
+        />
+      </div>
+
       <div class="nf-grid-3" v-if="summary">
         <div class="nf-card">
           <div class="nf-card-title">每日成本</div>
@@ -117,8 +126,8 @@
           <el-table-column label="智能体" width="150" show-overflow-tooltip>
             <template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template>
           </el-table-column>
-          <el-table-column label="模型" width="160" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.model_display_name || row.model_name || '—' }}</template>
+          <el-table-column label="模型" min-width="210">
+            <template #default="{ row }"><ModelBadge :source="row" label="" show-missing /></template>
           </el-table-column>
           <el-table-column label="词元量" width="130">
             <template #default="{ row }">
@@ -173,6 +182,8 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import EChart from '../components/EChart.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import ModelSummary from '../components/ModelSummary.vue'
 
 const loading = ref(false)
 const projectId = ref('')

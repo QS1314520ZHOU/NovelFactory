@@ -48,6 +48,9 @@
         <el-table-column label="摘要" min-width="260" show-overflow-tooltip>
           <template #default="{ row }">{{ row.summary || '暂无数据' }}</template>
         </el-table-column>
+        <el-table-column label="审查模型" min-width="210">
+          <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+        </el-table-column>
         <el-table-column label="创建时间" width="165">
           <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
         </el-table-column>
@@ -75,6 +78,7 @@
             <el-descriptions-item label="版本">v{{ detail.version_number ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="章节">{{ detail.chapter_title || detail.chapter_id || '—' }}</el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
+            <el-descriptions-item label="审查模型" :span="2"><ModelBadge :source="detail" show-missing /></el-descriptions-item>
             <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
           </el-descriptions>
 
@@ -114,6 +118,7 @@ import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const items = ref<any[]>([])

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..agents import adopt_topic, topic_agent
+from ..attribution import ensure_attribution
 from ..db import Database
 from ..deps import get_db, ok
 from ..utils import page_args, paged, serialize
@@ -69,7 +70,12 @@ async def list_topics(page: int = 1, page_size: int = 12, status: str = "", proj
         q["$or"] = [{"title": {"$regex": re.escape(search), "$options": "i"}}, {"genre": {"$regex": re.escape(search), "$options": "i"}}]
     total = await db.col("topic_candidates").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = [serialize(c) async for c in db.col("topic_candidates").find(q).sort([("created_at", -1), ("ranking", 1)]).skip(skip).limit(limit)]
+    items = []
+    async for c in db.col("topic_candidates").find(q).sort([("created_at", -1), ("ranking", 1)]).skip(skip).limit(limit):
+        item = serialize(c)
+        item["model_attribution"] = serialize(await ensure_attribution(
+            db, c, agent="topic_selector", task_type="topic_selection"))
+        items.append(item)
     batches = []
     pipeline = [
         {"$group": {
@@ -108,7 +114,10 @@ async def get_topic(topic_id: str, db: Database = Depends(get_db)):
     t = await db.col("topic_candidates").find_one({"_id": topic_id})
     if not t:
         raise HTTPException(status_code=404, detail="候选题材不存在")
-    return ok(serialize(t))
+    item = serialize(t)
+    item["model_attribution"] = serialize(await ensure_attribution(
+        db, t, agent="topic_selector", task_type="topic_selection"))
+    return ok(item)
 
 
 @router.post("/{topic_id}/adopt")

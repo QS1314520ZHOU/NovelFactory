@@ -26,7 +26,11 @@
       <div class="nf-card">
         <div class="nf-card-title">
           <span>总编策划（只读，由策划任务写入）</span>
-          <el-tag size="small">第 {{ bible?.version ?? 0 }} 版</el-tag>
+          <span class="nf-model-badge-row">
+            <ModelBadge :source="bible" :fields="['plan_attribution', 'model_attribution']" label="策划" />
+            <ModelBadge v-if="plan && !bible?.plan_attribution && !bible?.model_attribution" :source="plan" label="策划" />
+            <el-tag size="small">第 {{ bible?.version ?? 0 }} 版</el-tag>
+          </span>
         </div>
         <el-descriptions v-if="plan" :column="2" border size="small">
           <el-descriptions-item label="核心定位">{{ plan.core_positioning || '暂无数据' }}</el-descriptions-item>
@@ -54,7 +58,13 @@
       </div>
 
       <div class="nf-card">
-        <div class="nf-card-title">文本区块（可编辑）</div>
+        <div class="nf-card-title">
+          <span>文本区块（可编辑）</span>
+          <span class="nf-model-badge-row">
+            <ModelBadge :source="bible" :fields="['bible_attribution', 'world_attribution']" label="世界观" />
+            <ModelBadge :source="bible" :fields="['characters_attribution']" label="人物" />
+          </span>
+        </div>
         <el-form label-width="110px">
           <el-form-item label="世界背景">
             <el-input v-model="form.world_background" type="textarea" :rows="5" placeholder="填写世界背景" />
@@ -197,6 +207,7 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const saving = ref(false)

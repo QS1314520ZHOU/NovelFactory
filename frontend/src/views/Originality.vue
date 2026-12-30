@@ -41,6 +41,9 @@
         <el-table-column label="跨章最高相似" width="150">
           <template #default="{ row }">{{ row.cross_similarity?.max_score ?? '未知' }}</template>
         </el-table-column>
+        <el-table-column label="审查模型" min-width="210">
+          <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+        </el-table-column>
         <el-table-column label="重复段落" width="110">
           <template #default="{ row }">{{ (row.duplicate_paragraphs || []).length }}</template>
         </el-table-column>
@@ -64,6 +67,7 @@
             <el-descriptions-item label="跨章最高相似">{{ detail.cross_similarity?.max_score ?? '未知' }}</el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="备注">{{ detail.notes || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="审查模型" :span="2"><ModelBadge :source="detail" show-missing /></el-descriptions-item>
           </el-descriptions>
 
           <div class="nf-card-title mt-12">章节内最相似章节</div>
@@ -134,6 +138,7 @@ import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const items = ref<any[]>([])
