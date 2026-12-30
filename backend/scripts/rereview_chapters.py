@@ -1,9 +1,10 @@
-"""按最新审计规则复审已完成章节（只读取正文，不改正文/版本/记忆/状态/发布状态）。
+"""按最新审计规则复审 / 返工复审已完成章节（复用生产管线三路审查口径）。
 
-流程与生产管线审查阶段一致：三路审查（质量 LLM+确定性、原创性 LLM+相似度、
-合规 LLM+初筛）并行；新审查记录写入 reviews / originality_checks /
-compliance_checks，并更新章节最新审查指针，供章节详情与发布复检使用。
-不自动返工、不改写正文、不改章节状态。
+- review_text: 对给定正文执行三路审查（质量 LLM+确定性、原创性 LLM+相似度、
+  合规 LLM+初筛），写入 reviews / originality_checks / compliance_checks 并
+  可选更新章节最新审查指针，不修改正文与章节状态。
+- rereview_chapter: 读取章节当前版本正文复审（只读正文，不改版本/状态）。
+- rework_chapters.py 复用它作为返工后的复审判定。
 
 用法：
   python scripts/rereview_chapters.py --project-id proj_xxx --from-chapter 6 --to-chapter 14
@@ -25,7 +26,7 @@ from app.agents import (compliance_review_agent,  # noqa: E402
 from app.checks import normalize_risk  # noqa: E402
 from app.context import build_chapter_context  # noqa: E402
 from app.db import Database  # noqa: E402
-from app.utils import now, shingle_hashes  # noqa: E402
+from app.utils import count_cjk_words, now, shingle_hashes  # noqa: E402
 
 
 async def _upsert_review_doc(db: Database, col: str, doc: dict) -> None:
@@ -46,27 +47,29 @@ def _severity_counts(items: list[dict]) -> dict:
     return counts
 
 
-async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
-                           batch_id: str, task_id: str) -> dict:
-    chapter = await db.col("chapters").find_one(
-        {"project_id": project_id, "chapter_number": chapter_number})
-    if not chapter:
-        return {"chapter_number": chapter_number, "error": "章节不存在"}
-    ver_no = int(chapter.get("version_count") or 1)
-    ver = await db.col("chapter_versions").find_one(
-        {"chapter_id": chapter["_id"], "version_number": ver_no})
-    text = (ver or {}).get("content") or chapter.get("content") or ""
-    title = (ver or {}).get("title") or chapter.get("title") or f"第{chapter_number}章"
+async def review_text(db: Database, project_id: str, chapter: dict, *,
+                      text: str, title: str, version_number: int,
+                      batch_id: str, task_id: str, round_no: int = 1,
+                      review_kind: str = "rereview",
+                      extra_det_issues: list[dict] | None = None,
+                      update_pointer: bool = True,
+                      ctx: dict | None = None, settings: dict | None = None,
+                      project: dict | None = None) -> dict:
+    """三路审查给定正文并落审查文档；返回判定结果。"""
+    chapter_id = chapter["_id"]
+    chapter_number = int(chapter.get("chapter_number") or 0)
     if not text.strip():
-        return {"chapter_number": chapter_number, "chapter_id": chapter["_id"],
+        return {"chapter_number": chapter_number, "chapter_id": chapter_id,
                 "title": title, "error": "正文为空，无法复审"}
-
-    settings = await db.get_settings(refresh=True)
-    project = await db.col("projects").find_one({"_id": project_id})
+    if settings is None:
+        settings = await db.get_settings(refresh=True)
+    if project is None:
+        project = await db.col("projects").find_one({"_id": project_id})
     if not project:
-        return {"chapter_number": chapter_number, "chapter_id": chapter["_id"],
+        return {"chapter_number": chapter_number, "chapter_id": chapter_id,
                 "title": title, "error": "项目不存在"}
-    ctx = await build_chapter_context(db, project_id, chapter_number)
+    if ctx is None:
+        ctx = await build_chapter_context(db, project_id, chapter_number)
 
     pass_score = float(settings.get("quality_pass_score", 85))
     wc_min = int(settings.get("word_count_min", 2000))
@@ -86,7 +89,8 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
         text, ctx.get("previous_chapter_tail", ""),
         prev_opening=ctx.get("previous_chapter_opening", ""))
     contradictions = checks.detect_contradictions(text, ctx)
-    det_issues = heur["issues"] + dup_open + contradictions
+    extra_det = [dict(i) for i in (extra_det_issues or [])]
+    det_issues = heur["issues"] + dup_open + contradictions + extra_det
     for _di in det_issues:
         _di.setdefault("evidence_verified", True)
         _di.setdefault("source", "deterministic")
@@ -126,13 +130,15 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
 
     q_res, o_res, c_res = await asyncio.gather(
         _leg(quality_review_agent(
-            db, ctx, text, title, task_id=task_id, round_no=1, version_number=ver_no)),
+            db, ctx, text, title, task_id=task_id, round_no=round_no,
+            version_number=version_number)),
         _leg(originality_review_agent(
-            db, ctx, text, task_id=task_id, round_no=1, version_number=ver_no,
+            db, ctx, text, task_id=task_id, round_no=round_no,
+            version_number=version_number,
             compare_docs=internal_sim["top"] + cross_sim["top"])),
         _leg(compliance_review_agent(
-            db, ctx, text, task_id=task_id, round_no=1, version_number=ver_no,
-            prefilter_hits=pre_hits)),
+            db, ctx, text, task_id=task_id, round_no=round_no,
+            version_number=version_number, prefilter_hits=pre_hits)),
         return_exceptions=True)
 
     errors = []
@@ -143,11 +149,20 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
     if isinstance(c_res, Exception):
         errors.append(f"合规审查失败：{c_res}")
     if errors:
-        return {"chapter_number": chapter_number, "chapter_id": chapter["_id"],
-                "title": title, "version_number": ver_no,
-                "word_count": chapter.get("word_count"), "error": "；".join(errors)}
+        return {"chapter_number": chapter_number, "chapter_id": chapter_id,
+                "title": title, "version_number": version_number,
+                "word_count": count_cjk_words(text), "error": "；".join(errors)}
 
     created_at = now()
+    prefix = "【新审计规则返工复审】" if review_kind == "rework" else "【新审计规则复审】"
+    common = {
+        "project_id": project_id, "chapter_id": chapter_id,
+        "chapter_number": chapter_number, "task_id": task_id,
+        "version_number": version_number, "round": round_no,
+        "review_kind": review_kind, "rereview_batch": batch_id,
+        "rereview_rules": "stage2-audit",
+    }
+
     # ---------- 质量 ----------
     q = q_res
     issues = checks.merge_issues(
@@ -155,20 +170,20 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
     q_eval = production.evaluate_quality(
         scores=q["scores"], total=q["llm_total"], pass_score=pass_score,
         issues=issues, det_issues=det_issues, dimension_floor=dimension_floor)
-    rev_id = production._det_id("rev_rr_", batch_id, chapter_number, ver_no)
+    if q_eval["passed"] and hasattr(production, "downgrade_passed_majors"):
+        # 与生产管线同口径：总分达标且无 critical 时 LLM major 降 minor 留痕
+        issues = production.downgrade_passed_majors(issues, det_issues)
+    rev_id = production._det_id("rev_rr_", batch_id, chapter_number, version_number)
     review_doc = {
         "_id": rev_id,
-        "project_id": project_id, "chapter_id": chapter["_id"],
-        "chapter_number": chapter_number, "task_id": task_id,
-        "version_number": ver_no, "round": 1,
+        **common,
         "source": "llm+deterministic",
-        "review_kind": "rereview", "rereview_batch": batch_id,
-        "rereview_rules": "stage2-audit",
         "scores": q["scores"], "total": q["llm_total"], "passed": q_eval["passed"],
         "issues": issues, "deterministic_issues": det_issues,
         "hard_rule_failed": q_eval["hard_rule_failed"],
+        "downgraded_major_count": sum(1 for i in issues if i.get("downgraded")),
         "rule_evaluation": q_eval,
-        "summary": "【新审计规则复审】" + (q["summary"] or ""),
+        "summary": prefix + (q["summary"] or ""),
         "coverage": q.get("coverage"),
         "dimension_floor": q_eval["dimension_floor"],
         "low_dimensions": q_eval["low_dimensions"],
@@ -204,14 +219,10 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
         cross_max_score=cross_sim["max_score"],
         internal_threshold=float(settings.get("originality_internal_threshold", 0.55)),
         cross_threshold=float(settings.get("originality_cross_threshold", 0.55)))
-    orig_id = production._det_id("orig_rr_", batch_id, chapter_number, ver_no)
+    orig_id = production._det_id("orig_rr_", batch_id, chapter_number, version_number)
     orig_doc = {
         "_id": orig_id,
-        "project_id": project_id, "chapter_id": chapter["_id"],
-        "chapter_number": chapter_number, "task_id": task_id,
-        "version_number": ver_no, "round": 1,
-        "review_kind": "rereview", "rereview_batch": batch_id,
-        "rereview_rules": "stage2-audit",
+        **common,
         "internal_similarity": internal_sim, "cross_similarity": cross_sim,
         "duplicate_paragraphs": heur["duplicate_paragraphs"],
         "risk_level": o.get("risk_level", "低"),
@@ -219,7 +230,7 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
         "passed": o_eval["passed"], "rule_evaluation": o_eval,
         "coverage": o.get("coverage"),
         "notes": "本检测基于 8-gram 片段重合与模型审查，仅用于风险提示，不构成绝对原创证明。",
-        "summary": "【新审计规则复审】" + (o.get("summary") or ""),
+        "summary": prefix + (o.get("summary") or ""),
         "created_at": created_at,
     }
     await _upsert_review_doc(db, "originality_checks", orig_doc)
@@ -233,54 +244,51 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
         and v.get("evidence_verified") is not False
         for v in violations if v not in pre_hits)
     c_passed = not c_hard
-    comp_id = production._det_id("comp_rr_", batch_id, chapter_number, ver_no)
+    comp_id = production._det_id("comp_rr_", batch_id, chapter_number, version_number)
     comp_doc = {
         "_id": comp_id,
-        "project_id": project_id, "chapter_id": chapter["_id"],
-        "chapter_number": chapter_number, "task_id": task_id,
-        "version_number": ver_no, "round": 1,
-        "review_kind": "rereview", "rereview_batch": batch_id,
-        "rereview_rules": "stage2-audit",
+        **common,
         "passed": c_passed, "risk_level": c.get("risk_level", "低"),
         "violations": violations, "prefilter_hits": pre_hits,
-        "summary": "【新审计规则复审】" + (c.get("summary") or ""),
+        "summary": prefix + (c.get("summary") or ""),
         "coverage": c.get("coverage"),
         "resolution": None, "created_at": created_at,
     }
     await _upsert_review_doc(db, "compliance_checks", comp_doc)
 
     all_passed = bool(q_eval["passed"] and o_eval["passed"] and c_passed)
-    review_ids = [r["_id"] async for r in db.col("reviews").find(
-        {"chapter_id": chapter["_id"]}).sort("created_at", 1)]
-    await db.col("chapters").update_one(
-        {"_id": chapter["_id"]},
-        {"$set": {
-            "review_ids": review_ids,
-            "originality_check_id": orig_id,
-            "compliance_check_id": comp_id,
-            "rereview_batch": batch_id,
-            "rereview_at": created_at,
-            "rereview_rules": "stage2-audit",
-            "rereview_passed": all_passed,
-            "rereview_quality_score": q["llm_total"],
-            "updated_at": created_at,
-        }})
-    await db.log(
-        "rereview",
-        (f"第{chapter_number}章新规则复审完成：质量 {q['llm_total']} 分"
-         f"（{'通过' if q_eval['passed'] else '不通过'}）、原创性"
-         f"{'通过' if o_eval['passed'] else '不通过'}、合规"
-         f"{'通过' if c_passed else '不通过'}"),
-        level="INFO" if all_passed else "WARNING",
-        project_id=project_id, chapter_number=chapter_number,
-        batch_id=batch_id)
+    if update_pointer:
+        review_ids = [r["_id"] async for r in db.col("reviews").find(
+            {"chapter_id": chapter_id}).sort("created_at", 1)]
+        await db.col("chapters").update_one(
+            {"_id": chapter_id},
+            {"$set": {
+                "review_ids": review_ids,
+                "originality_check_id": orig_id,
+                "compliance_check_id": comp_id,
+                "rereview_batch": batch_id,
+                "rereview_at": created_at,
+                "rereview_rules": "stage2-audit",
+                "rereview_passed": all_passed,
+                "rereview_quality_score": q["llm_total"],
+                "updated_at": created_at,
+            }})
+        await db.log(
+            "rereview",
+            (f"第{chapter_number}章新规则复审完成：质量 {q['llm_total']} 分"
+             f"（{'通过' if q_eval['passed'] else '不通过'}）、原创性"
+             f"{'通过' if o_eval['passed'] else '不通过'}、合规"
+             f"{'通过' if c_passed else '不通过'}"),
+            level="INFO" if all_passed else "WARNING",
+            project_id=project_id, chapter_number=chapter_number,
+            batch_id=batch_id)
 
     return {
         "chapter_number": chapter_number,
-        "chapter_id": chapter["_id"],
+        "chapter_id": chapter_id,
         "title": title,
-        "version_number": ver_no,
-        "word_count": chapter.get("word_count"),
+        "version_number": version_number,
+        "word_count": count_cjk_words(text),
         "all_passed": all_passed,
         "quality": {
             "passed": q_eval["passed"],
@@ -315,6 +323,26 @@ async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
         },
         "review_ids": {"review": rev_id, "originality": orig_id, "compliance": comp_id},
     }
+
+
+async def rereview_chapter(db: Database, project_id: str, chapter_number: int,
+                           batch_id: str, task_id: str) -> dict:
+    chapter = await db.col("chapters").find_one(
+        {"project_id": project_id, "chapter_number": chapter_number})
+    if not chapter:
+        return {"chapter_number": chapter_number, "error": "章节不存在"}
+    ver_no = int(chapter.get("version_count") or 1)
+    ver = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter["_id"], "version_number": ver_no})
+    text = (ver or {}).get("content") or chapter.get("content") or ""
+    title = (ver or {}).get("title") or chapter.get("title") or f"第{chapter_number}章"
+    if not text.strip():
+        return {"chapter_number": chapter_number, "chapter_id": chapter["_id"],
+                "title": title, "error": "正文为空，无法复审"}
+    return await review_text(
+        db, project_id, chapter, text=text, title=title, version_number=ver_no,
+        batch_id=batch_id, task_id=task_id, round_no=1,
+        review_kind="rereview", update_pointer=True)
 
 
 async def main_async(args) -> int:

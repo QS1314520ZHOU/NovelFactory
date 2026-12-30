@@ -105,15 +105,33 @@ async def build_chapter_context(db: Database, project_id: str, chapter_number: i
     # bible facts 读回：长期事实常驻（带章号的只取本章之前，防未来泄漏；
     # 存量无章号事实视为既定设定读回）
     bible_facts: list[str] = []
+    future_tagged: set[str] = set()
     for rec in bible.get("fact_records") or []:
         if isinstance(rec, dict) and rec.get("fact"):
             ch = rec.get("chapter")
             if isinstance(ch, int) and ch >= chapter_number:
+                future_tagged.add(str(rec["fact"]))
                 continue
             bible_facts.append(str(rec["fact"]))
+    # 存量 bible.facts 为无章号累积事实，可能混入本章之后才发生的事实；
+    # 仅排除“只出现在本章及以后记忆里”的事实，避免复审旧章时把未来状态当既定前提。
+    prior_mem_facts: set[str] = set()
+    future_mem_facts: set[str] = set()
+    async for _fm in db.col("story_memories").find(
+            {"project_id": project_id}, {"chapter_number": 1, "facts": 1}):
+        _mch = _fm.get("chapter_number")
+        if not isinstance(_mch, int):
+            continue
+        _bucket = prior_mem_facts if _mch < chapter_number else future_mem_facts
+        for _f in _fm.get("facts") or []:
+            _bucket.add(str(_f))
+    future_only_facts = future_mem_facts - prior_mem_facts
     for f in bible.get("facts") or []:
-        if str(f) not in bible_facts:
-            bible_facts.append(str(f))
+        fs = str(f)
+        if fs in future_tagged or fs in future_only_facts:
+            continue
+        if fs not in bible_facts:
+            bible_facts.append(fs)
     for f in bible_facts:
         if f not in _seen_f:
             _seen_f.add(f)
