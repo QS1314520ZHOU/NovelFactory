@@ -272,12 +272,28 @@ class Database:
         merged = dict(config.DEFAULT_SETTINGS)
         merged["model_assignments"] = {}
         version = 0
+        _pass88_migrated = False
         try:
             async for doc in self.db["system_settings"].find({}):
                 if doc["_id"] == "__settings_version__":
                     version = int(doc.get("value") or 0)
+                elif doc["_id"] == "__short_story_pass_88_migrated__":
+                    _pass88_migrated = True
                 elif doc["_id"] in merged:
                     merged[doc["_id"]] = doc.get("value")
+            if not _pass88_migrated:
+                # 一次性迁移：存量库保存的旧默认投稿线90降为88（Qin定版）；
+                # 迁移后用户再手动改回90不受影响。
+                if merged.get("short_story_pass_score") == 90:
+                    merged["short_story_pass_score"] = 88
+                    await self.db["system_settings"].update_one(
+                        {"_id": "short_story_pass_score"},
+                        {"$set": {"value": 88, "updated_at": now()}},
+                        upsert=True)
+                await self.db["system_settings"].update_one(
+                    {"_id": "__short_story_pass_88_migrated__"},
+                    {"$set": {"value": True, "updated_at": now()}},
+                    upsert=True)
         except Exception:
             # 读取失败不写缓存，避免启动时 DB 抖动把默认值钉死
             logger.exception("read system_settings failed, using defaults without caching")

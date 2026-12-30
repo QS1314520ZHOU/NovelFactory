@@ -27,9 +27,8 @@ from .production import (LeaseLost, TaskCancelled, TaskPaused, _det_id,
                          _refresh_task, _save_checkpoint, downgrade_passed_majors,
                          evaluate_originality, evaluate_quality,
                          select_best_candidate)
-from .utils import (count_cjk_words, format_publish_text, new_id,
-                    normalize_paragraphs, now, safe_json_dumps, serialize,
-                    shingle_hashes)
+from .utils import (chapter_heading, count_cjk_words, new_id, normalize_paragraphs, now, safe_json_dumps,
+                    serialize, shingle_hashes, split_paragraphs)
 
 logger = logging.getLogger("novelfactory.short_story")
 
@@ -171,11 +170,25 @@ SEGMENT_TOLERANCE_RATIO = 1.15
 TOTAL_TOLERANCE_RATIO = 1.15
 
 
+CHAPTER_TARGET_WORDS = 2500
+CHAPTER_MAX_WORDS = 3000
+# 章节标题行按计入投稿字数保守预留：每章「第N章 标题」约14字。
+CHAPTER_HEADING_WORDS_ESTIMATE = 14
+
+
+def chapter_heading_allowance(words: int) -> int:
+    """按每章约2500字估算章节标题行字数（档位判定保守计入）。"""
+    chapters = max(5, -(-max(0, int(words or 0)) // CHAPTER_TARGET_WORDS) + 2)
+    return chapters * CHAPTER_HEADING_WORDS_ESTIMATE
+
+
 def hard_word_cap(target_words: int, target_tier: str | None = None) -> int:
+    """正文字数硬上限；贴档位上限时预留章节标题行字数，避免加标题超档。"""
     cap = int(round(int(target_words) * TOTAL_TOLERANCE_RATIO))
     if target_tier in TIER_RANGES:
-        cap = min(cap, TIER_RANGES[target_tier][1])
-    return max(int(target_words), cap)
+        cap = min(cap, TIER_RANGES[target_tier][1]
+                  - chapter_heading_allowance(target_words))
+    return max(1000, cap)
 
 
 def segment_hard_max(segment_target: int) -> int:
@@ -331,6 +344,9 @@ def normalize_outline(raw, target_words: int, premise: str = "",
             # 段名按五段式模板定版（困境钩子/矛盾升级/秘密揭露·重大选择/
             # 冲突爆发·核心反转/情绪兑现·收束），模型自拟段名不保留
             "name": SEGMENT_NAMES[i],
+            # 读者可见章标题（投稿目录用），内部段名绝不作章标题
+            "chapter_title": _derived_chapter_title(
+                {**seg, "summary": seg.get("summary") or ""}, i),
             "target_words": words[i],
             "hook": str(seg.get("hook") or "").strip()[:300],
             "unlock_point": str(seg.get("unlock_point") or "").strip()[:300],
@@ -455,6 +471,159 @@ def split_text_by_outline(text: str, outline: list[dict]) -> list[str]:
     return ["\n\n".join(p) for p in parts]
 
 
+# ==================== 章节目录（番茄后台自动划分） ====================
+# 格式与长篇发布一致：「第N章 标题」阿拉伯数字、标题单独一行、段间空行，
+# 粘贴到番茄后台可自动划分章节目录。章标题是读者可见文案，禁止内部段名。
+_INTERNAL_TITLE_WORDS = (
+    "钩子段", "困境钩子", "矛盾升级", "秘密揭露", "重大选择",
+    "冲突爆发", "核心反转", "情绪兑现", "收束段", "解锁点",
+    "五段式", "大纲", "概要", "第1段", "第2段", "第3段", "第4段", "第5段")
+_FALLBACK_CHAPTER_TITLES = ["风波骤起", "步步紧逼", "真相一角",
+                            "正面交锋", "尘埃落定"]
+_CHAPTER_HEADING_RE = re.compile(
+    r"^第\s*([0-9]+|[一二三四五六七八九十百]+)\s*章(?:\s+|[:：、.．]\s*)?(.*?)\s*$")
+_CN_NUMERALS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+
+
+def clean_chapter_title(raw, fallback: str = "") -> str:
+    """清洗读者可见章标题：去章号前缀/标点，内部词与超长句不采用。"""
+    title = str(raw or "").strip().strip("《》「」『』\"'“”‘’ ")
+    m = _CHAPTER_HEADING_RE.match(title)
+    if m:
+        title = (m.group(2) or "").strip()
+    title = re.split(r"[。！？!?\n]", title)[0].strip(" ，、；：:·-—")
+    if not title or len(title) > 24 or any(
+            w in title for w in _INTERNAL_TITLE_WORDS):
+        return fallback
+    return title
+
+
+def _derived_chapter_title(seg: dict, index: int) -> str:
+    """存量大纲无章标题时从钩子/反转/概要首个短分句派生，派生不出用兜底。"""
+    fallback = _FALLBACK_CHAPTER_TITLES[index % len(_FALLBACK_CHAPTER_TITLES)]
+    for key in ("chapter_title", "title", "hook", "reversal", "summary"):
+        raw = str((seg or {}).get(key) or "").strip()
+        if not raw:
+            continue
+        clause = re.split(r"[，。；：、！？!?\n]", raw)[0].strip()
+        title = clean_chapter_title(clause, "")
+        # 概要常是整句叙述，只接受短分句作标题，避免目录像摘要
+        if title and 2 <= len(title) <= 16:
+            return title
+    return fallback
+
+
+def _split_paragraphs_to_chapters(paras: list[str]) -> list[list[str]]:
+    """段落边界自然分章：每章约2500字、不超过约3000字（单段超长除外）。"""
+    if not paras:
+        return []
+    total = sum(count_cjk_words(p) for p in paras)
+    if total <= CHAPTER_MAX_WORDS:
+        return [paras]
+    n = max(2, -(-total // CHAPTER_MAX_WORDS))
+    target = total / n
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_words = 0
+    for para in paras:
+        w = count_cjk_words(para)
+        # 已达目标且剩余段落够分后续章节时切章；避免尾章过小
+        if cur and cur_words >= target and len(chunks) < n - 1:
+            chunks.append(cur)
+            cur, cur_words = [], 0
+        cur.append(para)
+        cur_words += w
+    if cur:
+        chunks.append(cur)
+    # 尾章过小（<800字）并入前一章，避免目录出现碎章
+    if len(chunks) > 1 and sum(count_cjk_words(p) for p in chunks[-1]) < 800:
+        chunks[-2].extend(chunks.pop())
+    return chunks
+
+
+def build_chapter_directory(story: dict, body: str) -> dict:
+    """给短故事正文加章节目录（纯函数，存量稿投稿包生成时自动补）。
+
+    五段式大纲对应五章起步，段内超约3000字再自然分章；已有章节标题行
+    的正文保留原划分并统一为「第N章 标题」。返回 chapters 目录清单、
+    copy_text（含标题行、段间空行）、正文/标题行/投稿总字数。
+    标题行字数按计入投稿字数保守口径统计，档位判定用投稿总字数。
+    """
+    normalized = normalize_paragraphs(body or "")
+    paras = split_paragraphs(normalized)
+    story_title = str((story or {}).get("title") or "").strip()
+    if paras and story_title and paras[0] == story_title:
+        paras = paras[1:]  # 作品名在后台单独填，正文从第一章开始
+    if not paras:
+        return {"chapters": [], "copy_text": "", "body_words": 0,
+                "heading_words": 0, "publish_words": 0}
+    # 已有章节标题：保留原划分
+    existing: list[tuple[str, list[str]]] = []
+    cur_title, cur_paras = None, []
+    for para in paras:
+        m = _CHAPTER_HEADING_RE.match(para) if len(para) <= 40 else None
+        if m:
+            if cur_title is not None or cur_paras:
+                existing.append((cur_title or "", cur_paras))
+            cur_title = clean_chapter_title(m.group(2) or "", "")
+            cur_paras = []
+        else:
+            cur_paras.append(para)
+    if cur_title is not None or cur_paras:
+        existing.append((cur_title or "", cur_paras))
+    raw_chapters: list[tuple[str, list[str]]] = []
+    if len([1 for t, ps in existing if ps]) >= 2 and existing[0][0]:
+        for i, (title, ps) in enumerate(existing):
+            if ps:
+                raw_chapters.append((
+                    title or _FALLBACK_CHAPTER_TITLES[
+                        i % len(_FALLBACK_CHAPTER_TITLES)], ps))
+    else:
+        outline = [s for s in ((story or {}).get("outline") or [])
+                   if isinstance(s, dict)]
+        if len(outline) == 5:
+            segment_texts = split_text_by_outline(
+                "\n\n".join(paras), outline)
+            for i, seg_text in enumerate(segment_texts):
+                seg_paras = split_paragraphs(seg_text)
+                if not seg_paras:
+                    continue
+                base = _derived_chapter_title(outline[i], i)
+                chunks = _split_paragraphs_to_chapters(seg_paras)
+                for j, chunk in enumerate(chunks):
+                    title = base if j == 0 else (
+                        f"{base}（{_CN_NUMERALS[j] if j < len(_CN_NUMERALS) else j + 1}）")
+                    raw_chapters.append((title, chunk))
+        else:
+            chunks = _split_paragraphs_to_chapters(paras)
+            for i, chunk in enumerate(chunks):
+                raw_chapters.append((
+                    _derived_chapter_title({}, i), chunk))
+    chapters, blocks = [], []
+    offset = 0
+    for i, (title, ps) in enumerate(raw_chapters, start=1):
+        heading = chapter_heading(i, title)
+        text = "\n\n".join(ps)
+        body_words = count_cjk_words(text)
+        heading_words = count_cjk_words(heading)
+        chapters.append({
+            "number": i, "title": title, "heading": heading,
+            "word_count": body_words, "heading_words": heading_words,
+            "publish_words": body_words + heading_words,
+            "start_word_offset": offset,
+        })
+        offset += body_words + heading_words
+        blocks.append(f"{heading}\n\n{text}")
+    copy_text = "\n\n".join(blocks) + "\n"
+    return {
+        "chapters": chapters,
+        "copy_text": copy_text,
+        "body_words": sum(c["word_count"] for c in chapters),
+        "heading_words": sum(c["heading_words"] for c in chapters),
+        "publish_words": count_cjk_words(copy_text),
+    }
+
+
 # ==================== 投稿包 ====================
 def build_submission_package(story: dict, content: str | None = None) -> dict:
     """投稿包（纯函数）：标题候选/简介/题材/标签/字数档位/复制文本/清单。
@@ -463,7 +632,13 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
     字符串列表；tier 与 word_tier 同为档位 dict，另附 tier_key 字符串。
     """
     body = content if content is not None else (story.get("content") or "")
-    actual = count_cjk_words(body) if body else int(story.get("actual_words") or 0)
+    # 章节目录：存量稿在此自动补「第N章 标题」，不重跑生成；
+    # 标题行字数按计入投稿字数保守口径，档位判定用含标题总字数。
+    directory = build_chapter_directory(story, body) if body else {
+        "chapters": [], "copy_text": "", "body_words": 0,
+        "heading_words": 0, "publish_words": 0}
+    actual = directory["publish_words"] if body else int(
+        story.get("actual_words") or 0)
     wt = word_tier(actual, story.get("target_tier"), story.get("target_words"))
     titles: list[str] = []
     for t in [story.get("title")] + list(story.get("title_candidates") or []):
@@ -477,6 +652,12 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
     elif story.get("status") != "ready":
         warnings.append(f"短故事当前状态为 {story.get('status')}，"
                         "未生成完成前投稿包仅供预览")
+    if directory["chapters"]:
+        warnings.append(
+            f"正文已按章节目录划分 {len(directory['chapters'])} 章"
+            "（「第N章 标题」单独一行，粘贴到番茄后台可自动划分目录）；"
+            f"章节标题行 {directory['heading_words']} 字按计入投稿字数"
+            "保守统计，档位判定与试读节点均以含标题总字数为准")
     warnings.append("字数档位为千字万金第五期活动口径（2026-11-21至2027-01-31），"
                     "非长期通用规则；保底80-500+/100-700+元/千字需编辑评估、"
                     "非自动获得，不要把最高档当预期收入")
@@ -504,7 +685,12 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
     checklist = [
         {"key": "word_count", "label": "完本字数达到一般签约申请约6000字条件（不保证签约）",
          "passed": actual >= SIGNING_MIN_WORDS,
-         "detail": f"实际 {actual} 字"},
+         "detail": f"含章节标题共 {actual} 字（正文 {directory['body_words']} 字"
+                   f"+标题行 {directory['heading_words']} 字）"},
+        {"key": "chapter_directory", "label": "章节目录（第N章 标题，粘贴自动划分）",
+         "passed": bool(directory["chapters"]),
+         "detail": "；".join(c["heading"] for c in directory["chapters"][:8])
+                   or "暂无正文"},
         {"key": "tier", "label": "字数落入目标活动档位（第五期，非长期通用）",
          "passed": bool(wt["matches_target"]),
          "detail": f"目标{TIER_LABELS.get(story.get('target_tier'), '')}，"
@@ -532,7 +718,7 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
          "detail": "千字万金第五期活动须在截止前完成签约，保底需编辑评估、"
                    "非自动获得，不把最高档当预期收入"},
         {"key": "quality_score",
-         "label": "严格审核总分达到投稿线90分（长篇85分口径不适用）",
+         "label": "严格审核总分达到投稿线88分（长篇85分口径不适用）",
          "passed": bool((story.get("submission_quality") or {}).get("passed")),
          "detail": (f"投稿质量分 {(story.get('submission_quality') or {}).get('score')}，"
                     f"投稿线 {(story.get('submission_quality') or {}).get('pass_score', SHORT_STORY_PASS_SCORE)}，"
@@ -540,8 +726,8 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
                    if story.get("submission_quality")
                    else "尚未生成审查，暂无投稿质量分"},
     ]
-    trial_node = compute_trial_reading_node(body, story.get("outline")) \
-        if body else None
+    trial_node = compute_trial_reading_node(
+        directory["copy_text"], story.get("outline")) if body else None
     metrics_in = story.get("submission_metrics") or {}
     review_metrics = {
         "reads": metrics_in.get("reads"),
@@ -559,6 +745,13 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
         "genre": story.get("genre") or "",
         "tags": list(story.get("tags") or []),
         "actual_words": actual,
+        "body_words": directory["body_words"],
+        "chapter_heading_words": directory["heading_words"],
+        "publish_words": actual,
+        "word_count_note": "章节标题行字数按计入投稿字数保守统计；"
+                           "档位判定与试读节点以含标题总字数为准",
+        "chapters": directory["chapters"],
+        "chapter_directory": directory["chapters"],
         "target_tier": story.get("target_tier"),
         "target_words": story.get("target_words"),
         # tier_key 以目标档为准（实际落入档位另记 actual_tier_key）
@@ -566,8 +759,7 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
         "actual_tier_key": wt["tier"], "word_tier": wt,
         "status": story.get("status"),
         "submission_status": story.get("submission_status") or "not_submitted",
-        "copy_text": format_publish_text(story.get("title") or "", body)
-                     if body else "",
+        "copy_text": directory["copy_text"],
         "checklist": checklist,
         "trial_reading_node": trial_node,
         "review_metrics": review_metrics,
@@ -624,13 +816,16 @@ def serialize_story(story: dict, *, detail: bool = False,
 
 
 # ==================== 投稿质量分 / 多指标选优 / 严格门禁 ====================
-# Qin 定版：短故事投稿线 90 分（独立常量/设置 short_story_pass_score，
-# 默认90），与长篇 quality_pass_score=85 明确区分、互不影响。
-# 进投稿包 ready 须同时满足：严格审核总分（审查总分与投稿质量分）>=90、
+# Qin 定版：短故事投稿线 88 分（独立常量/设置 short_story_pass_score，
+# 默认88），与长篇 quality_pass_score=85 明确区分、互不影响。
+# 原90线卡在模型分数上限附近（89.9差0.1淘汰），审稿分虚高又波动，
+# 故降到88；贴线区（>=86且<88）返工耗尽后自动多润色一轮选优，
+# 润色后达88进投稿包，仍不达再淘汰留痕；<86正常返工耗尽淘汰。
+# 进投稿包 ready 须同时满足：严格审核总分（审查总分与投稿质量分）>=88、
 # 无 critical、无连续性 major、无合规红线、关键维度（开篇钩子/解锁/
-# 冲突/反转/结局兑现）不低于下限80。低于90自动返工，耗尽淘汰留痕，
-# 宁缺毋滥，不沿用长篇自动选优放行口径。
-SHORT_STORY_PASS_SCORE = 90.0
+# 冲突/反转/结局兑现）不低于下限80、字数落档、试读节点合规。
+SHORT_STORY_PASS_SCORE = 88.0
+NEAR_LINE_POLISH_FLOOR = 86.0  # 贴线润色区下限（投稿线88时为86-88）
 SUBMISSION_SCORE_LINE = SHORT_STORY_PASS_SCORE  # 兼容旧命名
 KEY_DIMENSION_FLOOR = 80.0
 KEY_DIMENSIONS = ("hook", "unlock", "conflict", "reversal", "ending")
@@ -672,9 +867,9 @@ def _evidenced(issue: dict) -> bool:
 def evaluate_submission_gate(metrics: dict, *,
                              pass_score: float = SHORT_STORY_PASS_SCORE,
                              dimension_floor: float = KEY_DIMENSION_FLOOR) -> dict:
-    """投稿门禁纯函数：总分>=pass_score(90) + 关键维度>=下限(80) +
-    无硬项淘汰原因，才 passed。89分不进、90分达标进、90分关键维度
-    低于下限不进、90分连续性major不进（硬项在 elimination_reasons）。"""
+    """投稿门禁纯函数：总分>=pass_score(88) + 关键维度>=下限(80) +
+    无硬项淘汰原因，才 passed。89.9/88分达标进、87分贴线润色、
+    关键维度低于下限不进、连续性major不进（硬项在 elimination_reasons）。"""
     score = float(metrics.get("score", metrics.get("submission_score") or 0))
     review_total = float(metrics.get("review_total") or 0)
     dims = metrics.get("dimensions") or {}
@@ -705,6 +900,24 @@ def evaluate_submission_gate(metrics: dict, *,
             "elimination_reasons": reasons}
 
 
+def is_near_line_polish(metrics: dict,
+                        pass_score: float = SHORT_STORY_PASS_SCORE) -> bool:
+    """贴线区判定：分数在[86,88)且只有分数未达线、无硬伤才多润色一轮。
+
+    关键维度<80、critical、连续性major、合规/原创/档位/试读等硬项
+    存在时不走贴线润色，仍按严格审核返工/淘汰。
+    """
+    if not metrics or metrics.get("passed_submission_line"):
+        return False
+    floor = min(NEAR_LINE_POLISH_FLOOR, float(pass_score) - 2.0)
+    scores = [float(metrics.get(k) or 0)
+              for k in ("score", "review_total")]
+    if min(scores) < floor or min(scores) >= float(pass_score):
+        return False
+    codes = {r.get("code") for r in metrics.get("elimination_reasons") or []}
+    return codes <= {"score_below_line", "review_total_below_line"}
+
+
 def compute_quality_metrics(text: str, outline: list[dict] | None,
                             scores: dict | None,
                             det_issues: list[dict] | None, *,
@@ -720,7 +933,7 @@ def compute_quality_metrics(text: str, outline: list[dict] | None,
 
     dimensions: hook/unlock/conflict/reversal/ending/continuity/water/
     typo/compliance/tier。投稿质量分 = 审查总分40% + 十维度加权60%；
-    门禁另要求审查总分与投稿质量分均>=90（见 evaluate_submission_gate）。
+    门禁另要求审查总分与投稿质量分均>=88（见 evaluate_submission_gate）。
     """
     body = (text or "").strip()
     scores = scores or {}
@@ -796,7 +1009,10 @@ def compute_quality_metrics(text: str, outline: list[dict] | None,
                        and _evidenced(v)]
     compliance = 100.0 if compliance_passed and not compliance_hard else \
         _clamp100(60 - len(compliance_hard) * 20)
-    actual = count_cjk_words(body)
+    # 档位口径与投稿包一致：含章节标题行总字数（保守计入）
+    _directory = build_chapter_directory({"outline": outline}, body) \
+        if body else {"publish_words": 0, "copy_text": ""}
+    actual = _directory["publish_words"] or count_cjk_words(body)
     wt = word_tier(actual, target_tier, target_words)
     if wt["matches_target"]:
         tier = 100.0
@@ -864,7 +1080,8 @@ def compute_quality_metrics(text: str, outline: list[dict] | None,
                + (f"，目标{TIER_LABELS.get(target_tier, '')}"
                   if target_tier else ""),
                ";".join(wt["warnings"]))
-    trial = compute_trial_reading_node(body, outline) if body else None
+    trial = compute_trial_reading_node(
+        _directory["copy_text"] or body, outline) if body else None
     if body and actual >= SIGNING_MIN_WORDS and trial is None:
         reason("trial_node_invalid", "unlock",
                "试读节点不合规：无法在前30%之后、结尾之前取到段落边界")
@@ -1041,7 +1258,9 @@ def compute_trial_reading_node(content: str,
         cum.append(acc)
     # 候选结束段：占比>30% 且不是最后一段
     candidates = [i for i in range(len(paras) - 1)
-                  if cum[i] / total > 0.30]
+                  if cum[i] / total > 0.30
+                  and not (len(paras[i]) <= 40
+                           and _CHAPTER_HEADING_RE.match(paras[i]))]
     if not candidates:
         return None
     chosen, reason = None, ""
@@ -1052,6 +1271,8 @@ def compute_trial_reading_node(content: str,
         if pct > 0.65:
             break
         nxt = paras[i + 1] if i + 1 < len(paras) else ""
+        if len(nxt) <= 40 and _CHAPTER_HEADING_RE.match(nxt):
+            nxt = paras[i + 2] if i + 2 < len(paras) else ""
         if checks._SHORT_UNLOCK.search(nxt) or \
                 re.search(r"突然|忽然|竟然|没想到|原来|真相|秘密|摊牌|揭穿", nxt):
             chosen = i
@@ -1111,8 +1332,11 @@ async def outline_agent(db: Database, story: dict, task_id: str | None) -> dict:
         "\"role\":\"主角|配角|反派|其他\",\"identity\":str,\"personality\":str,"
         "\"motivation\":str}],\"world\":str,\"core_conflict\":str,"
         "\"ending_reversal\":str,\"theme\":str},"
-        "\"outline\":[{\"name\":str,\"target_words\":int,\"hook\":str,"
-        "\"unlock_point\":str,\"reversal\":str,\"summary\":str} x5]}")
+        "\"outline\":[{\"name\":str,\"chapter_title\":str,"
+        "\"target_words\":int,\"hook\":str,"
+        "\"unlock_point\":str,\"reversal\":str,\"summary\":str} x5]}；"
+        "chapter_title 是读者可见的章节标题（4-14字，有悬念感，"
+        "禁止写钩子段/矛盾升级等内部结构词）")
     user = (_story_brief(story)
             + f"\n请按目标 {story.get('target_words')} 字设计五段式大纲，"
               "每段 target_words 之和约等于目标字数；困境钩子段写清开篇核心困境，"
@@ -2134,7 +2358,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         settings = await db.get_settings()
         if not task.get("max_rework_explicit"):
             max_rework = int(settings.get("max_rework_rounds", 3))
-        # 短故事投稿线90（short_story_pass_score），不用长篇85口径
+        # 短故事投稿线88（short_story_pass_score），不用长篇85口径
         pass_score = float(settings.get("short_story_pass_score",
                                         SHORT_STORY_PASS_SCORE))
         text = checkpoint.get("current_content") or ""
@@ -2362,6 +2586,59 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                     f"投稿质量分{metrics['submission_score']}，原创{o_passed}，"
                     f"合规{c_passed}），进入第{rework_done + 1}轮返工")
                 continue
+            # 贴线润色：返工耗尽后选优稿在86-88且无硬伤，自动多润色
+            # 一轮选优（只跑一次）；润色后达88进投稿包，仍不达再淘汰。
+            _best_pre = select_best_candidate(candidates)
+            _best_metrics = _best_pre.get("metrics") or {}
+            if not checkpoint.get("near_line_polish_done") \
+                    and is_near_line_polish(_best_metrics, pass_score) \
+                    and _best_pre.get("originality_passed", True) \
+                    and _best_pre.get("compliance_passed", True) \
+                    and not _best_pre.get("critical_count") \
+                    and not _best_pre.get("continuity_major_count"):
+                _limit = int(settings.get("max_llm_calls_per_task") or 0)
+                _budget_ok = True
+                if _limit > 0:
+                    _used = await db.col("model_usage").count_documents(
+                        {"task_id": task_id})
+                    _need = 5 + 3 * review_chunk_count(
+                        hard_word_cap(target_words,
+                                      story.get("target_tier")))
+                    _budget_ok = _used + _need <= _limit
+                if _budget_ok:
+                    _bver = await db.col("short_story_versions").find_one(
+                        {"story_id": story_id,
+                         "version_number": _best_pre["version_number"]})
+                    if _bver and _bver.get("content"):
+                        checkpoint.update({
+                            "near_line_polish_done": True,
+                            "stage": "revising",
+                            "current_content": _bver["content"],
+                            "current_version_id": _bver["_id"],
+                            "current_version_number":
+                                int(_best_pre["version_number"]),
+                            "pending_issues": [{
+                                "type": "贴线润色", "category": "short_story",
+                                "severity": "major",
+                                "evidence_verified": True,
+                                "evidence": (
+                                    f"投稿质量分 {_best_metrics.get('score')} / "
+                                    f"严格审核总分 {_best_metrics.get('review_total')}，"
+                                    f"在贴线区86-{pass_score:g}，自动多润色一轮"),
+                                "location": "全篇",
+                                "suggestion": "只做润色提升：强化开篇钩子、冲突"
+                                              "清晰度、反转合理性与结局情绪兑现，"
+                                              "删重复注水，不改剧情走向与字数档位"}]})
+                        await save()
+                        await db.log(
+                            "short_story",
+                            f"短故事贴线（{_best_metrics.get('score')}分，"
+                            f"投稿线{pass_score:g}），自动多润色一轮选优",
+                            project_id=story_id, task_id=task_id)
+                        await transition(
+                            "REVISING",
+                            "贴线自动多润色一轮（86-88选优，不直接淘汰）")
+                        continue
             # 返工耗尽：多指标自动选优；选优后仍低于投稿线→淘汰不凑数
             best = select_best_candidate(candidates)
             bver = await db.col("short_story_versions").find_one(
@@ -2420,7 +2697,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                         "dimension_floor": KEY_DIMENSION_FLOOR,
                         "dimensions": metrics.get("dimensions"),
                         "version_number": ver_no, "at": now(),
-                        "note": "返工耗尽仍未达投稿线90，淘汰/不建议投稿，"
+                        "note": "返工耗尽仍未达投稿线88，淘汰/不建议投稿，"
                                 "不进投稿包ready"},
                     actual_words=count_cjk_words(text),
                     current_version_id=checkpoint.get("current_version_id"),

@@ -1,4 +1,4 @@
-"""番茄短故事回归：档位决策/五段大纲/严格审核90分门禁/淘汰/试读节点/
+"""番茄短故事回归：档位决策/五段大纲/严格审核88分门禁/贴线润色/淘汰/试读节点/
 多指标选优/投稿包与复盘回填/候选转入/与长篇数据隔离/全流程状态机。"""
 from __future__ import annotations
 
@@ -93,23 +93,27 @@ def test_short_story_checks_hook_and_unlock():
                for i in issues)
 
 
-def test_submission_gate_90_line():
+def test_submission_gate_88_line():
     outline, text = _outline(), _text()
-    # 89分不进投稿包（审查总分低于90）
-    m89 = ss.compute_quality_metrics(
-        text, outline, _scores(89), [], target_tier="ultra_short",
+    # 89.9/88分达标进投稿包（原90线卡模型分数上限，已降88）
+    for v in (89.9, 88):
+        m = ss.compute_quality_metrics(
+            text, outline, _scores(v), [], target_tier="ultra_short",
+            target_words=8000)
+        assert m["review_total"] == v and m["passed"] is True, m
+        assert m["pass_score"] == 88
+    # 87分贴线区：不直接淘汰，标记贴线润色
+    m87 = ss.compute_quality_metrics(
+        text, outline, _scores(87), [], target_tier="ultra_short",
         target_words=8000)
-    assert m89["review_total"] == 89
-    assert m89["passed"] is False
-    assert any(r["code"] == "review_total_below_line"
-               for r in m89["elimination_reasons"])
-    # 90分达标进投稿包
-    m90 = ss.compute_quality_metrics(
-        text, outline, _scores(90), [], target_tier="ultra_short",
+    assert m87["passed"] is False
+    assert ss.is_near_line_polish(m87) is True
+    # 84分低于贴线区，不走贴线润色
+    m84 = ss.compute_quality_metrics(
+        text, outline, _scores(84), [], target_tier="ultra_short",
         target_words=8000)
-    assert m90["score"] >= 90 and m90["passed"] is True, m90
-    assert m90["pass_score"] == 90
-    # 90分但关键维度（反转）低于下限80不进
+    assert ss.is_near_line_polish(m84) is False
+    # 达标分但关键维度（反转）低于下限80仍不进
     scores = _scores(98)
     scores["plot_advance"] = 50
     m_dim = ss.compute_quality_metrics(
@@ -120,7 +124,7 @@ def test_submission_gate_90_line():
     assert m_dim["passed"] is False
     assert any(r["code"] == "dimension_floor_reversal"
                for r in m_dim["elimination_reasons"])
-    # 90分但连续性major（有证据）不进
+    # 达标分但连续性major（有证据）不进
     m_cont = ss.compute_quality_metrics(
         text, outline, _scores(92), [],
         all_issues=[{"type": "时间线矛盾", "category": "continuity",
@@ -142,10 +146,15 @@ def test_submission_gate_90_line():
     assert m_unverified["passed"] is True, m_unverified
     # 门禁纯函数边界
     gate = ss.evaluate_submission_gate(
-        {"score": 89.9, "review_total": 95,
+        {"score": 89.9, "review_total": 89.9,
          "dimensions": {k: 90 for k in ss.KEY_DIMENSIONS},
          "elimination_reasons": []})
-    assert gate["passed"] is False and gate["pass_score"] == 90
+    assert gate["passed"] is True and gate["pass_score"] == 88
+    gate87 = ss.evaluate_submission_gate(
+        {"score": 87, "review_total": 87,
+         "dimensions": {k: 90 for k in ss.KEY_DIMENSIONS},
+         "elimination_reasons": []})
+    assert gate87["passed"] is False
 
 
 def test_trial_reading_node_constraints():
@@ -228,14 +237,20 @@ async def test_full_flow_ready_package_and_review_metrics(api):
     assert detail["setting_card"]["characters"]
     assert detail["versions"] and detail["reviews"]
     quality = detail["submission_quality"]
-    assert quality["pass_score"] == 90 and quality["passed"] is True
+    assert quality["pass_score"] == 88 and quality["passed"] is True
     assert set(quality["dimensions"]) == {
         "hook", "unlock", "conflict", "reversal", "ending",
         "continuity", "water", "typo", "compliance", "tier"}
     pkg = data(await api["client"].get(
         api["api"] + f"/short-stories/{sid}/submission-package"))
-    assert pkg["pass_score"] == 90
-    assert pkg["titles"] and pkg["copy_text"].startswith("被逼离婚后")
+    assert pkg["pass_score"] == 88
+    assert pkg["titles"] and pkg["copy_text"].startswith("第1章 ")
+    assert pkg["chapters"] and pkg["chapter_directory"] == pkg["chapters"]
+    assert all(c["heading"].startswith(f"第{c['number']}章 ")
+               for c in pkg["chapters"])
+    assert pkg["publish_words"] == pkg["actual_words"]
+    assert pkg["body_words"] + pkg["chapter_heading_words"] == \
+        pkg["publish_words"]
     assert "\n\n" in pkg["copy_text"]
     assert pkg["trial_reading_node"]["percent"] > 30
     assert pkg["trial_reading_node"]["paragraph_index"] < \
@@ -269,12 +284,12 @@ async def test_full_flow_ready_package_and_review_metrics(api):
     assert pkg2["metrics"]["reads"] == 12000
 
 
-async def test_below_90_rework_then_eliminated(api):
-    # 审查总分89：自动返工，耗尽淘汰，不进 ready，投稿包不可标投稿
+async def test_below_line_rework_then_eliminated(api):
+    # 审查总分84（低于贴线区86）：自动返工，耗尽淘汰，不进 ready
     for _ in range(6):
         STATE.quality_queue.append(
-            {"scores": _scores(89), "issues": [], "summary": "差一分"})
-    story = await _create(api, title="差一分", target_words=8000)
+            {"scores": _scores(84), "issues": [], "summary": "差四分"})
+    story = await _create(api, title="差四分", target_words=8000)
     sid = story["id"]
     data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
     await run_worker(api)
@@ -282,7 +297,7 @@ async def test_below_90_rework_then_eliminated(api):
         api["api"] + f"/short-stories/{sid}"))
     assert detail["status"] == "eliminated", detail["status"]
     assert detail["stage"] == "eliminated"
-    assert detail["elimination"]["pass_score"] == 90
+    assert detail["elimination"]["pass_score"] == 88
     assert detail["elimination"]["reasons"]
     assert detail["submission_quality"]["passed"] is False
     assert len(detail["versions"]) >= 2  # 返工产生新版本后才淘汰
@@ -431,7 +446,9 @@ def test_review_display_frontend_static():
 def test_hard_budget_helpers_and_label_consistency():
     # 目标超短12000：硬上限13800，实际51685仍显示超短·超档，不改中短
     assert ss.hard_word_cap(12000, "ultra_short") == 13800
-    assert ss.hard_word_cap(24900, "ultra_short") == 24900  # 不超档上限
+    cap249 = ss.hard_word_cap(24900, "ultra_short")
+    assert cap249 < 24900  # 预留章节标题行字数，加标题不超档
+    assert cap249 + ss.chapter_heading_allowance(24900) == 24900
     assert ss.segment_hard_max(1200) == 1380
     wt = ss.word_tier(51685, "ultra_short", 12000)
     assert wt["display_label"] == "超短" and wt["badge_label"] == "超短·超档"
@@ -576,3 +593,98 @@ def test_tier_badge_frontend_static():
            / "frontend/src/views/ShortStories.vue").read_text("utf-8")
     assert "超档" in vue and "targetLabel" in vue
     assert "words <= 80000" not in vue  # 不再按实际字数改档位标签
+
+
+# ---------- 章节目录 ----------
+def test_chapter_directory_format_and_stock_backfill():
+    import re as _re
+    outline = _outline(12000)
+    for seg, title in zip(outline, ["离婚协议", "录音响起", "遗嘱真相",
+                                    "当庭对峙", "拿回一切"]):
+        seg["chapter_title"] = title
+    story = {"title": "被逼离婚后", "target_tier": "ultra_short",
+             "target_words": 12000, "outline": outline,
+             "status": "ready", "genre": "女性成长"}
+    text = _text(12000)
+    pkg = ss.build_submission_package(story, text)
+    heads = _re.findall(r"^第(\d+)章 (.+)$", pkg["copy_text"], _re.M)
+    assert len(heads) == len(pkg["chapters"]) >= 5
+    assert [int(n) for n, _ in heads] == list(range(1, len(heads) + 1))
+    assert heads[0][1] == "离婚协议"
+    assert not any(w in pkg["copy_text"] for w in
+                   ("钩子段", "矛盾升级", "秘密揭露", "冲突爆发", "情绪兑现"))
+    assert "\n\n" in pkg["copy_text"]
+    # 存量稿无大纲章标题：自动补标题，不重跑生成
+    legacy = dict(story)
+    legacy["outline"] = [{k: v for k, v in seg.items()
+                          if k != "chapter_title"} for seg in outline]
+    pkg2 = ss.build_submission_package(legacy, text)
+    assert len(pkg2["chapters"]) >= 5
+    assert pkg2["copy_text"].startswith("第1章 ")
+    # 已有章节标题保留划分并统一阿拉伯数字格式
+    headed = "第一章 开局\n\n" + "她推开门。\n\n" * 300 + \
+        "第二章 反转\n\n" + "真相揭晓。\n\n" * 300
+    d = ss.build_chapter_directory({"title": "x"}, headed)
+    assert [c["heading"] for c in d["chapters"]] == ["第1章 开局", "第2章 反转"]
+
+
+def test_chapter_titles_counted_in_tier_and_trial_node():
+    # 正文贴超短上限：含标题总字数超档须被档位判定发现（不静默超档）
+    outline = _outline(24900)
+    story = {"title": "贴档", "target_tier": "ultra_short",
+             "target_words": 24900, "outline": outline, "status": "ready"}
+    body = "\n\n".join("她看着账本，心里有了答案。" * 20
+                         for _ in range(95))  # 约24700字
+    pkg = ss.build_submission_package(story, body)
+    assert pkg["publish_words"] == pkg["body_words"] + \
+        pkg["chapter_heading_words"]
+    assert pkg["actual_words"] == pkg["publish_words"]
+    assert "计入投稿" in pkg["word_count_note"]
+    # 生成硬上限预留标题字数：按上限写满加标题仍不超档
+    cap = ss.hard_word_cap(24900, "ultra_short")
+    assert cap + ss.chapter_heading_allowance(24900) <= 24900
+    # 试读节点以含标题文本计算：比例>30%、不在标题行结束
+    node = pkg["trial_reading_node"]
+    assert node and node["percent"] > 30
+    assert not node["excerpt"].startswith("第")
+    assert node["word_offset"] < pkg["publish_words"]
+
+
+def test_chapter_directory_frontend_static():
+    from pathlib import Path
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/ShortStories.vue").read_text("utf-8")
+    for token in ("章节目录", "chapterDirectory", "自动划分章节目录"):
+        assert token in vue
+
+
+async def test_near_line_polish_reaches_line(api):
+    # 87分贴线：返工耗尽后自动多润色一轮，润色后达标进投稿包
+    for _ in range(4):
+        STATE.quality_queue.append(
+            {"scores": _scores(87), "issues": [], "summary": "贴线"})
+    STATE.quality_queue.append(
+        {"scores": _scores(92), "issues": [], "summary": "润色达标"})
+    story = await _create(api, title="贴线润色", target_words=8000)
+    sid = story["id"]
+    data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
+    await run_worker(api)
+    detail = data(await api["client"].get(api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "ready", detail["status"]
+    assert detail["submission_quality"]["pass_score"] == 88
+    assert len(detail["reviews"]) >= 5  # 含贴线润色后复审
+
+
+async def test_near_line_polish_still_below_eliminated(api):
+    # 87分贴线润色后仍87：淘汰留痕，不进投稿包
+    for _ in range(8):
+        STATE.quality_queue.append(
+            {"scores": _scores(87), "issues": [], "summary": "贴线未达"})
+    story = await _create(api, title="贴线未达", target_words=8000)
+    sid = story["id"]
+    data(await api["client"].post(api["api"] + f"/short-stories/{sid}/generate"))
+    await run_worker(api)
+    detail = data(await api["client"].get(api["api"] + f"/short-stories/{sid}"))
+    assert detail["status"] == "eliminated", detail["status"]
+    assert detail["elimination"]["pass_score"] == 88
+    assert len(detail["reviews"]) >= 5  # 润色一轮后才淘汰

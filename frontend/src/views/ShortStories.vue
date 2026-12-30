@@ -14,7 +14,7 @@
       <b>千字万金第五期</b>活动档位：<b>超短 8,000–24,900 字</b>，<b>中短 25,000–80,000 字</b>，默认优先超短篇。
       达到 <b>6,000 字只是签约申请条件，不保证签约</b>；保底须经编辑评估、非自动获得，
       最高档保底不是预期收入。参加活动须在 <b>2027-01-31 前完成签约</b>；首次投稿前请确认实际字数落入目标档位。<br />
-      <b>投稿线 90 分</b>（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包；低于 90 自动返工，返工耗尽淘汰。
+      <b>投稿线 88 分</b>（与长篇 85 分区分）：总分 ≥88 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包；低于 88 自动返工，86–88 贴线自动多润色一轮选优，仍不达淘汰。
     </div>
 
     <div class="nf-card">
@@ -205,7 +205,7 @@
         type="warning"
         :closable="false"
         show-icon
-        title="默认优先超短篇（8,000–24,900 字）。6,000 字只是签约申请条件、不保证签约；档位为千字万金第五期活动档位，保底须编辑评估、非自动获得，最高档不是预期收入；活动须 2027-01-31 前完成签约。投稿线 90 分（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 90 自动返工、耗尽淘汰。开篇困境钩子是创作经验建议，非平台硬性规则。"
+        title="默认优先超短篇（8,000–24,900 字）。6,000 字只是签约申请条件、不保证签约；档位为千字万金第五期活动档位，保底须编辑评估、非自动获得，最高档不是预期收入；活动须 2027-01-31 前完成签约。投稿线 88 分（与长篇 85 分区分）：总分 ≥88 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 88 自动返工，86–88 贴线多润色一轮，仍不达淘汰。开篇困境钩子是创作经验建议，非平台硬性规则。"
       />
       <template #footer>
         <el-button @click="formVisible = false">取消</el-button>
@@ -340,7 +340,7 @@
             show-icon
             style="margin-bottom: 12px"
             title="千字万金第五期活动档位：超短 8,000–24,900 字 / 中短 25,000–80,000 字，默认优先超短篇"
-            description="6,000 字只是签约申请条件，不保证签约；保底须经编辑评估、非自动获得，最高档保底不是预期收入；参加活动须在 2027-01-31 前完成签约。投稿线 90 分（与长篇 85 分区分）：总分 ≥90 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 90 自动返工、耗尽淘汰。"
+            description="6,000 字只是签约申请条件，不保证签约；保底须经编辑评估、非自动获得，最高档保底不是预期收入；参加活动须在 2027-01-31 前完成签约。投稿线 88 分（与长篇 85 分区分）：总分 ≥88 且无致命/连续性/合规硬伤、关键维度达下限才进投稿包，低于 88 自动返工，86–88 贴线多润色一轮，仍不达淘汰。"
           />
 
           <el-tabs v-model="detailTab" @tab-change="onTabChange">
@@ -352,7 +352,7 @@
                 <ModelBadge :attribution="currentVersionAttribution" :source="detail" show-missing />
                 <span class="spacer-flex" />
                 <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
-                  复制正文（段间空行、中文引号）
+                  复制正文（含章节标题、段间空行）
                 </el-button>
               </div>
               <div v-if="contentOf(detail)" class="nf-prose">{{ contentOf(detail) }}</div>
@@ -594,10 +594,20 @@
                 </template>
                 <EmptyHint v-else text="暂无试读节点建议" />
 
+                <div class="nf-card-title mt-12">章节目录</div>
+                <div v-if="chapterDirectory.length" class="ss-checklist">
+                  <div v-for="c in chapterDirectory" :key="c.number" class="ss-check-row">
+                    <span>{{ c.heading }}</span>
+                    <span class="text-muted">约 {{ fmtNum(c.wordCount) }} 字</span>
+                  </div>
+                  <div class="text-muted">复制正文含「第N章 标题」行，粘贴到番茄后台可自动划分章节目录；标题行字数已计入投稿总字数。</div>
+                </div>
+                <EmptyHint v-else text="暂无章节目录，正文就绪后自动划分" />
+
                 <div class="nf-card-title mt-12">
                   <span>投稿正文</span>
                   <el-button size="small" type="primary" :disabled="!pkg.copy_text" @click="copyBody">
-                    复制正文（段间空行、中文引号）
+                    复制正文（含章节标题、段间空行）
                   </el-button>
                 </div>
                 <div v-if="pkg.copy_text" class="nf-prose">{{ pkg.copy_text }}</div>
@@ -1011,8 +1021,8 @@ const detailWordsAlert = computed(() => {
   return `${warning}（实际 ${fmtNum(d.actual_words)} 字，目标${labelOf(WORD_TIER_LABELS, d.target_tier)}档 ${fmtNum(TIERS[String(d.target_tier)]?.min)}–${fmtNum(TIERS[String(d.target_tier)]?.max)} 字）；6,000 字只是签约申请条件、不保证签约，活动须 2027-01-31 前完成签约`
 })
 
-/** 短故事投稿线（Qin 定版 90 分，与长篇 85 分区分）；优先读后端 submission_quality.pass_score */
-const DEFAULT_PASS_SCORE = 90
+/** 短故事投稿线（Qin 定版 88 分，86–88 贴线多润色一轮；与长篇 85 分区分）；优先读后端 submission_quality.pass_score */
+const DEFAULT_PASS_SCORE = 88
 function passScoreOf(row: any): number {
   const raw = row?.submission_quality
   const v = raw && typeof raw === 'object' ? raw.pass_score : null
@@ -1254,6 +1264,16 @@ const packageChecklist = computed(() => {
       done: typeof doneRaw === 'boolean' ? doneRaw : c?.status === 'done' ? true : c?.status === 'failed' ? false : null,
     }
   }).filter((c: any) => c.text)
+})
+
+/** 章节目录清单：投稿包 chapters/chapter_directory 防御式归一 */
+const chapterDirectory = computed(() => {
+  const raw = pkg.value?.chapters || pkg.value?.chapter_directory || []
+  return (Array.isArray(raw) ? raw : []).map((c: any, i: number) => ({
+    number: Number(c?.number ?? i + 1),
+    heading: textOf(c?.heading || (c?.title ? `第${c?.number ?? i + 1}章 ${c.title}` : '')),
+    wordCount: Number(c?.word_count ?? c?.publish_words ?? 0),
+  })).filter((c: any) => c.heading)
 })
 
 /** 试读节点建议：投稿包或详情任一来源，字段防御式归一 */
