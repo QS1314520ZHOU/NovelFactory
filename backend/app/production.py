@@ -12,7 +12,7 @@ from .agents import (compliance_review_agent, memory_agent, originality_review_a
 from .context import build_chapter_context
 from .db import Database, DuplicateKeyError
 from .llm import LLMError
-from .utils import count_cjk_words, iso, new_id, now, shingle_hashes, task_type_cn, write_text_lf
+from .utils import count_cjk_words, iso, new_id, normalize_paragraphs, now, shingle_hashes, task_type_cn, write_text_lf
 
 logger = logging.getLogger("novelfactory.production")
 
@@ -258,6 +258,7 @@ def _archive_markdown(db_archive_dir: Path, project: dict, chapter_number: int, 
     d = db_archive_dir / project["_id"]
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"chapter_{chapter_number:04d}_v{version_number}.md"
+    content = normalize_paragraphs(content)
     if path.exists() and content in path.read_text(encoding="utf-8", errors="ignore"):
         return str(path)
     # 不存在或半成品（崩溃截断）：临时文件 + 原子 rename
@@ -415,6 +416,259 @@ async def _upsert_preserve(db: Database, col: str, doc: dict,
     await db.col(col).update_one({"_id": doc["_id"]},
                                  {"$set": set_doc, "$setOnInsert": on_insert},
                                  upsert=True)
+
+
+# ==================== 严重超量自动拆章 ====================
+def find_split_point(text: str, *, word_count_min: int, word_count_max: int,
+                     tolerance_ratio: float = 1.15) -> dict | None:
+    """在段落（优先场景分隔）边界找拆分点；两部分都须 >= word_count_min。
+
+    评分：越接近对半越好；前半超过容忍上限加重惩罚；后半以场景分隔符
+    （*** / --- / ···）开头加分。找不到合格点返回 None（不强拆）。
+    """
+    import re as _re
+    paras = [p.strip() for p in _re.split(r"\n\s*\n", (text or "").strip()) if p.strip()]
+    if len(paras) < 2:
+        return None
+    counts = [count_cjk_words(p) for p in paras]
+    total = sum(counts)
+    tolerated = int(word_count_max * max(1.0, tolerance_ratio)) if word_count_max else total
+    best = None
+    acc = 0
+    for i in range(1, len(paras)):
+        acc += counts[i - 1]
+        rest = total - acc
+        if acc < word_count_min or rest < word_count_min:
+            continue
+        score = abs(acc - total / 2)
+        if acc > tolerated:
+            score += (acc - tolerated) * 2
+        if _re.match(r"^(\*{3,}|-{3,}|·{3,}|…{2,})\s*$", paras[i].splitlines()[0].strip()):
+            score -= 500  # 场景分隔处是天然拆分点
+        if best is None or score < best[0]:
+            best = (score, i, acc, rest)
+    if best is None:
+        return None
+    _, i, acc, rest = best
+    return {"part1": "\n\n".join(paras[:i]), "part2": "\n\n".join(paras[i:]),
+            "paragraph_index": i, "part1_words": acc, "part2_words": rest}
+
+
+async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
+                              chapter_number: int, checkpoint: dict,
+                              settings: dict, task_id: str) -> dict:
+    """严重超量（>= max*split_ratio）自动拆章。返回 {"action": ...}。
+
+    action: none（未达阈值）/ blocked（无法安全顺延或无合格拆分点，留痕后
+    走正常审查返工）/ split（已拆，checkpoint 已更新为前半部分新版本）。
+    安全边界：后续已有任何章节文档（尤其已归档/已发布绝不改号）或后续章
+    任务正在执行时不拆；仅顺延后续章节计划与待排队（PENDING）任务，
+    目标总章数 +1。幂等：chapter_splits 确定性记录分步标记，崩溃重入续做
+    不重复顺延/不重复建章。拆出的后半章自带正文版本与拆分计划，
+    由独立任务走完整审查/记忆/归档，记忆与伏笔随各自章节归档处理。
+    """
+    text = checkpoint.get("current_content") or ""
+    wc = count_cjk_words(text)
+    wc_max = int(settings.get("word_count_max", 6000) or 0)
+    wc_min = int(settings.get("word_count_min", 2000) or 0)
+    split_ratio = float(settings.get("word_count_split_ratio") or 1.5)
+    tolerance = float(settings.get("word_count_tolerance_ratio") or 1.15)
+    if not wc_max or wc < wc_max * split_ratio:
+        return {"action": "none", "word_count": wc}
+    project_id = project["_id"]
+    ver_no = int(checkpoint.get("current_version_number", 1))
+    split_id = _det_id("split_", chapter_id, checkpoint.get("current_version_id") or ver_no)
+    record = await db.col("chapter_splits").find_one({"_id": split_id})
+    if record and record.get("status") == "completed":
+        # 崩溃在拆章完成与 checkpoint 保存之间：切到已落的前半版本，不重复拆
+        part1_ver = await db.col("chapter_versions").find_one(
+            {"chapter_id": chapter_id, "version_number": ver_no + 1,
+             "source": "auto_split"})
+        if part1_ver and checkpoint.get("current_version_id") != part1_ver["_id"]:
+            checkpoint.update({
+                "current_content": part1_ver.get("content", ""),
+                "current_version_id": part1_ver["_id"],
+                "current_version_number": ver_no + 1,
+                "split_record_id": split_id,
+                "split_to_chapter": record.get("new_chapter_number")})
+            return {"action": "split", "record_id": split_id,
+                    "new_chapter_number": record.get("new_chapter_number"),
+                    "reason": record.get("reason", "")}
+        return {"action": "already", "record": record}
+    if checkpoint.get("split_blocked_version") == ver_no and not record:
+        return {"action": "blocked", "reason": checkpoint.get("split_blocked_reason", "")}
+
+    async def _blocked(reason: str) -> dict:
+        doc = {"_id": split_id, "project_id": project_id, "chapter_id": chapter_id,
+               "chapter_number": chapter_number, "source_version": ver_no,
+               "source_word_count": wc, "status": "blocked", "reason": reason,
+               "created_at": (record or {}).get("created_at") or now(), "updated_at": now()}
+        await db.col("chapter_splits").update_one(
+            {"_id": split_id}, {"$set": doc}, upsert=True)
+        await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
+            "auto_split": {"status": "blocked", "reason": reason,
+                           "source_word_count": wc, "at": now()},
+            "updated_at": now()}})
+        await db.log("chapter_split", f"第{chapter_number}章严重超量（{wc} 字）未自动拆章：{reason}",
+                     level="WARNING", project_id=project_id, task_id=task_id)
+        checkpoint["split_blocked_version"] = ver_no
+        checkpoint["split_blocked_reason"] = reason
+        return {"action": "blocked", "reason": reason}
+
+    # 后续章节已存在（任何状态）则无法安全顺延：已归档/已发布绝不改号，
+    # 草稿/失败章改号会牵连版本/记忆/发布记录，一律不拆、留痕等人工。
+    later = await db.col("chapters").find_one(
+        {"project_id": project_id, "chapter_number": {"$gt": chapter_number}},
+        {"chapter_number": 1, "status": 1}, sort=[("chapter_number", 1)])
+    if later and not (record and record.get("status") == "in_progress"):
+        return await _blocked(
+            f"后续第{later['chapter_number']}章已存在（状态 {later.get('status')}），"
+            "无法安全顺延章号，需人工处理")
+    active_later = await db.col("agent_tasks").find_one({
+        "project_id": project_id, "task_type": "write_chapter",
+        "payload.chapter_number": {"$gt": chapter_number},
+        "status": {"$in": ["RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED"]},
+        "_id": {"$ne": task_id}})
+    if active_later and not (record and record.get("status") == "in_progress"):
+        return await _blocked("后续章节任务正在执行，无法安全顺延章号，需人工处理")
+
+    point = find_split_point(text, word_count_min=wc_min, word_count_max=wc_max,
+                             tolerance_ratio=tolerance)
+    if not point:
+        return await _blocked(
+            f"找不到两部分都不少于 {wc_min} 字的段落边界拆分点，走正常返工压缩")
+
+    title = checkpoint.get("current_title") or f"第{chapter_number}章"
+    new_number = chapter_number + 1
+    new_chapter_id = _det_id("chap_", project_id, new_number)
+    reason = (f"正文 {wc} 字达到严重超量阈值（目标上限 {wc_max} 字 × {split_ratio}），"
+              f"在第{point['paragraph_index']}段后拆分：前半 {point['part1_words']} 字留本章，"
+              f"后半 {point['part2_words']} 字顺延为第{new_number}章")
+    if not record or record.get("status") == "blocked":
+        record = {"_id": split_id, "project_id": project_id, "chapter_id": chapter_id,
+                  "chapter_number": chapter_number, "source_version": ver_no,
+                  "source_word_count": wc, "status": "in_progress", "reason": reason,
+                  "new_chapter_id": new_chapter_id, "new_chapter_number": new_number,
+                  "part1_words": point["part1_words"], "part2_words": point["part2_words"],
+                  "plans_shifted": False, "tasks_shifted": False, "target_incremented": False,
+                  "created_at": (record or {}).get("created_at") or now(), "updated_at": now()}
+        await db.col("chapter_splits").update_one(
+            {"_id": split_id}, {"$set": record}, upsert=True)
+
+    async def _mark(field: str):
+        record[field] = True
+        await db.col("chapter_splits").update_one(
+            {"_id": split_id}, {"$set": {field: True, "updated_at": now()}})
+
+    # 1) 顺延后续计划（降序逐个 +1 防唯一索引冲突）；拆分计划随后插入 new_number
+    if not record.get("plans_shifted"):
+        plans = [p async for p in db.col("chapter_plans").find(
+            {"project_id": project_id, "chapter_number": {"$gt": chapter_number}},
+            {"chapter_number": 1}).sort("chapter_number", -1)]
+        for p in plans:
+            await db.col("chapter_plans").update_one(
+                {"_id": p["_id"], "chapter_number": p["chapter_number"]},
+                {"$set": {"chapter_number": int(p["chapter_number"]) + 1, "updated_at": now()}})
+        await _mark("plans_shifted")
+    # 2) 顺延待排队任务（仅 PENDING；执行中的已在上面拦截）
+    if not record.get("tasks_shifted"):
+        pending = [t async for t in db.col("agent_tasks").find({
+            "project_id": project_id, "task_type": "write_chapter", "status": "PENDING",
+            "payload.chapter_number": {"$gt": chapter_number}, "_id": {"$ne": task_id}})]
+        for t in pending:
+            old_n = int(t["payload"]["chapter_number"])
+            upd = {"payload.chapter_number": old_n + 1, "updated_at": now()}
+            if t.get("idempotency_key") == f"auto-write:{old_n}":
+                upd["idempotency_key"] = f"auto-write:{old_n + 1}"
+            try:
+                await db.col("agent_tasks").update_one({"_id": t["_id"]}, {"$set": upd})
+            except DuplicateKeyError:
+                await db.col("agent_tasks").update_one(
+                    {"_id": t["_id"]},
+                    {"$set": {"payload.chapter_number": old_n + 1, "updated_at": now()}})
+        await _mark("tasks_shifted")
+    # 3) 目标总章数 +1（拆一章多一章；0/未设不处理）
+    if not record.get("target_incremented"):
+        if int(project.get("target_chapters") or 0) > 0:
+            await db.col("projects").update_one(
+                {"_id": project_id}, {"$inc": {"target_chapters": 1},
+                                      "$set": {"updated_at": now()}})
+            project["target_chapters"] = int(project["target_chapters"]) + 1
+        await _mark("target_incremented")
+    # 4) 拆分计划（由拆分内容生成，不编造剧情：概要取后半开头，标记待策划细化）
+    excerpt = point["part2"].replace("\n", " ")[:120]
+    await db.col("chapter_plans").update_one(
+        {"project_id": project_id, "chapter_number": new_number},
+        {"$setOnInsert": {
+            "_id": _det_id("plan_", project_id, new_number, "split"),
+            "project_id": project_id, "chapter_number": new_number,
+            "title": f"{title}（续）",
+            "goal": f"承接第{chapter_number}章拆分出的后半部分，审查通过后归档",
+            "summary": f"由第{chapter_number}章严重超量自动拆分生成，开头：{excerpt}",
+            "scenes": [], "key_events": [], "character_focus": [],
+            "foreshadow_actions": [], "ending_hook": "",
+            "status": "planned", "source": "auto_split",
+            "split_from_chapter": chapter_number,
+            "created_at": now(), "updated_at": now()}},
+        upsert=True)
+    # 5) 后半章正文版本 + 章节文档（确定性 ID，重复触发复用）
+    new_ver = await _add_version(db, new_chapter_id, project_id, new_number, 1,
+                                 f"{title}（续）", point["part2"], "auto_split", task_id,
+                                 {"split_from_chapter": chapter_number,
+                                  "split_source_version": ver_no})
+    await db.col("chapters").update_one(
+        {"_id": new_chapter_id},
+        {"$set": {"project_id": project_id, "chapter_number": new_number,
+                  "title": new_ver.get("title", f"{title}（续）"),
+                  "content": new_ver.get("content", point["part2"]),
+                  "word_count": count_cjk_words(new_ver.get("content", point["part2"])),
+                  "status": "REVIEWING", "current_version_id": new_ver["_id"],
+                  "version_count": 1, "updated_at": now(),
+                  "auto_split": {"status": "split_in", "from_chapter": chapter_number,
+                                 "reason": reason, "source_word_count": wc, "at": now()}},
+         "$setOnInsert": {"created_at": now(), "summary": "", "characters": [],
+                          "events": [], "character_changes": [], "timeline_changes": [],
+                          "foreshadow_changes": [], "review_ids": [], "model_records": [],
+                          "originality_check_id": None, "compliance_check_id": None,
+                          "archive_path": None, "publish_status": "not_ready"}},
+        upsert=True)
+    # 6) 前半部分落为本章新版本，checkpoint 切换过去继续审查
+    part1_ver_no = ver_no + 1
+    part1_ver = await _add_version(db, chapter_id, project_id, chapter_number,
+                                   part1_ver_no, title, point["part1"], "auto_split",
+                                   task_id, {"split_to_chapter": new_number,
+                                             "split_source_version": ver_no})
+    checkpoint.update({
+        "current_content": part1_ver.get("content", point["part1"]),
+        "current_version_id": part1_ver["_id"],
+        "current_version_number": part1_ver_no,
+        "split_record_id": split_id,
+        "split_to_chapter": new_number,
+    })
+    _hist = checkpoint.setdefault("version_history", [])
+    if part1_ver["_id"] not in _hist:
+        _hist.append(part1_ver["_id"])
+    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
+        "content": checkpoint["current_content"],
+        "word_count": count_cjk_words(checkpoint["current_content"]),
+        "current_version_id": part1_ver["_id"], "version_count": part1_ver_no,
+        "auto_split": {"status": "split_out", "to_chapter": new_number,
+                       "reason": reason, "source_word_count": wc, "at": now()},
+        "updated_at": now()}})
+    # 7) 后半章独立生产任务（幂等键防重复排队）；走完整审查/记忆/归档
+    new_task, _created = await enqueue_task(
+        db, project_id, "write_chapter", {"chapter_number": new_number},
+        priority=5, idempotency_key=f"auto-split:{split_id}",
+        parent_task_id=task_id)
+    await db.col("chapter_splits").update_one(
+        {"_id": split_id},
+        {"$set": {"status": "completed", "new_task_id": new_task["_id"],
+                  "updated_at": now()}})
+    await db.log("chapter_split", f"第{chapter_number}章已自动拆章：{reason}",
+                 project_id=project_id, task_id=task_id)
+    return {"action": "split", "record_id": split_id, "new_chapter_id": new_chapter_id,
+            "new_chapter_number": new_number, "new_task_id": new_task["_id"],
+            "reason": reason}
 
 
 async def produce_chapter(db: Database, task: dict) -> dict:
@@ -595,6 +849,18 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     continue
 
                 # ---- 本轮审查 ----
+                # 每轮重读设置：长任务（多轮返工可达数十分钟）期间人工改的
+                # 字数上限/通过分等必须在下一轮生效，不能用任务开始时的快照。
+                settings = await db.get_settings()
+                pass_score = float(settings.get("quality_pass_score", 85))
+                wc_min = int(settings.get("word_count_min", 2000))
+                wc_max = int(settings.get("word_count_max", 6000) or 0)
+                # 严重超量先拆章再审查（拆完前半继续本轮；无法拆则留痕走返工）
+                split_res = await maybe_split_chapter(
+                    db, project, chapter_id, chapter_number, checkpoint, settings, task_id)
+                if split_res.get("action") == "split":
+                    await save()
+                    ctx = await build_chapter_context(db, project_id, chapter_number)
                 text = checkpoint["current_content"]
                 title = checkpoint["current_title"]
                 ver_no = int(checkpoint.get("current_version_number", 1))
@@ -606,7 +872,10 @@ async def produce_chapter(db: Database, task: dict) -> dict:
 
                 # 三路审查并行：质量（LLM+确定性）/ 原创（候选比对+LLM）/ 合规（LLM+初筛提示）
                 # 任一路异常不丢其他路结果：成功路先落库，再把错误抛给任务层如实记录。
-                heur = checks.quality_heuristics(text, word_count_min=wc_min, word_count_max=wc_max)
+                heur = checks.quality_heuristics(
+                    text, word_count_min=wc_min, word_count_max=wc_max,
+                    word_count_tolerance_ratio=float(
+                        settings.get("word_count_tolerance_ratio") or 1.15))
                 prev_tail = ctx.get("previous_chapter_tail", "")
                 dup_open = checks.check_duplicate_opening(text, prev_tail)
                 contradictions = checks.detect_contradictions(text, ctx)

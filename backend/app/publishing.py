@@ -11,7 +11,7 @@ from pathlib import Path
 from . import checks, config
 from .agents import publishing_meta_agent
 from .db import Database, DuplicateKeyError
-from .utils import iso, new_id, now, parse_dt, safe_json_dumps, write_text_lf
+from .utils import format_publish_text, iso, new_id, normalize_paragraphs, now, parse_dt, safe_json_dumps, write_text_lf
 
 NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
                         "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
@@ -183,10 +183,11 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     manifest_chapters = []
     for c in chapters:
         fname = f"chapter_{int(c['chapter_number']):04d}_{re.sub(r'[\\\\/:*?\"<>|\\s]+', '_', c.get('title') or 'untitled')[:30]}.txt"
-        header = f"第{c['chapter_number']}章 {c.get('title', '')}\n\n"
-        write_text_lf(pkg_dir / "chapters" / fname, header + c.get("content", ""))
+        # 发布包 txt 用规范化段落（段间空行），粘贴到番茄后台不丢段落
+        write_text_lf(pkg_dir / "chapters" / fname,
+                      format_publish_text(c.get("title", ""), c.get("content", ""), c["chapter_number"]))
         write_text_lf(pkg_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
-                      f"# 第{c['chapter_number']}章 {c.get('title', '')}\n\n{c.get('content', '')}\n")
+                      f"# 第{c['chapter_number']}章 {c.get('title', '')}\n\n{normalize_paragraphs(c.get('content', ''))}\n")
         manifest_chapters.append({"chapter_id": c["_id"], "chapter_number": c["chapter_number"],
                                   "title": c.get("title"), "file": f"chapters/{fname}",
                                   "word_count": c.get("word_count"), "version": c.get("version_count")})

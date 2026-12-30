@@ -52,6 +52,10 @@ DEFAULT_SETTINGS: dict = {
     "quality_dimension_floor": 50,
     "word_count_min": 2000,
     "word_count_max": 6000,
+    # 容忍带：超过目标上限但在 max*1.15 内只记 minor 建议、不阻断/不返工；
+    # 达到 max*1.5 视为严重超量，优先在段落边界自动拆章而非强压删内容。
+    "word_count_tolerance_ratio": 1.15,
+    "word_count_split_ratio": 1.5,
     "rework_word_count_min": 1200,
     "originality_internal_threshold": 0.55,
     "originality_cross_threshold": 0.55,

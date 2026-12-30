@@ -25,6 +25,7 @@ COLLECTIONS = [
     "agent_tasks", "agent_runs", "reviews", "originality_checks", "compliance_checks",
     "publishing_jobs", "publishing_records", "performance_metrics", "model_configs",
     "model_usage", "system_settings", "system_logs", "task_logs", "ops_reports",
+    "chapter_splits",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -69,6 +70,7 @@ class Database:
         self.db = self.client[db_name]
         self._settings_cache: dict | None = None
         self._settings_cache_at: float = 0.0
+        self._settings_cache_version: int | None = None
         self.index_errors: list[str] = []
 
     def col(self, name: str):
@@ -162,18 +164,35 @@ class Database:
         await idx("system_logs", [("category", ASCENDING), ("created_at", DESCENDING)], name="ix_log_category")
         await idx("task_logs", [("task_id", ASCENDING), ("created_at", ASCENDING)], name="ix_task_log_task")
         await idx("ops_reports", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_ops_report_project")
+        await idx("chapter_splits", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_split_project_time")
+
+    async def _settings_version(self) -> int | None:
+        """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""
+        try:
+            doc = await self.db["system_settings"].find_one(
+                {"_id": "__settings_version__"}, {"value": 1})
+            return int(doc.get("value") or 0) if doc else 0
+        except Exception:
+            return None
 
     async def get_settings(self, refresh: bool = False) -> dict:
-        # 缓存 30 秒过期：多进程/直改库也能 eventually 看到新值
-        if (self._settings_cache is not None and not refresh
-                and time.monotonic() - self._settings_cache_at < 30):
-            return {**self._settings_cache,
-                    "model_assignments": dict(self._settings_cache.get("model_assignments") or {})}
+        # 缓存有效条件：30 秒内且版本号未变。set_setting 会递增版本号，
+        # 因此其他进程保存设置后，本进程下一次读取即失效重读（不再等 TTL）；
+        # 直改库绕过 set_setting 时仍靠 30 秒 TTL 兜底。
+        if self._settings_cache is not None and not refresh \
+                and time.monotonic() - self._settings_cache_at < 30:
+            version = await self._settings_version()
+            if version is not None and version == self._settings_cache_version:
+                return {**self._settings_cache,
+                        "model_assignments": dict(self._settings_cache.get("model_assignments") or {})}
         merged = dict(config.DEFAULT_SETTINGS)
         merged["model_assignments"] = {}
+        version = 0
         try:
             async for doc in self.db["system_settings"].find({}):
-                if doc["_id"] in merged:
+                if doc["_id"] == "__settings_version__":
+                    version = int(doc.get("value") or 0)
+                elif doc["_id"] in merged:
                     merged[doc["_id"]] = doc.get("value")
         except Exception:
             # 读取失败不写缓存，避免启动时 DB 抖动把默认值钉死
@@ -183,13 +202,19 @@ class Database:
         merged["auto_publish_enabled"] = False
         self._settings_cache = merged
         self._settings_cache_at = time.monotonic()
+        self._settings_cache_version = version
         return {**merged, "model_assignments": dict(merged.get("model_assignments") or {})}
 
     async def set_setting(self, key: str, value: Any) -> None:
         await self.db["system_settings"].update_one(
             {"_id": key}, {"$set": {"value": value, "updated_at": now()}}, upsert=True)
+        # 递增版本号：同进程清缓存 + 其他进程下一次 get_settings 版本校验失效
+        await self.db["system_settings"].update_one(
+            {"_id": "__settings_version__"},
+            {"$inc": {"value": 1}, "$set": {"updated_at": now()}}, upsert=True)
         self._settings_cache = None
         self._settings_cache_at = 0.0
+        self._settings_cache_version = None
 
     async def log(self, category: str, message: str, level: str = "INFO",
                   project_id: str | None = None, **meta) -> None:

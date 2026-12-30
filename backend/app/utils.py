@@ -25,6 +25,8 @@ SETTING_LABELS_CN = {
     "max_rework_rounds": "最大返工轮数", "quality_pass_score": "质量通过分数",
     "quality_dimension_floor": "单维度最低分",
     "word_count_min": "章节最少字数", "word_count_max": "章节最多字数",
+    "word_count_tolerance_ratio": "字数容忍倍率",
+    "word_count_split_ratio": "严重超量拆章倍率",
     "rework_word_count_min": "返工稿最少字数",
     "originality_internal_threshold": "项目内相似度阈值",
     "originality_cross_threshold": "跨项目相似度阈值",
@@ -202,6 +204,24 @@ def write_text_lf(path, text: str, *, exclusive: bool = False) -> None:
 def split_paragraphs(text: str) -> list[str]:
     parts = [p.strip() for p in re.split(r"\n+", text or "") if p.strip()]
     return parts
+
+
+def normalize_paragraphs(text: str) -> str:
+    """发布格式规范化：段落间统一空行分隔（\\n\\n），只动空白不动内容。
+
+    模型常以单换行分段，粘贴到番茄作家后台会被合并成大段；
+    单换行/多空行/CRLF/段首尾空白一律归一为段间一个空行。
+    """
+    return "\n\n".join(split_paragraphs((text or "").replace("\r\n", "\n").replace("\r", "\n")))
+
+
+def format_publish_text(title: str, content: str, chapter_number=None) -> str:
+    """可直接粘贴到平台后台的纯文本：标题单独一行 + 空行 + 规范化正文。"""
+    head = (title or "").strip()
+    if chapter_number is not None:
+        head = f"第{chapter_number}章 {head}".strip()
+    body = normalize_paragraphs(content)
+    return f"{head}\n\n{body}\n" if head else f"{body}\n"
 
 
 def duplicate_paragraphs(text: str, min_len: int = 20) -> list[dict]:

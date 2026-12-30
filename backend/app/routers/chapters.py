@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from ..db import Database
 from ..deps import get_db, ok
-from ..utils import now, page_args, paged, serialize, split_paragraphs
+from ..utils import format_publish_text, now, page_args, paged, serialize, split_paragraphs
 
 router = APIRouter(tags=["chapters"])
 
@@ -42,6 +42,8 @@ async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
     if not c:
         raise HTTPException(status_code=404, detail="章节不存在")
     data = serialize(c)
+    # 段间空行的可粘贴文本（前端「复制正文」用，粘贴到番茄后台保留段落）
+    data["publish_text"] = format_publish_text(c.get("title", ""), c.get("content", ""), c.get("chapter_number"))
     data["reviews"] = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
     data["originality_checks"] = [serialize(r) async for r in db.col("originality_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
     data["compliance_checks"] = [serialize(r) async for r in db.col("compliance_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]

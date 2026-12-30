@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import config
 from .db import Database
-from .utils import iso, new_id, now, safe_json_dumps, serialize, write_text_lf
+from .utils import iso, new_id, normalize_paragraphs, now, safe_json_dumps, serialize, write_text_lf
 
 
 async def export_project(db: Database, project_id: str) -> dict:
@@ -112,7 +112,7 @@ async def export_project(db: Database, project_id: str) -> dict:
         n = int(c.get("chapter_number", 0))
         write_text_lf(out_dir / "chapters" / f"chapter_{n:04d}.md",
                       f"# 第{n}章 {c.get('title', '')}\n\n> 状态：{c.get('status')} | 字数：{c.get('word_count')} | 版本：v{c.get('version_count')}\n\n"
-                      f"{c.get('content', '')}\n")
+                      f"{normalize_paragraphs(c.get('content', ''))}\n")
 
     manifest = {
         "project_id": project_id, "project_name": project.get("name"), "exported_at": iso(now()),

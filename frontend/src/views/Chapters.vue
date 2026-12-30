@@ -65,7 +65,13 @@
                 <el-descriptions-item label="字数">{{ fmtNum(detail.word_count) }}</el-descriptions-item>
                 <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="归档路径" :span="2">{{ detail.archive_path || '暂无数据' }}</el-descriptions-item>
+                <el-descriptions-item v-if="detail.auto_split" label="自动拆章" :span="2">
+                  {{ detail.auto_split.reason || detail.auto_split.status }}
+                </el-descriptions-item>
               </el-descriptions>
+              <div class="toolbar">
+                <el-button size="small" type="primary" @click="copyContent">复制正文（段间空行，可粘贴到番茄后台）</el-button>
+              </div>
               <div class="nf-prose">{{ detail.content || '暂无正文内容' }}</div>
 
               <div class="nf-card-title mt-12">变更记录</div>
@@ -217,7 +223,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { get } from '../api'
-import { fmtNum, fmtTime, itemsOf } from '../format'
+import { ElMessage } from 'element-plus'
+import { fmtNum, fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, SCORE_LABELS, SEVERITY_LABELS, SOURCE_LABELS, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
@@ -309,6 +316,13 @@ async function openChapter(row: any) {
   } finally {
     detailLoading.value = false
   }
+}
+
+async function copyContent() {
+  if (!detail.value?.content) return
+  const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
+  await navigator.clipboard.writeText(text)
+  ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
 }
 
 async function doCompare() {

@@ -56,7 +56,8 @@ def check_opening_completeness(text: str) -> list[dict]:
     return issues
 
 
-def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0) -> dict:
+def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0,
+                       word_count_tolerance_ratio: float = 1.15) -> dict:
     wc = count_cjk_words(text)
     dup_paras = duplicate_paragraphs(text)
     rep_sents = repeated_sentences(text)
@@ -67,9 +68,18 @@ def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max:
                        "evidence": f"全章仅 {wc} 字（要求不少于 {word_count_min} 字）",
                        "location": "全章", "suggestion": "扩展场景细节与冲突推进，补足篇幅"})
     if word_count_max and wc > word_count_max:
-        issues.append({"type": "内容完整性", "severity": "major",
-                       "evidence": f"全章 {wc} 字（要求不多于 {word_count_max} 字）",
-                       "location": "全章", "suggestion": "删减冗余描写与重复信息，压缩到字数上限内"})
+        ratio = max(1.0, float(word_count_tolerance_ratio or 1.0))
+        tolerated = int(word_count_max * ratio)
+        if wc <= tolerated:
+            # 容忍带内只作建议：不阻断通过、不触发返工（防略超字数反复返工越改越长）
+            issues.append({"type": "内容完整性", "severity": "minor",
+                           "evidence": f"全章 {wc} 字，略超目标上限 {word_count_max} 字（容忍上限 {tolerated} 字）",
+                           "location": "全章",
+                           "suggestion": "字数在容忍范围内，可不返工；后续章节尽量控制在目标上限内"})
+        else:
+            issues.append({"type": "内容完整性", "severity": "major",
+                           "evidence": f"全章 {wc} 字（目标不多于 {word_count_max} 字，容忍上限 {tolerated} 字）",
+                           "location": "全章", "suggestion": "删减冗余描写与重复信息，压缩到字数容忍上限内"})
     for d in dup_paras[:5]:
         issues.append({"type": "重复表达", "severity": "major",
                        "evidence": d["evidence"], "location": f"第{d['duplicate_paragraph']}段（与第{d['first_paragraph']}段重复，相似度 {d['similarity']}）",
@@ -79,11 +89,21 @@ def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max:
                        "evidence": s["sentence"], "location": "全章",
                        "suggestion": f"该句重复出现 {s['count']} 次，请改写或删除"})
     paras = split_paragraphs(text)
-    long_paras = [i + 1 for i, p in enumerate(paras) if len(p) > 600]
-    if long_paras:
+    # 段落过长：粘贴到平台成大坨、手机阅读差。单段 >800 或平均段长 >300
+    # 判 major 触发返工分段；500-800 只记 minor，不误伤正常长段。
+    huge_paras = [i + 1 for i, p in enumerate(paras) if len(p) > 800]
+    long_paras = [i + 1 for i, p in enumerate(paras) if 500 < len(p) <= 800]
+    avg_para = profile["avg_paragraph_len"]
+    if huge_paras or (wc >= 2000 and avg_para > 300):
+        ev = (f"第 {huge_paras[:3]} 段单段超过 800 字" if huge_paras
+              else f"全章平均段长 {avg_para} 字、仅 {len(paras)} 段，段落过长")
+        issues.append({"type": "章节结构", "severity": "major",
+                       "evidence": ev, "location": "段落结构",
+                       "suggestion": "重新分段：每段 1-3 句、通常不超过 200 字，对白独立成段，段间空行分隔"})
+    elif long_paras:
         issues.append({"type": "章节结构", "severity": "minor",
-                       "evidence": f"第 {long_paras[:3]} 段单段超过 600 字", "location": "段落结构",
-                       "suggestion": "拆分为更易读的段落"})
+                       "evidence": f"第 {long_paras[:3]} 段单段超过 500 字", "location": "段落结构",
+                       "suggestion": "拆分为更易读的段落，对白独立成段"})
     if profile["dialogue_count"] == 0:
         issues.append({"type": "人物表现", "severity": "minor", "evidence": "全章没有人物对话",
                        "location": "全章", "suggestion": "增加符合人物身份的对话场景"})

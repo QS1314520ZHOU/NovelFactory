@@ -278,6 +278,8 @@ export const FIELD_LABELS: LabelMap = {
   hard_rule_failed: '硬性未通过',
   word_count_min: '章节最少字数',
   word_count_max: '章节最多字数',
+  word_count_tolerance_ratio: '字数容忍倍率',
+  word_count_split_ratio: '严重超量拆章倍率',
   rework_word_count_min: '返工稿最少字数',
   originality_internal_threshold: '项目内相似度阈值',
   originality_cross_threshold: '跨项目相似度阈值',

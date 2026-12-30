@@ -63,6 +63,15 @@
             </el-form-item>
             <el-form-item label="章节最多字数">
               <el-input-number v-model="values.word_count_max" :min="0" :max="100000" />
+              <div class="text-muted">目标上限：略超不返工（见容忍倍率），严重超量自动拆章。保存后立即生效，正在生产的章节下一轮审查即按新值判定。</div>
+            </el-form-item>
+            <el-form-item label="字数容忍倍率（1.0-1.5）">
+              <el-input-number v-model="values.word_count_tolerance_ratio" :min="1" :max="1.5" :step="0.05" />
+              <div class="text-muted">默认 1.15：如上限 6000 字，6900 字以内只作建议、不阻断通过。</div>
+            </el-form-item>
+            <el-form-item label="严重超量拆章倍率（1.2-3.0）">
+              <el-input-number v-model="values.word_count_split_ratio" :min="1.2" :max="3" :step="0.1" />
+              <div class="text-muted">默认 1.5：达到上限的此倍数时在段落边界自动拆为两章，后续计划顺延；后续已有章节时不拆、留痕等人工。</div>
             </el-form-item>
             <el-form-item label="返工稿最少字数">
               <el-input-number v-model="values.rework_word_count_min" :min="0" :max="100000" />
@@ -185,6 +194,8 @@ const values = reactive<Record<string, any>>({
   quality_dimension_floor: 50,
   word_count_min: 2000,
   word_count_max: 6000,
+  word_count_tolerance_ratio: 1.15,
+  word_count_split_ratio: 1.5,
   rework_word_count_min: 1200,
   originality_internal_threshold: 0.55,
   originality_cross_threshold: 0.55,

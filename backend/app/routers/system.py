@@ -562,6 +562,10 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                 if k in ("originality_internal_threshold",
                          "originality_cross_threshold") and fv > 1:
                     raise ValueError(f"{setting_cn(k)} 需在 0-1 之间")
+                if k == "word_count_tolerance_ratio" and not 1.0 <= fv <= 1.5:
+                    raise ValueError("字数容忍倍率 需在 1.0-1.5 之间")
+                if k == "word_count_split_ratio" and not 1.2 <= fv <= 3.0:
+                    raise ValueError("严重超量拆章倍率 需在 1.2-3.0 之间")
                 if k == "default_temperature" and fv > 2:
                     raise ValueError("默认温度 需在 0-2 之间")
                 out[k] = fv
@@ -570,6 +574,9 @@ def _validate_settings(settings: dict, values: dict) -> dict:
     merged = {**settings, **out}
     if int(merged.get("word_count_max") or 0) < int(merged.get("word_count_min") or 0):
         raise HTTPException(status_code=400, detail="章节最多字数不能小于章节最少字数")
+    if float(merged.get("word_count_split_ratio") or 1.5) <= float(
+            merged.get("word_count_tolerance_ratio") or 1.15):
+        raise HTTPException(status_code=400, detail="严重超量拆章倍率必须大于字数容忍倍率")
     return out
 
 

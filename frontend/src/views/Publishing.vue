@@ -104,7 +104,8 @@
             </el-table-column>
             <el-table-column label="操作" width="270" fixed="right">
               <template #default="{ row }">
-                <el-button size="small" type="success" text @click="openMarkPublished(row)">回填已发布</el-button>
+                <el-button size="small" type="primary" text @click="copyChapter(row)">复制正文</el-button>
+              <el-button size="small" type="success" text @click="openMarkPublished(row)">回填已发布</el-button>
                 <el-button size="small" type="warning" text @click="openMarkFailed(row)">记录失败</el-button>
                 <el-button size="small" type="danger" text @click="attemptAuto(row)">尝试自动发布</el-button>
               </template>
@@ -233,7 +234,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
-import { fmtTime, itemsOf } from '../format'
+import { fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
@@ -281,6 +282,14 @@ const markFailForm = reactive({ failure_reason: '' })
 
 const denyVisible = ref(false)
 const denyText = ref('')
+
+async function copyChapter(row: any) {
+  if (!row.chapter_id) return
+  const ch: any = await get(`/api/chapters/${row.chapter_id}`)
+  const text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
+  await navigator.clipboard.writeText(text)
+  ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+}
 
 function stateTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
   return ({ PUBLISH_PENDING: 'warning', PUBLISHED: 'success', FAILED: 'danger' } as any)[s] || 'info'
