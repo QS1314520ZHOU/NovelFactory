@@ -1,6 +1,7 @@
 <template>
   <div class="nf-layout">
-    <aside class="nf-sidebar">
+    <div v-if="drawerOpen" class="nf-drawer-mask" @click="drawerOpen = false" />
+    <aside class="nf-sidebar" :class="{ open: drawerOpen }">
       <div class="nf-brand">
         <div class="nf-brand-title">Novel Factory</div>
         <div class="nf-brand-sub">智能小说生产工厂</div>
@@ -21,8 +22,11 @@
 
     <div class="nf-main">
       <header class="nf-topbar">
+        <el-button class="nf-hamburger" text aria-label="打开菜单" @click="drawerOpen = true">
+          <el-icon :size="22"><Menu /></el-icon>
+        </el-button>
         <span class="nf-topbar-title">{{ currentTitle }}</span>
-        <span class="nf-health" :class="healthCls">
+        <span class="nf-health" :class="healthCls" :title="healthText">
           <span class="dot" />
           {{ healthText }}
         </span>
@@ -32,7 +36,7 @@
           placeholder="全局当前项目（可不选）"
           clearable
           filterable
-          style="width: 260px"
+          class="nf-project-select"
           :loading="store.projectsLoading"
           @update:model-value="onProjectChange"
         >
@@ -52,7 +56,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import store from '../store'
@@ -61,6 +65,9 @@ import { labelOf, STATUS_LABELS } from '../labels'
 
 const route = useRoute()
 const router = useRouter()
+const drawerOpen = ref(false)
+watch(() => route.path, () => { drawerOpen.value = false })
+function onResize() { if (window.innerWidth > 768) drawerOpen.value = false }
 
 const menus = [
   { path: '/dashboard', title: '系统总览', icon: 'Odometer' },
@@ -97,6 +104,7 @@ const currentTitle = computed(() => {
 })
 
 function onSelect(index: string) {
+  drawerOpen.value = false
   if (index === '/project-detail') {
     if (!store.currentProjectId) {
       ElMessage.warning('请先在顶栏选择一个项目')
@@ -134,9 +142,15 @@ async function refreshAll() {
   router.go(0)
 }
 
+let healthTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   store.loadProjects()
   loadHealth()
-  setInterval(loadHealth, 30000)
+  healthTimer = setInterval(loadHealth, 30000)
+  window.addEventListener('resize', onResize)
+})
+onBeforeUnmount(() => {
+  if (healthTimer) clearInterval(healthTimer)
+  window.removeEventListener('resize', onResize)
 })
 </script>
