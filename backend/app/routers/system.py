@@ -6,6 +6,8 @@ import asyncio
 from datetime import timedelta
 from typing import Any
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -43,6 +45,9 @@ def public_model(m: dict) -> dict:
     d = serialize(m)
     d.pop("api_key_enc", None)
     d.pop("api_key", None)
+    # 存量模型无 thinking_mode：按旧 enable_thinking 兼容口径回显
+    if d.get("thinking_mode") not in ("auto", "disabled", "enabled"):
+        d["thinking_mode"] = "enabled" if m.get("enable_thinking") else "auto"
     d["has_api_key"] = bool(m.get("api_key_enc"))
     d["api_key_mask"] = mask_key(token=m.get("api_key_enc")) if m.get("api_key_enc") else ""
     return d
@@ -199,12 +204,15 @@ class ModelIn(BaseModel):
     max_output_tokens: int = 4096
     input_cost_per_1k: float = 0.0
     output_cost_per_1k: float = 0.0
-    timeout_seconds: int = 90
+    # 真实模型单次 80-245s，新建模型默认超时 300s；存量模型配置不受影响
+    timeout_seconds: int = 300
     max_retries: int = 1
     enabled: bool = True
     is_default: bool = False
     priority: int = 100
     role: str = "primary"                        # primary | backup
+    # 思考模式：auto=mimo-* 默认关/其他不发；disabled=显式关；enabled=显式开
+    thinking_mode: Literal["auto", "disabled", "enabled"] = "auto"
 
 
 class ModelUpdate(BaseModel):
@@ -224,6 +232,7 @@ class ModelUpdate(BaseModel):
     is_default: bool | None = None
     priority: int | None = None
     role: str | None = None
+    thinking_mode: Literal["auto", "disabled", "enabled"] | None = None
 
 
 class AssignIn(BaseModel):
@@ -402,6 +411,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
     totals = await db.col("model_usage").aggregate([match, {"$group": {
         "_id": None, "calls": {"$sum": 1}, "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
         "failed_calls": {"$sum": {"$cond": ["$success", 0, 1]}},
+        "estimated_calls": {"$sum": {"$cond": [{"$eq": ["$estimated", True]}, 1, 0]}},
         "prompt_tokens": {"$sum": "$prompt_tokens"}, "completion_tokens": {"$sum": "$completion_tokens"},
         "total_tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}, "avg_latency_ms": {"$avg": "$latency_ms"}}}]).to_list(1)
     t = totals[0] if totals else {}
@@ -437,6 +447,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
     return ok({
         "range_days": days, "project_id": project_id or None,
         "totals": {"calls": t.get("calls", 0), "success_calls": t.get("success_calls", 0), "failed_calls": t.get("failed_calls", 0),
+                   "estimated_calls": t.get("estimated_calls", 0),
                    "prompt_tokens": t.get("prompt_tokens", 0), "completion_tokens": t.get("completion_tokens", 0),
                    "total_tokens": t.get("total_tokens", 0), "cost": round(t.get("cost", 0.0), 6),
                    "avg_latency_ms": round(t.get("avg_latency_ms", 0) or 0)},
@@ -448,7 +459,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
                         "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_project],
         "by_task_type": [{"task_type": r["_id"], "calls": r["calls"], "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_task],
         "by_day": by_day,
-        "pricing_note": "费用按模型配置的 每千 Token 单价 × 实际 Token 用量 计算，仅代表模型调用成本。",
+        "pricing_note": "费用按模型配置的每千词元单价 × 词元用量计算；失败调用拿不到真实用量时按提示长度估算并标注「估算」，汇总含估算值。",
     })
 
 
@@ -529,6 +540,8 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("最大返工轮数 需在 0-5 之间")
                 if k in ("quality_pass_score",) and not 50 <= iv <= 100:
                     raise ValueError("质量通过分数 需在 50-100 之间")
+                if k in ("quality_dimension_floor",) and not 0 <= iv <= 100:
+                    raise ValueError("单维度最低分 需在 0-100 之间")
                 if k in ("task_lease_seconds", "task_timeout_seconds") and not 10 <= iv <= 7200:
                     raise ValueError(f"{setting_cn(k)} 需在 10-7200 之间")
                 if k in ("word_count_min", "rework_word_count_min") and not 100 <= iv <= 20000:

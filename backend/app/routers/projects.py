@@ -25,6 +25,9 @@ class ProjectCreate(BaseModel):
     target_chapters: int = 200
     cost_limit: float = 0.0
     model_overrides: dict = {}
+    # 自动续写：默认关；开启时本轮最多自动排 auto_continue_max_chapters 章（1-1000）
+    auto_continue: bool = False
+    auto_continue_max_chapters: int = Field(default=10, ge=1, le=1000)
 
 
 class ProjectUpdate(BaseModel):
@@ -41,6 +44,8 @@ class ProjectUpdate(BaseModel):
     cost_limit: float | None = None
     model_overrides: dict | None = None
     status: str | None = None
+    auto_continue: bool | None = None
+    auto_continue_max_chapters: int | None = Field(default=None, ge=1, le=1000)
 
 
 class ProduceRequest(BaseModel):
@@ -79,7 +84,9 @@ async def list_projects(page: int = 1, page_size: int = 12, search: str = "", st
 async def create_project(payload: ProjectCreate, db: Database = Depends(get_db)):
     if await db.col("projects").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="已存在同名小说项目")
-    doc = {"_id": new_id("proj_"), **payload.model_dump(), "status": "draft", "created_at": now(), "updated_at": now()}
+    doc = {"_id": new_id("proj_"), **payload.model_dump(), "status": "draft",
+           "auto_continue_count": 0, "auto_continue_stop_reason": None,
+           "created_at": now(), "updated_at": now()}
     await db.col("projects").insert_one(doc)
     await db.log("project", f"创建小说项目《{payload.name}》", project_id=doc["_id"])
     return ok(serialize(doc), "项目已创建")
@@ -99,6 +106,14 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
     if not p:
         raise HTTPException(status_code=404, detail="项目不存在")
     updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    # 自动续写开关语义：关->开重置本轮计数与停止原因；开->关记录手动关闭
+    if updates.get("auto_continue") is True and not p.get("auto_continue"):
+        updates["auto_continue_count"] = 0
+        updates["auto_continue_stop_reason"] = None
+        if not updates.get("auto_continue_max_chapters") and not p.get("auto_continue_max_chapters"):
+            updates["auto_continue_max_chapters"] = 10
+    elif updates.get("auto_continue") is False and p.get("auto_continue"):
+        updates["auto_continue_stop_reason"] = "已手动关闭自动续写"
     if "name" in updates and updates["name"] != p["name"]:
         if await db.col("projects").find_one({"name": updates["name"], "_id": {"$ne": project_id}}):
             raise HTTPException(status_code=409, detail="已存在同名小说项目")

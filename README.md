@@ -66,12 +66,14 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pip install
 - **14 个 Agent**：项目总控、市场研究、选题策划、总编、世界观设计、人物设计、剧情规划、主笔、质量审查、原创性审查、合规审查、记忆管理、发布管理、运营分析（`app/config.py: AGENT_ROLES`）。
 - **选题**：每轮 10 个原创候选，量化评分排序，前 3 名进入策划，可人工勾选/采用并绑定项目。
 - **章节生产状态机**：`start → context → scene_plan → draft → review ↔ revising → memory → archive → publish_prep → done`，每个阶段持久化 checkpoint；任务状态 `PENDING/RUNNING/REVIEWING/REVISING/APPROVED/ARCHIVED/PUBLISH_PENDING/PUBLISHED/FAILED/QUARANTINED`，每次状态流转写入 `task_logs`。
-- **质量审查**：6 维度（满分 100），85 分通过；合并 LLM 审稿意见与确定性检查（字数、重复段落/句子、开头结尾雷同、人物状态矛盾、时间线锚点）；存在 critical/major 问题时返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。
+- **质量审查**：6 维度（满分 100），总分达到 `quality_pass_score`（默认 85）且无 critical、确定性硬伤（字数/重复/矛盾/首句残缺等系统实测 critical/major）、单维度极低（任一维度低于 `quality_dimension_floor`，默认 50）才通过；LLM 审查的 major 在总分达标时降级为建议并留痕（防每轮新 major 永不收敛），低分时仍触发返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。原创性仅高风险/critical/确定性重复·相似硬性阻断。
 - **原创性审查**：章节内重复段落/句子、章节间 n-gram 相似度、跨项目相似度检测，超阈值即返工。归档时预计算 8-gram 片段哈希落库（`chapters.shingle_hashes`，带多键索引），审查时只取有片段重合的候选章节比对，不再每轮全量加载全部正文；存量已归档章节在首次审查时懒回填哈希。阈值与判定口径不变。
 - **合规审查一票否决**：确定性违规词初筛（minor 提示、留痕供人工复核，不单独触发隔离）+ LLM 合规审查；以合规 Agent 判定为准，不通过立即 `QUARANTINED` 隔离、不返工、不进入发布队列，需人工处理并留痕。质量/原创性/合规三路审查并行执行，合规/原创使用精简上下文；任一路异常时其余两路结果仍落库，错误如实写入任务。
 - **记忆一致性**：每章提取摘要、事实、人物状态变化、时间线、伏笔变化写入 `story_memories`；人物 `current_state`/`version` 按章更新（同章多次变化只递增一次版本）；下一章上下文强制注入人物位置/状态/时间线/未回收伏笔，保证前后一致。
 - **正文生成**：主笔/返工输出纯文本（首行 `标题：…`，其余为正文；兼容模型仍返回 JSON），不再要求整章 JSON 长输出；`finish_reason=length` 截断或字数不足时自动续写拼接（非流式落盘）。字数范围由 `word_count_min`/`word_count_max` 控制，返工下限由 `rework_word_count_min` 控制，均进入提示与确定性检查。
-- **可靠性与成本**：任务租约 + 心跳续租、超时回收、原子领取、幂等键防重复章节与重复发布、worker 真并发（`worker_concurrency` 全局 + `project_concurrency` 单项目同时生效，空闲退避减少轮询）、断点恢复幂等（draft/revising 版本复用、memory 重入不重复插事件/facts/人物版本、archive 恢复可续跑）、模型超时重试与主备切换（每次调用含失败均记入 `model_usage`）、全局与项目费用上限（调用前按提示长度与 `max_tokens` 预估，并发下仍可能小幅超支，由单任务调用上限兜底；单价为 0 时金额上限不生效）、单任务最大 LLM 调用次数 `max_llm_calls_per_task` 按任务计数强制、单任务超时 `task_timeout_seconds` 强制（超时置 `FAILED` 并释放锁）、定时/手动 JSON 备份（流式写出）、项目完整导出（Markdown + JSON + manifest + zip）、日志脱敏不泄露 API Key。
+- **可靠性与成本**：任务租约 + 心跳续租、超时回收、原子领取、幂等键防重复章节与重复发布、worker 真并发（`worker_concurrency` 全局 + `project_concurrency` 单项目同时生效，空闲退避减少轮询）、断点恢复幂等（draft/revising 版本复用、memory 重入不重复插事件/facts/人物版本、archive 恢复可续跑）、模型超时重试与主备切换（每次调用含失败均记入 `model_usage`；失败拿不到真实用量时按提示长度估算 token 并标记 `estimated`，成本页标注「估算」）、全局与项目费用上限（调用前按提示长度与 `max_tokens` 预估，并发下仍可能小幅超支，由单任务调用上限兜底；单价为 0 时金额上限不生效）、单任务最大 LLM 调用次数 `max_llm_calls_per_task` 按任务计数强制、单任务超时 `task_timeout_seconds` 强制（默认 3600 秒，超时置 `FAILED` 并释放锁；任务租约默认 90 秒、心跳每租约/3 秒续租）；新建模型默认超时 300 秒（存量模型配置不受新默认值影响）、定时/手动 JSON 备份（流式写出）、项目完整导出（Markdown + JSON + manifest + zip）、日志脱敏不泄露 API Key。
+- **思考模式**：模型配置 `thinking_mode` 三档（模型管理页中文下拉）：`auto`（默认，`mimo-*` 默认关闭思考防思考耗尽输出额度返回空正文，其他模型不下发该参数）、`disabled`（显式关闭）、`enabled`（显式下发开启，不依赖网关默认）；兼容旧 `enable_thinking=true`；网关因 thinking 参数返回 400 时自动去参在同一模型重试一次；Anthropic 原生路径不下发 thinking。
+- **自动续写（可选、默认关）**：项目详情页可开启并设置本轮上限 `auto_continue_max_chapters`（必填 1-1000 章，重新开启计数清零）；章节进入待发布/归档后自动幂等排下一章，达到上限、目标章数或项目费用上限（`cost_limit>0`）自动停止，上一章失败/隔离/取消也自动停止并记录停止原因；不开启时行为与手动生产一致。
 - **发布保护**：未获番茄小说平台正式授权，自动发布一律拒绝（`409` + 说明），系统仅生成发布包并使记录停留在 `PUBLISH_PENDING`，需人工在官方作者后台发布后回填结果（`mark-published` / `mark-failed`）。
 - **20 个中文前端页面**：系统总览、项目列表、项目详情、市场研究、题材选题、故事圣经、人物、剧情、章节（正文/版本对比/审稿意见）、Agent、任务中心（暂停/恢复/重试/取消/自动刷新）、质量审查、原创性审查、合规审查、发布管理、运营分析、模型管理、成本管理、系统配置、日志中心。所有页面读取真实后端接口，支持分页/搜索/筛选，无数据时显示“未知/暂无数据”，不编造业务指标。
 - **市场研究**：公开来源管理、CSV 手工导入导出（幂等去重）、仅采集 robots.txt 允许的公开页面（禁止即 403 并记录日志）、批次趋势对比、竞争分析、生成市场报告。
@@ -123,6 +125,8 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pytest test
 - `tests/test_acceptance.py`：10 项验收测试（多项目隔离、模型切换、章节生产、记忆一致性、剧情矛盾、自动返工、断点恢复、成本统计、发布保护、完整导出）。
 - `tests/test_extended.py`：8 组扩展测试（合规隔离、任务控制与幂等、模型管理与密钥保护、任务/项目级模型切换、市场研究全链路、运营真实数据、设定/人物/剧情管理 API、系统管理/总览/日志/备份）。
 - `tests/test_p0_p1.py`：P0/P1 回归测试（纯文本解析与续写、worker 真并发与任务超时、原创性候选比对与懒回填、自定义头/Origin/令牌/SSRF/模型地址校验、archive 恢复与 memory 重入幂等、草稿版本崩溃复用、上下文预算、并行审查一路失败、单任务调用上限、初筛/时间线降级）。
+- `tests/test_comprehensive.py`：全面检查回归（状态机/fencing/纯文本边界/Anthropic 截断/调用上限并发/GET 副作用守卫等）。
+- `tests/test_handoff.py`：交接清单回归（thinking_mode 三档与 400 去参重试、超时默认、质量收敛与单维度护栏、自动续写有界、失败用量估算、正文首句残缺）。
 
 最近一次完整运行结果见 `docs/04-八阶段交付与验收测试报告.md`。
 

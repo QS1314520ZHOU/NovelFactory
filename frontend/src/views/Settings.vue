@@ -31,6 +31,7 @@
             </el-form-item>
             <el-form-item label="任务超时秒数（10-7200）">
               <el-input-number v-model="values.task_timeout_seconds" :min="10" :max="7200" />
+              <div class="text-muted">默认 3600 秒：真实模型单次调用可达数分钟，整章生产可能 10-30 分钟；租约靠心跳每租约/3 秒续租，不受单次调用时长影响。</div>
             </el-form-item>
             <el-form-item label="单任务模型调用上限">
               <el-input-number v-model="values.max_llm_calls_per_task" :min="1" :max="1000" />
@@ -52,6 +53,10 @@
             </el-form-item>
             <el-form-item label="质量通过分数（50-100）">
               <el-input-number v-model="values.quality_pass_score" :min="50" :max="100" />
+            </el-form-item>
+            <el-form-item label="单维度最低分（0-100）">
+              <el-input-number v-model="values.quality_dimension_floor" :min="0" :max="100" />
+              <div class="text-muted">总分达标但任一维度低于此分仍不通过，防单项极差被平均分掩盖。</div>
             </el-form-item>
             <el-form-item label="章节最少字数">
               <el-input-number v-model="values.word_count_min" :min="0" :max="100000" />
@@ -174,9 +179,10 @@ const values = reactive<Record<string, any>>({
   worker_concurrency: 2,
   project_concurrency: 1,
   task_lease_seconds: 90,
-  task_timeout_seconds: 600,
+  task_timeout_seconds: 3600,
   max_rework_rounds: 3,
   quality_pass_score: 85,
+  quality_dimension_floor: 50,
   word_count_min: 2000,
   word_count_max: 6000,
   rework_word_count_min: 1200,

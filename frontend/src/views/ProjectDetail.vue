@@ -48,6 +48,35 @@
         </div>
       </div>
 
+
+      <div class="nf-card" style="margin-bottom: 16px">
+        <div class="nf-card-title">自动续写（默认关闭，有界）</div>
+        <el-form label-width="160px" size="default">
+          <el-form-item label="自动续写下一章">
+            <el-switch v-model="autoForm.auto_continue" active-text="开启" inactive-text="关闭" />
+            <span class="text-muted" style="margin-left: 8px">章节完成后自动排下一章；失败/隔离/达上限/达目标章数/费用达上限自动停止</span>
+          </el-form-item>
+          <el-form-item label="本轮上限（章）">
+            <el-input-number v-model="autoForm.auto_continue_max_chapters" :min="1" :max="1000" />
+            <span class="text-muted" style="margin-left: 8px">必填，1-1000；重新开启时计数清零</span>
+          </el-form-item>
+          <el-form-item label="当前状态">
+            <el-tag size="small" :type="project?.auto_continue ? 'success' : 'info'">
+              {{ project?.auto_continue ? '已开启' : '已关闭' }}
+            </el-tag>
+            <span style="margin-left: 8px">
+              本轮已自动排队 {{ project?.auto_continue_count ?? 0 }} / {{ project?.auto_continue_max_chapters ?? autoForm.auto_continue_max_chapters }} 章
+            </span>
+            <span v-if="project?.auto_continue_stop_reason" class="text-muted" style="margin-left: 8px">
+              停止原因：{{ project.auto_continue_stop_reason }}
+            </span>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="autoSaving" @click="saveAutoContinue">保存自动续写设置</el-button>
+          </el-form-item>
+        </el-form>
+      </div>
+
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">章节状态分布</div>
@@ -209,6 +238,8 @@ const editVisible = ref(false)
 const saving = ref(false)
 const editForm = reactive<any>({})
 
+const autoForm = reactive<any>({ auto_continue: false, auto_continue_max_chapters: 10 })
+const autoSaving = ref(false)
 const produceVisible = ref(false)
 const producing = ref(false)
 const produceForm = reactive({ chapter_number: 0, count: 1, priority: 5 })
@@ -260,6 +291,10 @@ async function loadAll() {
       cost_limit: p?.cost_limit ?? 0,
       status: p?.status || '',
     })
+    Object.assign(autoForm, {
+      auto_continue: !!p?.auto_continue,
+      auto_continue_max_chapters: p?.auto_continue_max_chapters ?? 10,
+    })
   } catch (e) {
     /* 拦截器已提示 */
   } finally {
@@ -279,6 +314,22 @@ async function save() {
     /* 拦截器已提示 */
   } finally {
     saving.value = false
+  }
+}
+
+async function saveAutoContinue() {
+  autoSaving.value = true
+  try {
+    await put(`/api/projects/${projectId.value}`, {
+      auto_continue: !!autoForm.auto_continue,
+      auto_continue_max_chapters: autoForm.auto_continue_max_chapters,
+    })
+    ElMessage.success('自动续写设置已保存')
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    autoSaving.value = false
   }
 }
 

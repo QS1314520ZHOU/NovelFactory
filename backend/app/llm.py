@@ -22,7 +22,13 @@ logger = logging.getLogger("novelfactory.llm")
 
 
 class LLMError(Exception):
-    pass
+    """模型调用失败。usage 为响应中能拿到的真实用量（拿不到为 None，落账时估算）。"""
+
+    def __init__(self, message: str = "", *, usage: dict | None = None,
+                 status_code: int | None = None):
+        super().__init__(message)
+        self.usage = usage
+        self.status_code = status_code
 
 
 class BudgetExceeded(LLMError):
@@ -57,6 +63,68 @@ def _finish_reason(raw: Any) -> str | None:
 
 def _api_key(cfg: dict) -> str:
     return decrypt_secret(cfg.get("api_key_enc", ""))
+
+
+THINKING_MODES = ("auto", "disabled", "enabled")
+
+
+def thinking_body(cfg: dict, model: str) -> dict | None:
+    """按模型配置决定 OpenAI 兼容请求是否下发 thinking 参数。
+
+    thinking_mode 三档（模型管理页可配）：
+    - auto（默认）：mimo-* 默认关闭思考（MiMo v2.6 默认开思考，思考 token 计入
+      max_tokens，长文易被耗尽额度返回空内容）；其他模型不发该参数，保持网关默认。
+    - disabled：显式下发 {"type": "disabled"}（非 mimo 模型也发）。
+    - enabled：显式下发 {"type": "enabled"}（而不是不发参数），这样「开启思考」是
+      可观测、可复现的显式行为，不依赖各网关默认值是否恰好为开；若网关不支持该
+      参数返回 400，_do_request 会自动去掉 thinking 在同一模型重试一次。
+    兼容旧配置：无 thinking_mode（或为 auto）且 enable_thinking=true 时视为 enabled；
+    显式 disabled/enabled 优先于旧字段。Anthropic 原生路径不调用本函数、不发 thinking。
+    """
+    mode = cfg.get("thinking_mode")
+    if mode not in THINKING_MODES:
+        mode = "auto"
+    if mode == "auto" and cfg.get("enable_thinking"):
+        mode = "enabled"
+    if mode == "disabled":
+        return {"type": "disabled"}
+    if mode == "enabled":
+        return {"type": "enabled"}
+    if (model or "").lower().startswith("mimo-"):
+        return {"type": "disabled"}
+    return None
+
+
+def _usage_from_payload(data: Any) -> dict | None:
+    """从响应体提取真实 usage（OpenAI 兼容 / Anthropic 两种形态）；无有效值返回 None。"""
+    if not isinstance(data, dict):
+        return None
+    u = data.get("usage")
+    if not isinstance(u, dict):
+        # 部分网关把 usage 放在 error 对象里
+        err = data.get("error")
+        u = err.get("usage") if isinstance(err, dict) else None
+    if not isinstance(u, dict):
+        return None
+    try:
+        prompt = int(u.get("prompt_tokens", u.get("input_tokens", 0)) or 0) \
+            + int(u.get("cache_creation_input_tokens", 0) or 0) \
+            + int(u.get("cache_read_input_tokens", 0) or 0)
+        completion = int(u.get("completion_tokens", u.get("output_tokens", 0)) or 0)
+    except (TypeError, ValueError):
+        return None
+    if prompt <= 0 and completion <= 0:
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion}
+
+
+def estimate_prompt_tokens(prompt_chars: int) -> int:
+    """失败且拿不到真实 usage 时的提示 token 估算。
+
+    与调用前预算预估保持同一口径：中文约 1 字/token 以上，按字符数 1:1 估
+    （偏保守的上界，避免失败调用成本被低估）。completion 无已知部分时估 0。
+    """
+    return max(0, int(prompt_chars or 0))
 
 
 def _cost(cfg: dict, prompt_tokens: int, completion_tokens: int) -> float:
@@ -164,8 +232,13 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
             r = await client.post(url, json=body, headers=headers)
             if r.status_code >= 400:
                 ra = r.headers.get("retry-after")
+                try:
+                    err_usage = _usage_from_payload(r.json())
+                except Exception:
+                    err_usage = None
                 raise LLMError(f"HTTP {r.status_code}: {redact(r.text[:300], [api_key])}"
-                               + (f" retry_after={ra}" if ra else ""))
+                               + (f" retry_after={ra}" if ra else ""),
+                               usage=err_usage, status_code=r.status_code)
             data = r.json()
             content = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
             tool_uses = [b for b in data.get("content", []) if b.get("type") == "tool_use"]
@@ -180,11 +253,10 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         # OpenAI 兼容（OpenAI / Qwen / MiMo / 其他）
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
                                 "max_tokens": max_tokens}
-        # 小米 MiMo v2.6 默认开启深度思考，思考 token 计入 max_tokens 输出额度，
-        # 长文创作/审查时容易被思考耗尽额度而返回空内容（finish_reason=length）。
-        # 默认关闭思考以稳定输出；如模型配置显式设置 enable_thinking=true 则保留思考。
-        if model.lower().startswith("mimo-") and not cfg.get("enable_thinking"):
-            body["thinking"] = {"type": "disabled"}
+        # thinking 按模型配置 thinking_mode 下发（auto/disabled/enabled，见 thinking_body）
+        tb = thinking_body(cfg, model)
+        if tb is not None:
+            body["thinking"] = tb
         if json_mode and supports_json:
             body["response_format"] = {"type": "json_object"}
         if tools:
@@ -193,12 +265,26 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
         headers["Authorization"] = f"Bearer {api_key}"
         url = base + "/chat/completions"
         r = await client.post(url, json=body, headers=headers)
+        if r.status_code == 400 and "thinking" in body:
+            # 网关不支持 thinking 参数：去掉该参数在同一模型重试一次（不消耗整条
+            # 主备链、不无限重试）；仍失败则按普通 400 交给上层切备用模型。
+            logger.warning("model %s rejected thinking param (HTTP 400), retrying once without it",
+                           model)
+            body = {k: v for k, v in body.items() if k != "thinking"}
+            r = await client.post(url, json=body, headers=headers)
         if r.status_code >= 400:
-            raise LLMError(f"HTTP {r.status_code}: {redact(r.text[:300], [api_key])}")
+            ra = r.headers.get("retry-after")
+            try:
+                err_usage = _usage_from_payload(r.json())
+            except Exception:
+                err_usage = None
+            raise LLMError(f"HTTP {r.status_code}: {redact(r.text[:300], [api_key])}"
+                           + (f" retry_after={ra}" if ra else ""),
+                           usage=err_usage, status_code=r.status_code)
         data = r.json()
         choices = data.get("choices") or []
         if not choices:
-            raise LLMError("响应中没有 choices")
+            raise LLMError("响应中没有 choices", usage=_usage_from_payload(data))
         msg = choices[0].get("message") or {}
         content = msg.get("content")
         if isinstance(content, list):
@@ -213,7 +299,8 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
 async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task_id: str | None,
                      agent: str, task_type: str, cfg: dict, success: bool, prompt_tokens: int,
                      completion_tokens: int, latency_ms: int, error: str | None = None,
-                     fallback_from: str | None = None, attempt: int = 1) -> dict:
+                     fallback_from: str | None = None, attempt: int = 1,
+                     estimated: bool = False) -> dict:
     cost = _cost(cfg, prompt_tokens, completion_tokens)
     rec = {
         "_id": call_id, "call_id": call_id, "project_id": project_id, "task_id": task_id,
@@ -222,6 +309,8 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
         "provider_type": cfg.get("provider_type", "openai_compatible"),
         "success": success, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens, "cost": cost, "latency_ms": latency_ms,
+        # estimated=true 表示失败调用拿不到真实 usage、token 为估算值（成本页如实标注「估算」）
+        "estimated": bool(estimated),
         "error": redact(error or "") or None, "fallback_from": fallback_from, "attempt": attempt,
         "created_at": now(),
     }
@@ -288,7 +377,8 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
     for cfg in chain:
         api_key = cfg["_plain_key"]
         max_retries = int(cfg.get("max_retries", 1) or 0)
-        timeout = float(cfg.get("timeout_seconds", 90) or 90)
+        # 存量模型配置自带 timeout_seconds 不受影响；缺失时默认 300s（真实模型单次 80-245s）
+        timeout = float(cfg.get("timeout_seconds", 300) or 300)
         model_max = int(cfg.get("max_output_tokens") or 0)
         use_max_tokens = min(int(max_tokens), model_max) if model_max > 0 else int(max_tokens)
         for attempt in range(max_retries + 1):
@@ -304,7 +394,10 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                     timeout=timeout + 5)
                 fr = _finish_reason(raw)
                 if not (content or "").strip() and not tools:
-                    raise LLMError(f"模型返回空内容（finish_reason={fr}，可能达到最大输出长度）")
+                    # 空内容也可能已真实消耗 token（如思考耗尽额度）：带上真实 usage 落账
+                    raise LLMError(f"模型返回空内容（finish_reason={fr}，可能达到最大输出长度）",
+                                   usage=_usage_from_payload(raw) or (
+                                       usage if (usage.get("prompt_tokens") or usage.get("completion_tokens")) else None))
                 latency = int((time.perf_counter() - started) * 1000)
                 rec = await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id,
                                        agent=agent, task_type=task_type, cfg=cfg, success=True,
@@ -316,17 +409,32 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                         "fallback_from": fallback_from, "attempts": attempt + 1, "finish_reason": fr}
             except asyncio.TimeoutError:
                 err = f"调用超时（>{timeout}s）"
+                # 超时拿不到响应 usage：按提示字符数估算 prompt token，completion 估 0
                 await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
-                                 task_type=task_type, cfg=cfg, success=False, prompt_tokens=0, completion_tokens=0,
+                                 task_type=task_type, cfg=cfg, success=False,
+                                 prompt_tokens=estimate_prompt_tokens(prompt_chars), completion_tokens=0,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
-                                 fallback_from=fallback_from, attempt=attempt + 1)
+                                 fallback_from=fallback_from, attempt=attempt + 1, estimated=True)
                 errors.append(f"{cfg.get('name')}: {err}")
             except Exception as e:  # noqa: BLE001
                 err = redact(str(e), [api_key])[:300] or f"{type(e).__name__}（无错误信息）"
+                # 失败落账：响应带真实 usage 就记真实值（estimated=false）；
+                # 拿不到按提示字符数估算 prompt、completion 估 0（estimated=true）
+                real_usage = getattr(e, "usage", None)
+                if real_usage:
+                    fail_prompt = int(real_usage.get("prompt_tokens", 0))
+                    fail_completion = int(real_usage.get("completion_tokens", 0))
+                    fail_estimated = False
+                else:
+                    fail_prompt = estimate_prompt_tokens(prompt_chars)
+                    fail_completion = 0
+                    fail_estimated = True
                 await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
-                                 task_type=task_type, cfg=cfg, success=False, prompt_tokens=0, completion_tokens=0,
+                                 task_type=task_type, cfg=cfg, success=False,
+                                 prompt_tokens=fail_prompt, completion_tokens=fail_completion,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
-                                 fallback_from=fallback_from, attempt=attempt + 1)
+                                 fallback_from=fallback_from, attempt=attempt + 1,
+                                 estimated=fail_estimated)
                 errors.append(f"{cfg.get('name')}: {err}")
                 # 鉴权/参数类错误与空内容（疑似输出长度耗尽）无需重试同一模型，直接切换备用模型
                 if "HTTP 401" in err or "HTTP 403" in err or "HTTP 404" in err or "HTTP 400" in err or "空内容" in err:

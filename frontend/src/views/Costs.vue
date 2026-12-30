@@ -2,7 +2,7 @@
   <div>
     <PageHeader
       title="成本管理"
-      description="模型调用成本汇总、按天/模型/项目分布与调用明细（费用 = 每千词元 单价 × 实际用量）"
+      description="模型调用成本汇总、按天/模型/项目分布与调用明细（失败调用拿不到真实用量时按提示长度估算并标注「估算」）"
     >
       <template #actions>
         <el-select v-model="projectId" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="loadAll">
@@ -32,7 +32,7 @@
             <div class="nf-metric-value" style="font-size: 20px">
               {{ fmtNum(summary.totals?.success_calls) }} / {{ fmtNum(summary.totals?.failed_calls) }}
             </div>
-            <div class="nf-metric-sub">平均延迟 {{ fmtNum(summary.totals?.avg_latency_ms) }} 毫秒</div>
+            <div class="nf-metric-sub">平均延迟 {{ fmtNum(summary.totals?.avg_latency_ms) }} 毫秒 · 估算 {{ fmtNum(summary.totals?.estimated_calls) }} 次</div>
           </div>
           <div class="nf-metric">
             <div class="nf-metric-label">总词元量</div>
@@ -120,11 +120,16 @@
           <el-table-column label="模型" width="160" show-overflow-tooltip>
             <template #default="{ row }">{{ row.model_display_name || row.model_name || '—' }}</template>
           </el-table-column>
-          <el-table-column label="词元量" width="100">
-            <template #default="{ row }">{{ fmtNum(row.total_tokens) }}</template>
+          <el-table-column label="词元量" width="130">
+            <template #default="{ row }">
+              {{ fmtNum(row.total_tokens) }}
+              <el-tag v-if="row.estimated" size="small" type="warning" style="margin-left: 4px">估算</el-tag>
+            </template>
           </el-table-column>
-          <el-table-column label="成本" width="100">
-            <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
+          <el-table-column label="成本" width="120">
+            <template #default="{ row }">
+              {{ fmtCost(row.cost) }}<span v-if="row.estimated" class="text-muted">（估算）</span>
+            </template>
           </el-table-column>
           <el-table-column label="耗时" width="90">
             <template #default="{ row }">{{ row.latency_ms ? fmtNum(row.latency_ms) + ' 毫秒' : '—' }}</template>

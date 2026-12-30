@@ -2,7 +2,7 @@
   <div>
     <PageHeader
       title="质量审查"
-      description="多维度审稿记录检索：总分、通过状态、问题严重程度与六维评分详情"
+      description="多维度审稿记录检索：总分达标且无致命/确定性硬伤/单维度过低才通过；严重问题在总分达标时为建议并留痕"
     >
       <template #actions>
         <el-button :loading="loading" @click="load">刷新</el-button>
@@ -67,6 +67,10 @@
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="总分">{{ detail.total ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="是否通过"><StatusTag :value="detail.passed" /></el-descriptions-item>
+            <el-descriptions-item label="硬性未通过">
+              <el-tag v-if="detail.hard_rule_failed" size="small" type="danger">是（致命/确定性硬伤/单维度过低）</el-tag>
+              <span v-else>否</span>
+            </el-descriptions-item>
             <el-descriptions-item label="轮次">{{ detail.round ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="版本">v{{ detail.version_number ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="章节">{{ detail.chapter_title || detail.chapter_id || '—' }}</el-descriptions-item>

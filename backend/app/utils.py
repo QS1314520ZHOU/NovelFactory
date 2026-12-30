@@ -23,6 +23,7 @@ SETTING_LABELS_CN = {
     "worker_concurrency": "全局并发任务数", "project_concurrency": "单项目并发任务数",
     "task_lease_seconds": "任务租约秒数", "task_timeout_seconds": "任务超时秒数",
     "max_rework_rounds": "最大返工轮数", "quality_pass_score": "质量通过分数",
+    "quality_dimension_floor": "单维度最低分",
     "word_count_min": "章节最少字数", "word_count_max": "章节最多字数",
     "rework_word_count_min": "返工稿最少字数",
     "originality_internal_threshold": "项目内相似度阈值",

@@ -69,6 +69,9 @@ class Worker:
                         {"project_id": t.get("project_id"), "chapter_number": (t.get("payload") or {}).get("chapter_number"),
                          "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
                         {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
+                    await production.stop_auto_continue(
+                        self.db, t.get("project_id"),
+                        f"第{(t.get('payload') or {}).get('chapter_number')}章执行中断且超过最大尝试次数，自动续写停止，需人工处理")
             else:
                 ok = await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
                     "locked_by": None, "lease_expires_at": None,
@@ -175,6 +178,9 @@ class Worker:
                          "chapter_number": (task.get("payload") or {}).get("chapter_number"),
                          "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
                         {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
+                    await production.stop_auto_continue(
+                        self.db, task.get("project_id"),
+                        f"第{(task.get('payload') or {}).get('chapter_number')}章任务执行超时，自动续写停止，需人工处理")
                 await self.db.col("agent_tasks").update_one(
                     {"_id": task_id, "locked_by": self.worker_id},
                     {"$set": {"locked_by": None, "lease_expires_at": None, "updated_at": now()}})
@@ -277,6 +283,9 @@ class Worker:
                     {"project_id": project_id, "chapter_number": (task.get("payload") or {}).get("chapter_number"),
                      "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
                     {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
+                await production.stop_auto_continue(
+                    self.db, project_id,
+                    f"第{(task.get('payload') or {}).get('chapter_number')}章生产失败，自动续写停止，需人工处理")
             await self.db.log("task_failed", f"任务执行失败：{err[:200]}", level="ERROR", project_id=project_id,
                               task_id=task_id, task_type=task_type)
             await self._update_usage(task_id, project_id)

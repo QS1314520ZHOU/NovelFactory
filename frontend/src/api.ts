@@ -9,7 +9,8 @@ export interface ApiError {
 
 const instance = axios.create({
   baseURL: '',
-  timeout: 120000,
+  // 能力探测为多次串行模型请求（单次探测超时 30 秒），前端超时须留足余量
+  timeout: 300000,
 })
 
 export const API_TOKEN_KEY = 'nf_api_token'

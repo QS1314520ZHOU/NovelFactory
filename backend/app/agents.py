@@ -138,7 +138,9 @@ async def adopt_topic(db: Database, candidate_id: str, project_id: str | None = 
                 "_id": project_id, "name": f"未命名作品-{new_id()[:6]}", "genre": cand.get("genre", ""),
                 "description": cand.get("premise", ""), "target_audience": cand.get("target_audience", ""),
                 "status": "planning", "total_outline": "", "style_guide": "", "target_chapters": 200,
-                "cost_limit": 0.0, "model_overrides": {}, "created_at": now(), "updated_at": now(),
+                "cost_limit": 0.0, "model_overrides": {}, "auto_continue": False,
+                "auto_continue_max_chapters": 10, "auto_continue_count": 0,
+                "auto_continue_stop_reason": None, "created_at": now(), "updated_at": now(),
             })
     proj = await db.col("projects").find_one({"_id": project_id})
     if not proj:
@@ -389,9 +391,10 @@ def parse_plain_chapter(raw: str, fallback_title: str,
     不把原始 JSON 当正文。短首行不再猜标题，避免吞掉短开篇段。
     """
     text = (raw or "").lstrip("\ufeff").strip()
-    # 剥离围栏（含前置解释语 + 围栏、语言名带连字符）
+    # 剥离围栏（含短前置解释语 + 围栏、语言名带连字符）。前置文字过长时
+    # 视为正文本身，不剥离——否则围栏前的正文开头会被整段吞掉。
     m = re.search(r"```[a-zA-Z][\w-]*\s*\n(.*?)\n?```\s*$", text, re.S)
-    if m:
+    if m and m.start() <= 30:
         text = m.group(1).strip()
     elif text.startswith("```"):
         text = re.sub(r"^```[\w-]*\s*", "", text)
@@ -409,6 +412,8 @@ def parse_plain_chapter(raw: str, fallback_title: str,
     lines = text.splitlines()
     title = fallback_title
     if allow_title and lines:
+        # 标题只认明确「标题：/题目：」强信号（可带 Markdown # 前缀）；
+        # 弱启发式（短首行猜标题）会吞正文首行/首句，一律不用。
         first = lines[0].strip().lstrip("#").strip()
         m = re.match(r"^(?:标题|题目)\s*[:：]\s*(.+)$", first)
         if m:
@@ -419,8 +424,12 @@ def parse_plain_chapter(raw: str, fallback_title: str,
 
 
 def _strip_overlap(content: str, more: str) -> str:
-    """续写去重：找已有正文后缀与续写前缀的最长重叠（>=20 字）并去掉。"""
-    max_k = min(len(content), len(more), 2000)
+    """续写去重：找已有正文后缀与续写前缀的最长重叠（>=20 字）并去掉。
+
+    只作用于续写段前缀，永不触碰已有正文（尤其正文开头）；重叠须留有
+    非空续写余部才剥离，避免把整段续写误判为重复而删空。
+    """
+    max_k = min(len(content), len(more) - 1, 2000)
     for k in range(max_k, 19, -1):
         if content.endswith(more[:k]):
             return more[k:].lstrip()
@@ -518,8 +527,16 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
               + PLAIN_TEXT_RULES + _writer_rules(rework_min, word_max)
               + f" 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点；"
                 f"修订后正文不得少于 {rework_min} 字（rework_word_count_min）。")
-    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft[-6000:]}\n【审稿意见（第{round_no}轮返工）】\n"
-            + safe_json_dumps(issues, ensure_ascii=False)[:4000] + "\n请输出修订后的完整正文（不要只给修改片段）。")
+    # 草稿过长时保留开头+结尾（中段省略并标注）：只给尾部会让模型从截断处
+    # 续写，产出首句残缺的修订稿（如少字成「班了。」）。
+    if len(draft) > 9000:
+        draft_view = (draft[:3000] + "\n……（中段省略，返工时保留中段情节与信息）……\n"
+                      + draft[-6000:])
+    else:
+        draft_view = draft
+    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft_view}\n【审稿意见（第{round_no}轮返工）】\n"
+            + safe_json_dumps(issues, ensure_ascii=False)[:4000]
+            + "\n请输出修订后的完整正文（不要只给修改片段），必须从第一句完整写起，不得从草稿中段或残句开始。")
     fallback = (ctx.get("chapter_plan") or {}).get("title") or f"第{ctx['chapter_number']}章"
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_revise", system=system, user=user, ctx=ctx, task_id=task_id,
@@ -547,6 +564,8 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         '"severity":"critical|major|minor","evidence":"必须引用原文句子","location":"段落/位置","suggestion":"具体修改建议"}],'
         '"summary":str}',
         "必须逐条对照上下文中的人物当前状态、时间线、已发生事实、本章计划进行检查，发现矛盾必须指出并引用原文证据；"
+        "必须核查正文首尾完整性：首句是否残缺少字（如以残词/闭合标点开头、孤立短句后紧跟对话）、"
+        "结尾是否截断，发现即以内容完整性问题指出并引用原文；"
         "不得只给笼统评分。没有问题时 issues 为空数组。"
         "严重程度校准：只有导致剧情无法成立、核心设定/人物状态被推翻的致命硬伤才标 critical；"
         "数值细节、表述瑕疵、节奏或伏笔优化建议标 major 或 minor，不要标 critical。"

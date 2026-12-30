@@ -92,6 +92,10 @@ class MockState:
         self.draft_queue: list[str] = []
         self.revise_queue: list[str] = []
         self.compliance_queue: list[dict] = []
+        self.originality_queue: list[dict] = []
+        self.bodies: list[dict] = []
+        self.reject_thinking_models: set[str] = set()
+        self.empty_models: set[str] = set()
 
     def pop_or(self, queue_name: str, default: Any) -> Any:
         q = getattr(self, queue_name)
@@ -256,6 +260,8 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
                  "location": "倒数第二段", "suggestion": "人物当前状态不允许其行动，需修改"}], "summary": "存在明显时间线与人物状态矛盾"}
         return {"scores": _scores(92), "issues": [], "summary": "情节推进清晰，人物语言有区分度，场景细节充分，与前文衔接自然。"}
     if marker == "originality_review":
+        if STATE.originality_queue:
+            return STATE.originality_queue.pop(0)
         if "抄袭测试" in user:
             return {"risk_level": "高", "similarities": [{"source": "未知来源文本", "evidence": "高度相似的段落", "similarity": "高"}],
                     "issues": [{"type": "疑似过度借鉴", "severity": "major", "evidence": "与已知文本存在大段相似表达", "suggestion": "重写该段落"}], "summary": "存在较高相似风险"}
@@ -310,6 +316,15 @@ async def chat_completions(request: Request):
     user = "\n".join(m.get("content", "") for m in messages if m.get("role") != "system" and m.get("content"))
     marker = _marker(system)
     STATE.prompts.append({"marker": marker, "model": model, "system": system, "user": user})
+    STATE.bodies.append(body)
+    if model in STATE.reject_thinking_models and "thinking" in body:
+        return JSONResponse(status_code=400, content={"error": {"message": "unknown parameter: thinking"}})
+    if model in STATE.empty_models:
+        return JSONResponse({
+            "id": "mock-empty", "object": "chat.completion", "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""},
+                         "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 123, "completion_tokens": 456, "total_tokens": 579}})
     STATE.counts[marker] = STATE.counts.get(marker, 0) + 1
 
     if model in STATE.fail_models:

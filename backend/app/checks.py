@@ -14,12 +14,54 @@ COMPLIANCE_TERMS = [
 ]
 
 
+def check_opening_completeness(text: str) -> list[dict]:
+    """正文首尾完整性确定性检查：防首句残缺（如少字成「班了。」）被放行发布。
+
+    强信号（major，确定性硬伤会触发返工）：
+    - 以闭合标点开头（。”’」』）】》或句读标点），明显是前文被截断的残片；
+    - 首句极短（<=3 个汉字）以句号收尾且同段紧跟引号对话——孤立残句，
+      如「班了。\"林知遥站起身……\"」；正常短开篇通常独立成段或后接叙述，
+      不在此列（独立成段的「下班了。」不报）。
+    弱信号（minor）：首段引号不配对、章末以逗号/顿号等未完标点收尾（疑似截断）。
+    """
+    issues: list[dict] = []
+    body = (text or "").strip()
+    if not body:
+        return issues
+    first_para = re.split(r"\n\s*\n", body, maxsplit=1)[0].strip()
+    head = first_para[:60]
+    if body[0] in "。”’」』）】》〉。！？；：、,.!?;:)":
+        issues.append({"type": "内容完整性", "severity": "major",
+                       "evidence": head, "location": "正文开头",
+                       "suggestion": "正文以闭合标点开头，疑似首句残缺/少字，请补全完整首句"})
+        return issues
+    m = re.match(r"^([^\n。！？]{1,12})。([\"“「『])", first_para)
+    if m:
+        frag = re.sub(r"[\s\"“”「」『』]", "", m.group(1))
+        cjk = len(re.findall(r"[一-鿿]", frag))
+        if 0 < cjk <= 3 and len(frag) <= 4:
+            issues.append({"type": "内容完整性", "severity": "major",
+                           "evidence": head, "location": "正文开头",
+                           "suggestion": "首句过短且紧跟引号对话，疑似首句残缺/少字（如「班了。」应为「下班了。」），请核查并补全完整首句"})
+    # 首段引号配对（中文引号）：闭引号多于开引号说明开头可能丢了对话前半
+    if first_para.count("”") > first_para.count("“") or \
+            first_para.count("」") > first_para.count("「"):
+        issues.append({"type": "内容完整性", "severity": "minor",
+                       "evidence": head, "location": "正文开头",
+                       "suggestion": "首段引号不配对，请核查开头对话是否残缺"})
+    if body[-1] in "，、；：,":
+        issues.append({"type": "内容完整性", "severity": "minor",
+                       "evidence": body[-60:], "location": "正文结尾",
+                       "suggestion": "正文以未完标点收尾，疑似结尾截断，请补全结尾"})
+    return issues
+
+
 def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0) -> dict:
     wc = count_cjk_words(text)
     dup_paras = duplicate_paragraphs(text)
     rep_sents = repeated_sentences(text)
     profile = language_profile(text)
-    issues: list[dict] = []
+    issues: list[dict] = check_opening_completeness(text)
     if wc < word_count_min:
         issues.append({"type": "内容完整性", "severity": "major",
                        "evidence": f"全章仅 {wc} 字（要求不少于 {word_count_min} 字）",

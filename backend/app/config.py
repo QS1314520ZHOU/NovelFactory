@@ -40,10 +40,16 @@ def api_token() -> str:
 DEFAULT_SETTINGS: dict = {
     "worker_concurrency": 2,
     "project_concurrency": 1,
+    # 租约 90s 与心跳 lease/3=30s 续租匹配：单次续租失败仍有 60s 余量，
+    # 连续两次失败才过期回收；真实模型单次调用虽可达数分钟，心跳是独立协程不受影响。
     "task_lease_seconds": 90,
-    "task_timeout_seconds": 600,
+    # 真实模型单次调用 80-245s，整章（草稿+三路审查+返工+记忆）可达 10-30 分钟，
+    # 默认任务超时 3600s（存量库已保存的设置不受默认值变更影响）。
+    "task_timeout_seconds": 3600,
     "max_rework_rounds": 3,
     "quality_pass_score": 85,
+    # 单维度下限：总分达标但任一维度低于此分仍不通过，防单项极差被平均分掩盖
+    "quality_dimension_floor": 50,
     "word_count_min": 2000,
     "word_count_max": 6000,
     "rework_word_count_min": 1200,

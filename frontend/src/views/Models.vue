@@ -153,7 +153,16 @@
             <el-form-item label="输出单价（每千词元）"><el-input-number v-model="form.output_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="超时(秒)"><el-input-number v-model="form.timeout_seconds" :min="5" :max="600" style="width: 100%" /></el-form-item>
+            <el-form-item label="超时(秒)"><el-input-number v-model="form.timeout_seconds" :min="5" :max="3600" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="思考模式">
+              <el-select v-model="form.thinking_mode" style="width: 100%">
+                <el-option label="自动（MiMo 默认关闭思考）" value="auto" />
+                <el-option label="关闭思考" value="disabled" />
+                <el-option label="开启思考" value="enabled" />
+              </el-select>
+            </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="最大重试"><el-input-number v-model="form.max_retries" :min="0" :max="5" style="width: 100%" /></el-form-item>
@@ -177,7 +186,7 @@
           </el-col>
         </el-row>
       </el-form>
-      <div class="text-muted">系统不会显示已保存的密钥明文；提交后输入框内容会立即清空。</div>
+      <div class="text-muted">系统不会显示已保存的密钥明文；提交后输入框内容会立即清空。思考模式「自动」对 MiMo 默认关闭思考（防思考耗尽输出额度返回空正文），其他模型不下发该参数；存量模型超时不随新默认值改变。</div>
       <template #footer>
         <el-button @click="formVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" @click="save">保存</el-button>
@@ -263,7 +272,8 @@ function baseForm() {
     max_output_tokens: 4096,
     input_cost_per_1k: 0,
     output_cost_per_1k: 0,
-    timeout_seconds: 90,
+    timeout_seconds: 300,
+    thinking_mode: 'auto',
     max_retries: 1,
     enabled: true,
     is_default: false,
@@ -288,7 +298,8 @@ function openEdit(row: any) {
     max_output_tokens: row.max_output_tokens ?? 4096,
     input_cost_per_1k: row.input_cost_per_1k ?? 0,
     output_cost_per_1k: row.output_cost_per_1k ?? 0,
-    timeout_seconds: row.timeout_seconds ?? 90,
+    timeout_seconds: row.timeout_seconds ?? 300,
+    thinking_mode: row.thinking_mode || 'auto',
     max_retries: row.max_retries ?? 1,
     enabled: row.enabled !== false,
     is_default: !!row.is_default,
@@ -309,6 +320,7 @@ async function save() {
     input_cost_per_1k: form.input_cost_per_1k,
     output_cost_per_1k: form.output_cost_per_1k,
     timeout_seconds: form.timeout_seconds,
+    thinking_mode: form.thinking_mode || 'auto',
     max_retries: form.max_retries,
     enabled: form.enabled,
     is_default: form.is_default,
