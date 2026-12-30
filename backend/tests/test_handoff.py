@@ -240,6 +240,10 @@ def test_originality_rules():
         {"type": "项目内重复", "severity": "major"}], **base)["passed"] is False
     assert evaluate_originality(risk_level="低", issues=[
         {"type": "跨项目相似", "severity": "major"}], **base)["passed"] is False
+    # LLM 的 minor 重复/相似提醒不阻断（风险低、相似度低时应通过）
+    assert evaluate_originality(risk_level="低", issues=[
+        {"type": "跨项目相似", "severity": "minor"},
+        {"type": "项目内重复", "severity": "minor"}], **base)["passed"] is True
     # 相似度超阈值阻断
     assert evaluate_originality(risk_level="低", issues=[],
                                 internal_max_score=0.9, cross_max_score=0.1)["passed"] is False

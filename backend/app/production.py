@@ -460,7 +460,11 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
                          cross_threshold: float = 0.55) -> dict:
     """原创性通过判定：仅高风险 / critical / 系统确定性重复·相似硬性阻断；
     LLM 普通 major 保留报告但不无限阻断。相似度超阈值本身也阻断。"""
+    # 只有 major/critical 的重复·相似才阻断；LLM 常把普通提醒标成
+    # 「跨项目相似/项目内重复」的 minor 建议（如"常见网文桥段"），
+    # 不能当作确定性硬伤，否则风险=低、相似度≈0 的章节会被误判并无限返工。
     det_hard = any(i.get("type") in ("项目内重复", "项目内章节相似", "跨项目相似")
+                   and i.get("severity") in ("critical", "major")
                    for i in issues)
     critical = any(i.get("severity") == "critical" for i in issues)
     hard = normalize_risk(risk_level) == "高" or det_hard or critical
