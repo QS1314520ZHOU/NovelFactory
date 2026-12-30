@@ -128,7 +128,7 @@
           <el-col :span="24"><el-form-item label="成长线"><el-input v-model="charForm.growth_arc" type="textarea" :rows="2" /></el-form-item></el-col>
         </el-row>
         <template v-if="charForm._id">
-          <el-divider content-position="left">当前状态 current_state</el-divider>
+          <el-divider content-position="left">当前状态</el-divider>
           <el-row :gutter="12">
             <el-col :span="12"><el-form-item label="位置"><el-input v-model="charForm.cs_location" /></el-form-item></el-col>
             <el-col :span="12"><el-form-item label="状态"><el-input v-model="charForm.cs_condition" /></el-form-item></el-col>

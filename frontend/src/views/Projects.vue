@@ -11,7 +11,7 @@
       <div class="toolbar">
         <el-input v-model="search" placeholder="搜索项目名称 / 描述" clearable style="width: 240px" @keyup.enter="reload" />
         <el-select v-model="status" placeholder="状态筛选" clearable style="width: 150px" @change="reload">
-          <el-option v-for="s in statusOptions" :key="s" :label="s" :value="s" />
+          <el-option v-for="s in statusOptions" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
         </el-select>
         <el-input v-model="genre" placeholder="题材筛选" clearable style="width: 150px" @keyup.enter="reload" />
         <el-button type="primary" @click="reload">查询</el-button>
@@ -103,6 +103,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { del, get, post } from '../api'
 import { fmtCost, fmtTime, itemsOf } from '../format'
+import { labelOf, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

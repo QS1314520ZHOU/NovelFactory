@@ -2,7 +2,7 @@
   <div v-loading="loading">
     <PageHeader
       :title="project ? `项目详情 · ${project.name}` : '项目详情'"
-      :description="project ? `ID ${project._id} · 题材 ${project.genre || '未设置'} · 状态 ${project.status || '未知'}` : '加载中…'"
+      :description="project ? `ID ${project._id} · 题材 ${project.genre || '未设置'} · 状态 ${labelOf(STATUS_LABELS, project.status, '未知')}` : '加载中…'"
     >
       <template #actions>
         <el-button @click="loadAll">刷新</el-button>
@@ -98,7 +98,7 @@
           </div>
           <el-table :data="overview.recent_tasks || []" size="small" @row-click="(r: any) => $router.push('/tasks')" style="cursor: pointer">
             <el-table-column label="任务" min-width="130" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.task_type }}<br /><span class="text-muted">{{ row._id }}</span></template>
+              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}<br /><span class="text-muted">{{ row._id }}</span></template>
             </el-table-column>
             <el-table-column label="状态" width="140">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -130,7 +130,7 @@
         <el-form-item label="成本上限"><el-input-number v-model="editForm.cost_limit" :min="0" /><span class="text-muted" style="margin-left: 8px">0 不限制</span></el-form-item>
         <el-form-item label="项目状态">
           <el-select v-model="editForm.status" clearable placeholder="选择状态">
-            <el-option v-for="s in ['draft', 'planning', 'writing', 'archived', 'published']" :key="s" :label="s" :value="s" />
+            <el-option v-for="s in ['draft', 'planning', 'writing', 'archived', 'published']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
           </el-select>
         </el-form-item>
       </el-form>
@@ -172,13 +172,13 @@
       <template v-if="exportRes">
         <el-descriptions :column="1" border size="small">
           <el-descriptions-item label="导出目录">{{ exportRes.dir || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="ZIP 路径">{{ exportRes.zip_path || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="压缩包路径">{{ exportRes.zip_path || '—' }}</el-descriptions-item>
           <el-descriptions-item label="导出时间">{{ exportRes.manifest?.exported_at || '—' }}</el-descriptions-item>
           <el-descriptions-item label="项目名称">{{ exportRes.manifest?.project_name || '—' }}</el-descriptions-item>
         </el-descriptions>
-        <div class="nf-card-title mt-12">manifest counts</div>
+        <div class="nf-card-title mt-12">清单统计</div>
         <el-table :data="exportCountRows" size="small" max-height="320">
-          <el-table-column label="条目" prop="key" width="220" />
+          <el-table-column label="条目" width="220"><template #default="{ row }">{{ labelOf(FIELD_LABELS, row.key) }}</template></el-table-column>
           <el-table-column label="数量" prop="value" />
         </el-table>
       </template>
@@ -192,6 +192,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { get, post, put } from '../api'
 import { fmtCost, fmtNum, fmtTime } from '../format'
+import { labelOf, FIELD_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'

@@ -26,7 +26,7 @@
             <el-table :data="arcs" v-loading="loading">
               <el-table-column label="类型" width="90">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.arc_type === 'main' ? 'danger' : 'info'">{{ row.arc_type }}</el-tag>
+                  <el-tag size="small" :type="row.arc_type === 'main' ? 'danger' : 'info'">{{ labelOf(ARC_TYPE_LABELS, row.arc_type) }}</el-tag>
                 </template>
               </el-table-column>
               <el-table-column label="标题" min-width="170" show-overflow-tooltip>
@@ -110,7 +110,7 @@
               <span>伏笔管理</span>
               <div style="display: flex; gap: 8px; align-items: center">
                 <el-select v-model="fsStatus" placeholder="状态筛选" clearable style="width: 150px" @change="loadForeshadows">
-                  <el-option v-for="s in ['open', 'planted', 'resolved']" :key="s" :label="s" :value="s" />
+                  <el-option v-for="s in ['open', 'planted', 'resolved']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
                 </el-select>
                 <el-button size="small" type="primary" @click="openFs()">新增伏笔</el-button>
               </div>
@@ -171,16 +171,16 @@
         <!-- 记忆 -->
         <el-tab-pane label="记忆" name="memories">
           <div class="nf-card">
-            <div class="nf-card-title">长期记忆（story_memories）</div>
+            <div class="nf-card-title">长期记忆</div>
             <el-table :data="memories" v-loading="loading">
               <el-table-column label="章" width="70" prop="chapter_number" />
               <el-table-column label="版本" width="70">
                 <template #default="{ row }">v{{ row.version ?? 1 }}</template>
               </el-table-column>
-              <el-table-column label="摘要 summary" min-width="260" show-overflow-tooltip>
+              <el-table-column label="摘要" min-width="260" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.summary || '暂无数据' }}</template>
               </el-table-column>
-              <el-table-column label="事实 facts" width="120">
+              <el-table-column label="事实" width="120">
                 <template #default="{ row }">
                   <el-tag size="small">{{ (row.facts || []).length }} 条</el-tag>
                 </template>
@@ -218,20 +218,20 @@
       <el-form label-width="110px">
         <el-form-item label="类型">
           <el-radio-group v-model="arcForm.arc_type">
-            <el-radio value="main">main 主线</el-radio>
-            <el-radio value="sub">sub 支线</el-radio>
+            <el-radio value="main">主线</el-radio>
+            <el-radio value="sub">支线</el-radio>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="标题" required><el-input v-model="arcForm.title" /></el-form-item>
         <el-form-item label="描述"><el-input v-model="arcForm.description" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="状态">
           <el-select v-model="arcForm.status">
-            <el-option v-for="s in ['active', 'paused', 'completed']" :key="s" :label="s" :value="s" />
+            <el-option v-for="s in ['active', 'paused', 'completed']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
           </el-select>
         </el-form-item>
         <el-form-item label="优先级"><el-input-number v-model="arcForm.priority" :min="1" :max="10" /></el-form-item>
         <el-form-item label="计划结束章"><el-input-number v-model="arcForm.planned_end_chapter" :min="1" /></el-form-item>
-        <el-form-item label="章节范围 chapters">
+        <el-form-item label="章节范围">
           <el-input v-model="arcForm.chapters" placeholder="如：1-50, 88-120" />
         </el-form-item>
       </el-form>
@@ -245,15 +245,15 @@
     <el-dialog v-model="planVisible" title="编辑章节计划" width="720px">
       <el-form label-width="100px">
         <el-form-item label="标题"><el-input v-model="planForm.title" /></el-form-item>
-        <el-form-item label="目标 goal"><el-input v-model="planForm.goal" type="textarea" :rows="2" /></el-form-item>
-        <el-form-item label="摘要 summary"><el-input v-model="planForm.summary" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item label="目标"><el-input v-model="planForm.goal" type="textarea" :rows="2" /></el-form-item>
+        <el-form-item label="摘要"><el-input v-model="planForm.summary" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="结尾钩子"><el-input v-model="planForm.ending_hook" /></el-form-item>
         <el-form-item label="状态">
           <el-select v-model="planForm.status">
-            <el-option v-for="s in ['planned', 'written', 'revised']" :key="s" :label="s" :value="s" />
+            <el-option v-for="s in ['planned', 'written', 'revised']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
           </el-select>
         </el-form-item>
-        <el-form-item label="场景 scenes">
+        <el-form-item label="场景">
           <el-input v-model="planForm.scenes_text" type="textarea" :rows="3" placeholder="每行一个场景" />
         </el-form-item>
         <el-form-item label="关键事件">
@@ -278,7 +278,7 @@
         <el-form-item label="计划回收章"><el-input-number v-model="fsForm.planned_payoff_chapter" :min="1" /></el-form-item>
         <el-form-item v-if="fsForm._id" label="状态">
           <el-select v-model="fsForm.status">
-            <el-option v-for="s in ['open', 'planted', 'resolved']" :key="s" :label="s" :value="s" />
+            <el-option v-for="s in ['open', 'planted', 'resolved']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="fsForm._id" label="回收章节"><el-input-number v-model="fsForm.resolved_chapter" :min="1" /></el-form-item>
@@ -292,15 +292,15 @@
     <!-- 记忆详情 -->
     <el-dialog v-model="memVisible" title="记忆详情" width="820px">
       <template v-if="memCurrent">
-        <div class="nf-card-title">summary</div>
+        <div class="nf-card-title">摘要</div>
         <div class="nf-prose" style="max-height: 160px">{{ memCurrent.summary || '暂无数据' }}</div>
-        <div class="nf-card-title mt-12">facts（{{ (memCurrent.facts || []).length }}）</div>
+        <div class="nf-card-title mt-12">事实（{{ (memCurrent.facts || []).length }}）</div>
         <JsonBlock :value="memCurrent.facts || []" />
-        <div class="nf-card-title mt-12">character_changes</div>
+        <div class="nf-card-title mt-12">人物变更</div>
         <JsonBlock :value="memCurrent.character_changes || []" />
-        <div class="nf-card-title mt-12">timeline</div>
+        <div class="nf-card-title mt-12">时间线</div>
         <JsonBlock :value="memCurrent.timeline || []" />
-        <div class="nf-card-title mt-12">foreshadow_changes</div>
+        <div class="nf-card-title mt-12">伏笔变更</div>
         <JsonBlock :value="memCurrent.foreshadow_changes || []" />
       </template>
     </el-dialog>
@@ -312,6 +312,7 @@ import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { itemsOf } from '../format'
+import { labelOf, ARC_TYPE_LABELS, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

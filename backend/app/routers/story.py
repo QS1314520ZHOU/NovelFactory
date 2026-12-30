@@ -376,7 +376,7 @@ async def generate_plans(project_id: str, payload: PlanGenerateIn, db: Database 
                               "status": "planned", "created_at": now()}}, upsert=True)
         saved += 1
     if saved == 0:
-        raise HTTPException(status_code=502, detail="剧情 Agent 未返回有效的章节计划")
+        raise HTTPException(status_code=502, detail="剧情智能体未返回有效的章节计划")
     items = [serialize(p) async for p in db.col("chapter_plans").find({"project_id": project_id, "chapter_number": {"$in": numbers}}).sort("chapter_number", 1)]
     return ok({"plans": items, "saved": saved}, f"已生成 {saved} 章计划")
 

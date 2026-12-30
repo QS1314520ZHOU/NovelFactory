@@ -15,7 +15,7 @@ from ..deps import get_db, get_worker, ok
 from ..llm import health_check, probe_model
 from ..netguard import validate_model_base_url
 from ..security import encrypt_secret, mask_key
-from ..utils import iso, new_id, now, page_args, paged, serialize
+from ..utils import iso, new_id, now, page_args, paged, serialize, setting_cn
 from ..worker import Worker
 
 router = APIRouter(tags=["system"])
@@ -502,12 +502,12 @@ def _validate_settings(settings: dict, values: dict) -> dict:
             continue
         if k == "publish_mode":
             if v != "manual_export":
-                raise HTTPException(status_code=400, detail="发布模式仅支持 manual_export（人工发布）")
+                raise HTTPException(status_code=400, detail="发布模式仅支持人工发布")
             out[k] = "manual_export"
             continue
         if k == "model_assignments":
             if not isinstance(v, dict):
-                raise HTTPException(status_code=400, detail="model_assignments 必须是对象")
+                raise HTTPException(status_code=400, detail="任务模型分配必须是对象")
             out[k] = {kk: vv for kk, vv in v.items() if vv}
             continue
         if k == "default_model_id":
@@ -522,41 +522,41 @@ def _validate_settings(settings: dict, values: dict) -> dict:
             elif isinstance(default, int):
                 iv = int(v)
                 if k in ("worker_concurrency",) and not 1 <= iv <= 16:
-                    raise ValueError("worker_concurrency 需在 1-16 之间")
+                    raise ValueError("全局并发任务数 需在 1-16 之间")
                 if k in ("project_concurrency",) and not 1 <= iv <= 8:
-                    raise ValueError("project_concurrency 需在 1-8 之间")
+                    raise ValueError("单项目并发任务数 需在 1-8 之间")
                 if k in ("max_rework_rounds",) and not 0 <= iv <= 5:
-                    raise ValueError("max_rework_rounds 需在 0-5 之间")
+                    raise ValueError("最大返工轮数 需在 0-5 之间")
                 if k in ("quality_pass_score",) and not 50 <= iv <= 100:
-                    raise ValueError("quality_pass_score 需在 50-100 之间")
+                    raise ValueError("质量通过分数 需在 50-100 之间")
                 if k in ("task_lease_seconds", "task_timeout_seconds") and not 10 <= iv <= 7200:
-                    raise ValueError(f"{k} 需在 10-7200 之间")
+                    raise ValueError(f"{setting_cn(k)} 需在 10-7200 之间")
                 if k in ("word_count_min", "rework_word_count_min") and not 100 <= iv <= 20000:
-                    raise ValueError(f"{k} 需在 100-20000 之间")
+                    raise ValueError(f"{setting_cn(k)} 需在 100-20000 之间")
                 if k == "word_count_max" and not 500 <= iv <= 30000:
-                    raise ValueError("word_count_max 需在 500-30000 之间")
+                    raise ValueError("章节最多字数 需在 500-30000 之间")
                 if k == "max_llm_calls_per_task" and not 1 <= iv <= 500:
-                    raise ValueError("max_llm_calls_per_task 需在 1-500 之间")
+                    raise ValueError("单任务模型调用上限 需在 1-500 之间")
                 if k == "default_max_tokens" and not 256 <= iv <= 128000:
-                    raise ValueError("default_max_tokens 需在 256-128000 之间")
+                    raise ValueError("默认最大输出长度 需在 256-128000 之间")
                 if k == "backup_interval_minutes" and not 30 <= iv <= 10080:
-                    raise ValueError("backup_interval_minutes 需在 30-10080 之间")
+                    raise ValueError("自动备份间隔（分钟） 需在 30-10080 之间")
                 out[k] = iv
             elif isinstance(default, float):
                 fv = float(v)
                 if fv < 0:
-                    raise ValueError(f"{k} 不能为负数")
+                    raise ValueError(f"{setting_cn(k)}不能为负数")
                 if k in ("originality_internal_threshold",
                          "originality_cross_threshold") and fv > 1:
-                    raise ValueError(f"{k} 需在 0-1 之间")
+                    raise ValueError(f"{setting_cn(k)} 需在 0-1 之间")
                 if k == "default_temperature" and fv > 2:
-                    raise ValueError("default_temperature 需在 0-2 之间")
+                    raise ValueError("默认温度 需在 0-2 之间")
                 out[k] = fv
         except (TypeError, ValueError) as e:
-            raise HTTPException(status_code=400, detail=f"配置项 {k} 无效：{e}")
+            raise HTTPException(status_code=400, detail=f"配置项「{setting_cn(k)}」无效：{e}")
     merged = {**settings, **out}
     if int(merged.get("word_count_max") or 0) < int(merged.get("word_count_min") or 0):
-        raise HTTPException(status_code=400, detail="word_count_max 不能小于 word_count_min")
+        raise HTTPException(status_code=400, detail="章节最多字数不能小于章节最少字数")
     return out
 
 

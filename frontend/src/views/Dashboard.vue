@@ -2,7 +2,7 @@
   <div>
     <PageHeader
       title="系统总览"
-      description="Novel Factory 全局指标、成本趋势、章节与任务状态、最近动态（数据全部来自后端真实统计）"
+      description="全局指标、成本趋势、章节与任务状态、最近动态（数据全部来自后端真实统计）"
     >
       <template #actions>
         <el-button :loading="loading" @click="load">刷新</el-button>
@@ -29,7 +29,7 @@
             <div class="nf-metric-sub">{{ health?.db?.name || '未知' }}</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">Worker</div>
+            <div class="nf-metric-label">后台任务</div>
             <div class="nf-metric-value" style="font-size: 18px">
               {{ health?.worker?.running ? '运行中' : '未运行' }}
             </div>
@@ -40,13 +40,13 @@
             <div class="nf-metric-value" style="font-size: 18px">
               {{ health?.auto_publish_available ? '可用' : '不可用' }}
             </div>
-            <div class="nf-metric-sub">模式 {{ health?.publish_mode || '未知' }}</div>
+            <div class="nf-metric-sub">模式 {{ labelOf(PUBLISH_MODE_LABELS, health?.publish_mode, '未知') }}</div>
           </div>
         </div>
       </div>
 
       <div class="nf-card" v-if="data">
-        <div class="nf-card-title">核心指标（counts）</div>
+        <div class="nf-card-title">核心指标</div>
         <div class="nf-metrics">
           <div v-for="m in countCards" :key="m.label" class="nf-metric">
             <div class="nf-metric-label">{{ m.label }}</div>
@@ -57,7 +57,7 @@
       </div>
 
       <div class="nf-card" v-if="data">
-        <div class="nf-card-title">成本（cost）</div>
+        <div class="nf-card-title">成本</div>
         <div class="nf-metrics">
           <div class="nf-metric">
             <div class="nf-metric-label">累计成本</div>
@@ -70,7 +70,7 @@
             <div class="nf-metric-sub">今日调用 {{ fmtNum(data.cost?.today_calls) }} 次</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">累计 Tokens</div>
+            <div class="nf-metric-label">累计词元量</div>
             <div class="nf-metric-value">{{ fmtNum(data.cost?.tokens) }}</div>
             <div class="nf-metric-sub">今日 {{ fmtNum(data.cost?.today_tokens) }}</div>
           </div>
@@ -149,7 +149,7 @@
           <div class="nf-card-title">最近任务</div>
           <el-table :data="data.recent_tasks || []" size="small" max-height="260">
             <el-table-column label="任务" min-width="130" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.task_type }}<br /><span class="text-muted">{{ row.project_name || row.project_id || '未关联项目' }}</span></template>
+              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}<br /><span class="text-muted">{{ row.project_name || row.project_id || '未关联项目' }}</span></template>
             </el-table-column>
             <el-table-column label="状态" width="130">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -188,7 +188,7 @@
             <el-table-column label="级别" width="90">
               <template #default="{ row }"><StatusTag :value="row.level" /></template>
             </el-table-column>
-            <el-table-column label="分类" width="110" prop="category" />
+            <el-table-column label="分类" width="110"><template #default="{ row }">{{ labelOf(LOG_CATEGORY_LABELS, row.category) }}</template></el-table-column>
             <el-table-column label="消息" prop="message" min-width="240" show-overflow-tooltip />
             <el-table-column label="时间" width="150">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
@@ -214,6 +214,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { get } from '../api'
 import { fmtCost, fmtNum, fmtTime } from '../format'
+import { labelOf, LOG_CATEGORY_LABELS, PUBLISH_MODE_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import EChart from '../components/EChart.vue'
 import StatusTag from '../components/StatusTag.vue'
@@ -242,7 +243,7 @@ const countCards = computed(() => {
     { label: '已发布章节', value: fmtNum(c.published_chapters), sub: `待发布 ${fmtNum(c.pending_publish)}` },
     { label: '总字数', value: fmtNum(c.total_words), sub: '已归档/待发布/已发布章节' },
     { label: '隔离章节', value: fmtNum(c.quarantined), sub: '合规隔离' },
-    { label: '失败任务', value: fmtNum(c.failed_tasks), sub: 'FAILED 状态' },
+    { label: '失败任务', value: fmtNum(c.failed_tasks), sub: '失败状态' },
     { label: '人物数', value: fmtNum(c.characters), sub: '全部项目合计' },
     { label: '市场数据', value: fmtNum(c.market_entries), sub: `报告 ${fmtNum(c.market_reports)} 份` },
     { label: '选题候选', value: fmtNum(c.topic_candidates), sub: '累计生成' },
@@ -274,7 +275,7 @@ const chapterOption = computed(() => {
         type: 'pie',
         radius: ['38%', '62%'],
         center: ['50%', '44%'],
-        data: entries.map(([k, v]) => ({ name: k, value: v })),
+        data: entries.map(([k, v]) => ({ name: labelOf(STATUS_LABELS, k), value: v })),
         label: { formatter: '{b}: {c}' },
       },
     ],
@@ -288,7 +289,7 @@ const taskOption = computed(() => {
     tooltip: { trigger: 'axis' },
     grid: { left: 110, right: 20, top: 10, bottom: 24 },
     xAxis: { type: 'value' },
-    yAxis: { type: 'category', data: entries.map(([k]) => k).reverse() },
+    yAxis: { type: 'category', data: entries.map(([k]) => labelOf(STATUS_LABELS, k)).reverse() },
     series: [{ type: 'bar', data: entries.map(([, v]) => v).reverse(), barWidth: 16, itemStyle: { color: '#409eff' } }],
   }
 })

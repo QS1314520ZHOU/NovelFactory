@@ -227,7 +227,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
             {"_id": c["_id"], "status": {"$ne": "PUBLISHED"}}, {"$set": {
             "publish_status": "PUBLISH_PENDING", "publish_job_id": job_id,
             "status": "PUBLISH_PENDING" if c.get("status") == "ARCHIVED" else c.get("status"), "updated_at": now()}})
-    await db.log("publishing", f"生成发布包（{len(chapters)}章），状态 PUBLISH_PENDING，等待人工发布",
+    await db.log("publishing", f"生成发布包（{len(chapters)}章），状态待发布，等待人工发布",
                  project_id=project_id, job_id=job_id)
     return await db.col("publishing_jobs").find_one({"_id": job_id})
 

@@ -2,11 +2,11 @@
   <div>
     <PageHeader
       title="任务中心"
-      description="Agent 任务的检索、状态流转操作、详情日志与自动刷新"
+      description="智能体任务的检索、状态流转操作、详情日志与自动刷新"
     >
       <template #actions>
         <el-button type="primary" @click="openCreate">新建任务</el-button>
-        <el-switch v-model="autoRefresh" active-text="自动刷新(3s)" />
+        <el-switch v-model="autoRefresh" active-text="自动刷新（3 秒）" />
         <el-button :loading="loading" @click="load">刷新</el-button>
       </template>
     </PageHeader>
@@ -21,7 +21,7 @@
           effect="plain"
           @click="toggleState(s)"
         >
-          {{ s }}{{ statusCounts[s] != null ? ` (${statusCounts[s]})` : '' }}
+          {{ labelOf(STATUS_LABELS, s) }}{{ statusCounts[s] != null ? ` (${statusCounts[s]})` : '' }}
         </el-tag>
       </div>
       <div class="toolbar">
@@ -30,7 +30,7 @@
           <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
         </el-select>
         <el-select v-model="taskType" placeholder="任务类型" clearable style="width: 190px" @change="reload">
-          <el-option v-for="t in taskTypes" :key="t" :label="t" :value="t" />
+          <el-option v-for="t in taskTypes" :key="t" :label="labelOf(TASK_TYPE_LABELS, t)" :value="t" />
         </el-select>
         <el-button type="primary" @click="reload">查询</el-button>
         <el-button @click="reset">重置</el-button>
@@ -42,7 +42,7 @@
             <el-link type="primary" @click="openDetail(row)">{{ row._id }}</el-link>
           </template>
         </el-table-column>
-        <el-table-column label="类型" width="140" prop="task_type" />
+        <el-table-column label="类型" width="140"><template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}</template></el-table-column>
         <el-table-column label="项目" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ row.project_name || row.project_id || '—' }}</template>
         </el-table-column>
@@ -87,13 +87,13 @@
         <template v-if="detail">
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="状态"><StatusTag :value="detail.status" /></el-descriptions-item>
-            <el-descriptions-item label="类型">{{ detail.task_type }}</el-descriptions-item>
+            <el-descriptions-item label="类型">{{ labelOf(TASK_TYPE_LABELS, detail.task_type) }}</el-descriptions-item>
             <el-descriptions-item label="项目">{{ detail.project_name || detail.project_id || '—' }}</el-descriptions-item>
             <el-descriptions-item label="优先级">{{ detail.priority ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="进度">
               <el-progress :percentage="Math.min(100, Number(detail.progress) || 0)" />
             </el-descriptions-item>
-            <el-descriptions-item label="检查点阶段">{{ detail.checkpoint?.stage || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="检查点阶段">{{ labelOf(STAGE_LABELS, detail.checkpoint?.stage) }}</el-descriptions-item>
             <el-descriptions-item label="尝试次数">{{ detail.attempts ?? 0 }}</el-descriptions-item>
             <el-descriptions-item label="返工次数">{{ detail.rework_count ?? 0 }}</el-descriptions-item>
             <el-descriptions-item label="暂停">{{ detail.paused ? '是' : '否' }}</el-descriptions-item>
@@ -106,10 +106,10 @@
             <el-descriptions-item label="更新时间">{{ fmtTime(detail.updated_at) }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="nf-card-title mt-12">任务参数 payload</div>
+          <div class="nf-card-title mt-12">任务参数</div>
           <JsonBlock :value="detail.payload || {}" />
 
-          <div class="nf-card-title mt-12">状态流转日志 logs（{{ (detail.logs || []).length }}）</div>
+          <div class="nf-card-title mt-12">状态流转日志（{{ (detail.logs || []).length }}）</div>
           <el-table :data="detail.logs || []" size="small" max-height="260">
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
@@ -126,14 +126,14 @@
           </el-table>
           <EmptyHint v-if="!(detail.logs || []).length" text="暂无状态流转日志" />
 
-          <div class="nf-card-title mt-12">Agent 运行 runs（{{ (detail.runs || []).length }}）</div>
+          <div class="nf-card-title mt-12">智能体运行记录（{{ (detail.runs || []).length }}）</div>
           <el-table :data="detail.runs || []" size="small" max-height="240">
-            <el-table-column label="Agent" width="150" prop="agent" />
+            <el-table-column label="智能体" width="150"><template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template></el-table-column>
             <el-table-column label="状态" width="110">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
             </el-table-column>
             <el-table-column label="耗时" width="100">
-              <template #default="{ row }">{{ row.latency_ms ? fmtNum(row.latency_ms) + ' ms' : '—' }}</template>
+              <template #default="{ row }">{{ row.latency_ms ? fmtNum(row.latency_ms) + ' 毫秒' : '—' }}</template>
             </el-table-column>
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
@@ -141,7 +141,7 @@
           </el-table>
           <EmptyHint v-if="!(detail.runs || []).length" text="暂无运行记录" />
 
-          <div class="nf-card-title mt-12">LLM 调用 llm_calls（{{ (detail.llm_calls || []).length }}）</div>
+          <div class="nf-card-title mt-12">模型调用（{{ (detail.llm_calls || []).length }}）</div>
           <el-table :data="detail.llm_calls || []" size="small" max-height="260">
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
@@ -149,7 +149,7 @@
             <el-table-column label="模型" width="150" show-overflow-tooltip>
               <template #default="{ row }">{{ row.model_display_name || row.model_name || '—' }}</template>
             </el-table-column>
-            <el-table-column label="Tokens" width="110">
+            <el-table-column label="词元量" width="110">
               <template #default="{ row }">{{ fmtNum(row.total_tokens) }}</template>
             </el-table-column>
             <el-table-column label="成本" width="100">
@@ -159,7 +159,7 @@
               <template #default="{ row }"><StatusTag :value="row.success" /></template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.llm_calls || []).length" text="暂无 LLM 调用记录" />
+          <EmptyHint v-if="!(detail.llm_calls || []).length" text="暂无模型调用记录" />
         </template>
       </div>
     </el-drawer>
@@ -174,14 +174,14 @@
         </el-form-item>
         <el-form-item label="任务类型" required>
           <el-select v-model="createForm.task_type">
-            <el-option v-for="t in ['write_chapter', 'plan_novel', 'publish_prepare']" :key="t" :label="t" :value="t" />
+            <el-option v-for="t in ['write_chapter', 'plan_novel', 'publish_prepare']" :key="t" :label="labelOf(TASK_TYPE_LABELS, t)" :value="t" />
           </el-select>
         </el-form-item>
         <el-form-item label="优先级"><el-input-number v-model="createForm.priority" :min="1" :max="10" /></el-form-item>
         <el-form-item label="幂等键">
           <el-input v-model="createForm.idempotency_key" placeholder="可留空；相同键的任务不会重复创建" />
         </el-form-item>
-        <el-form-item label="payload (JSON)">
+        <el-form-item label="任务参数">
           <el-input v-model="createForm.payload_text" type="textarea" :rows="6" placeholder='{"chapter_number": 1}' />
         </el-form-item>
       </el-form>
@@ -199,6 +199,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { fmtCost, fmtNum, fmtTime, itemsOf } from '../format'
+import { labelOf, AGENT_LABELS, STAGE_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
@@ -342,7 +343,7 @@ async function create() {
   try {
     payload = JSON.parse(createForm.payload_text || '{}')
   } catch (e) {
-    ElMessage.warning('payload 不是合法 JSON')
+    ElMessage.warning('任务参数不是合法的 JSON')
     return
   }
   creating.value = true

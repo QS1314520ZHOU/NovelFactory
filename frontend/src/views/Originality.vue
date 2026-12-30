@@ -66,7 +66,7 @@
             <el-descriptions-item label="备注">{{ detail.notes || '暂无数据' }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="nf-card-title mt-12">章节内相似 top（internal_similarity.top）</div>
+          <div class="nf-card-title mt-12">章节内最相似章节</div>
           <el-table :data="detail.internal_similarity?.top || []" size="small" max-height="240">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
@@ -80,7 +80,7 @@
           </el-table>
           <EmptyHint v-if="!(detail.internal_similarity?.top || []).length" text="暂无数据" />
 
-          <div class="nf-card-title mt-12">跨章相似 top（cross_similarity.top）</div>
+          <div class="nf-card-title mt-12">跨项目最相似章节</div>
           <el-table :data="detail.cross_similarity?.top || []" size="small" max-height="240">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
@@ -94,7 +94,7 @@
           </el-table>
           <EmptyHint v-if="!(detail.cross_similarity?.top || []).length" text="暂无数据" />
 
-          <div class="nf-card-title mt-12">重复段落 duplicate_paragraphs（{{ (detail.duplicate_paragraphs || []).length }}）</div>
+          <div class="nf-card-title mt-12">重复段落（{{ (detail.duplicate_paragraphs || []).length }}）</div>
           <el-table :data="detail.duplicate_paragraphs || []" size="small" max-height="260">
             <el-table-column label="首次段落" width="110" prop="first_paragraph" />
             <el-table-column label="重复段落" width="110" prop="duplicate_paragraph" />
@@ -105,12 +105,12 @@
           </el-table>
           <EmptyHint v-if="!(detail.duplicate_paragraphs || []).length" text="无重复段落" />
 
-          <div class="nf-card-title mt-12">问题 issues（{{ (detail.issues || []).length }}）</div>
+          <div class="nf-card-title mt-12">问题清单（{{ (detail.issues || []).length }}）</div>
           <div v-for="(it, i) in detail.issues || []" :key="i" class="nf-diff-block nf-diff-removed">
             <template v-if="typeof it === 'string'">{{ it }}</template>
             <template v-else>
               <el-tag size="small" :type="it.severity === 'critical' ? 'danger' : it.severity === 'major' ? 'warning' : 'info'">
-                {{ it.severity || 'unknown' }}
+                {{ labelOf(SEVERITY_LABELS, it.severity || 'unknown') }}
               </el-tag>
               <b style="margin-left: 6px">{{ it.type || '问题' }}</b>
               <div style="margin-top: 6px" v-if="it.evidence"><b>证据：</b>{{ it.evidence }}</div>
@@ -128,6 +128,7 @@
 import { onMounted, ref } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
+import { labelOf, SEVERITY_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

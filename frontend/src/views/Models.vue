@@ -23,13 +23,13 @@
             <el-table-column label="模型" min-width="160" show-overflow-tooltip>
               <template #default="{ row }">
                 {{ row.model_name }}
-                <div class="text-muted">{{ row.provider_type }}</div>
+                <div class="text-muted">{{ labelOf(PROVIDER_LABELS, row.provider_type) }}</div>
               </template>
             </el-table-column>
-            <el-table-column label="Base URL" min-width="180" show-overflow-tooltip>
+            <el-table-column label="接口地址" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">{{ row.base_url }}</template>
             </el-table-column>
-            <el-table-column label="Key" width="130">
+            <el-table-column label="密钥" width="130">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.has_api_key ? 'success' : 'danger'">
                   {{ row.has_api_key ? row.api_key_mask || '已配置' : '未配置' }}
@@ -83,8 +83,7 @@
             <el-button size="small" type="primary" :loading="assignSaving" @click="saveAssignments">保存分配</el-button>
           </div>
           <el-table :data="taskTypes" size="small">
-            <el-table-column label="任务类型" prop="key" width="220" />
-            <el-table-column label="说明" prop="label" min-width="220" />
+            <el-table-column label="任务类型" prop="label" min-width="220" />
             <el-table-column label="分配模型" min-width="260">
               <template #default="{ row }">
                 <el-select v-model="assignments[row.key]" clearable placeholder="跟随默认" style="width: 100%">
@@ -117,7 +116,7 @@
             </el-form-item>
           </el-col>
           <el-col :span="24">
-            <el-form-item label="Base URL" required>
+            <el-form-item label="接口地址" required>
               <el-input v-model="form.base_url" placeholder="https://api.example.com/v1" />
             </el-form-item>
           </el-col>
@@ -137,7 +136,7 @@
             </el-form-item>
           </el-col>
           <el-col v-if="form._id" :span="24">
-            <el-form-item label="清除 Key">
+            <el-form-item label="清除密钥">
               <el-switch v-model="form.clear_api_key" active-text="保存时清除已存密钥" />
             </el-form-item>
           </el-col>
@@ -148,10 +147,10 @@
             <el-form-item label="最大输出"><el-input-number v-model="form.max_output_tokens" :min="256" :max="1000000" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="输入单价/1k"><el-input-number v-model="form.input_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+            <el-form-item label="输入单价（每千词元）"><el-input-number v-model="form.input_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="输出单价/1k"><el-input-number v-model="form.output_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+            <el-form-item label="输出单价（每千词元）"><el-input-number v-model="form.output_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="超时(秒)"><el-input-number v-model="form.timeout_seconds" :min="5" :max="600" style="width: 100%" /></el-form-item>
@@ -165,8 +164,8 @@
           <el-col :span="12">
             <el-form-item label="角色">
               <el-select v-model="form.role" style="width: 100%">
-                <el-option label="primary 主用" value="primary" />
-                <el-option label="backup 备用" value="backup" />
+                <el-option label="主用" value="primary" />
+                <el-option label="备用" value="backup" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -190,7 +189,7 @@
       <template v-if="result">
         <el-descriptions :column="2" border size="small">
           <template v-for="(v, k) in result" :key="k">
-            <el-descriptions-item :label="String(k)">
+            <el-descriptions-item :label="labelOf(FIELD_LABELS, String(k))">
               <el-tag v-if="typeof v === 'boolean'" size="small" :type="v ? 'success' : 'danger'">{{ v ? '支持/正常' : '不支持/异常' }}</el-tag>
               <JsonBlock v-else-if="v !== null && typeof v === 'object'" :value="v" />
               <span v-else>{{ v ?? '—' }}</span>
@@ -207,6 +206,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { fmtCost, fmtNum } from '../format'
+import { labelOf, FIELD_LABELS, PROVIDER_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'

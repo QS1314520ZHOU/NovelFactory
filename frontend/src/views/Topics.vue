@@ -14,7 +14,7 @@
       <div class="toolbar">
         <el-input v-model="search" placeholder="搜索标题 / 题材" clearable style="width: 220px" @keyup.enter="reload" />
         <el-select v-model="status" placeholder="状态" clearable style="width: 160px" @change="reload">
-          <el-option v-for="s in ['candidate', 'shortlisted', 'adopted', 'rejected']" :key="s" :label="s" :value="s" />
+          <el-option v-for="s in ['candidate', 'shortlisted', 'adopted', 'rejected']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
         </el-select>
         <el-select v-model="projectId" placeholder="按项目筛选（可空=全部）" clearable filterable style="width: 240px" @change="reload">
           <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
@@ -36,18 +36,18 @@
           <template #default="{ row }">
             <div style="padding: 12px 20px; background: #f8fafd">
               <el-descriptions :column="2" border size="small">
-                <el-descriptions-item label="前提 premise" :span="2">{{ row.premise || '暂无数据' }}</el-descriptions-item>
-                <el-descriptions-item label="核心冲突 core_conflict" :span="2">{{ row.core_conflict || '暂无数据' }}</el-descriptions-item>
-                <el-descriptions-item label="钩子 hook" :span="2">{{ row.hook || '暂无数据' }}</el-descriptions-item>
+                <el-descriptions-item label="前提" :span="2">{{ row.premise || '暂无数据' }}</el-descriptions-item>
+                <el-descriptions-item label="核心冲突" :span="2">{{ row.core_conflict || '暂无数据' }}</el-descriptions-item>
+                <el-descriptions-item label="钩子" :span="2">{{ row.hook || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="主角">{{ row.protagonist || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="目标读者">{{ row.target_audience || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="原创说明" :span="2">{{ row.originality_notes || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="评分理由" :span="2">{{ row.rationale || '暂无数据' }}</el-descriptions-item>
               </el-descriptions>
-              <div class="nf-card-title mt-12">评分维度（scores）</div>
+              <div class="nf-card-title mt-12">评分维度</div>
               <div style="display: flex; gap: 18px; flex-wrap: wrap">
                 <div v-for="(v, k) in row.scores || {}" :key="k" style="min-width: 150px">
-                  <div class="text-muted">{{ k }}</div>
+                  <div class="text-muted">{{ labelOf(TOPIC_SCORE_LABELS, k) }}</div>
                   <el-progress :percentage="Number(v) || 0" :stroke-width="12" />
                 </div>
               </div>
@@ -69,7 +69,7 @@
         <el-table-column label="维度分" min-width="300">
           <template #default="{ row }">
             <el-tag v-for="(v, k) in row.scores || {}" :key="k" size="small" style="margin: 2px 4px 2px 0">
-              {{ k }}: {{ v }}
+              {{ labelOf(TOPIC_SCORE_LABELS, k) }}：{{ v }}
             </el-tag>
           </template>
         </el-table-column>
@@ -97,7 +97,7 @@
     <!-- 生成 -->
     <el-dialog v-model="generateVisible" title="生成选题候选（每轮 10 个）" width="560px">
       <el-form label-width="110px">
-        <el-form-item label="轮次 round"><el-input-number v-model="generateForm.round" :min="1" /></el-form-item>
+        <el-form-item label="轮次"><el-input-number v-model="generateForm.round" :min="1" /></el-form-item>
         <el-form-item label="绑定项目">
           <el-select v-model="generateForm.project_id" clearable filterable placeholder="可不选">
             <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
@@ -162,6 +162,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { itemsOf } from '../format'
+import { labelOf, STATUS_LABELS, TOPIC_SCORE_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

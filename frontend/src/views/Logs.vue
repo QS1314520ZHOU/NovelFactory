@@ -15,10 +15,10 @@
           <div class="toolbar">
             <el-input v-model="logFilter.search" placeholder="搜索消息内容" clearable style="width: 240px" @keyup.enter="reloadLogs" />
             <el-select v-model="logFilter.category" placeholder="分类" clearable filterable style="width: 180px" @change="reloadLogs">
-              <el-option v-for="c in facets.categories" :key="c" :label="c" :value="c" />
+              <el-option v-for="c in facets.categories" :key="c" :label="labelOf(LOG_CATEGORY_LABELS, c)" :value="c" />
             </el-select>
             <el-select v-model="logFilter.level" placeholder="级别" clearable style="width: 140px" @change="reloadLogs">
-              <el-option v-for="l in facets.levels" :key="l" :label="l" :value="l" />
+              <el-option v-for="l in facets.levels" :key="l" :label="labelOf(LEVEL_LABELS, l)" :value="l" />
             </el-select>
             <el-select v-model="logFilter.project_id" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reloadLogs">
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
@@ -36,7 +36,7 @@
             </el-table-column>
             <el-table-column label="分类" width="150">
               <template #default="{ row }">
-                <el-tag size="small" effect="plain">{{ row.category || '—' }}</el-tag>
+                <el-tag size="small" effect="plain">{{ labelOf(LOG_CATEGORY_LABELS, row.category) }}</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="消息" min-width="360" show-overflow-tooltip>
@@ -102,6 +102,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
+import { labelOf, LEVEL_LABELS, LOG_CATEGORY_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

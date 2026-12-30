@@ -3,7 +3,7 @@
     <aside class="nf-sidebar">
       <div class="nf-brand">
         <div class="nf-brand-title">Novel Factory</div>
-        <div class="nf-brand-sub">AI 小说生产工厂</div>
+        <div class="nf-brand-sub">智能小说生产工厂</div>
       </div>
       <el-menu
         :default-active="activeMenu"
@@ -38,7 +38,7 @@
         >
           <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id">
             <span>{{ p.name }}</span>
-            <span class="text-muted" style="float: right">{{ p.status }}</span>
+            <span class="text-muted" style="float: right">{{ labelOf(STATUS_LABELS, p.status) }}</span>
           </el-option>
         </el-select>
         <el-button size="small" @click="refreshAll">刷新</el-button>
@@ -57,6 +57,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import store from '../store'
 import { get } from '../api'
+import { labelOf, STATUS_LABELS } from '../labels'
 
 const route = useRoute()
 const router = useRouter()
@@ -71,7 +72,7 @@ const menus = [
   { path: '/characters', title: '人物', icon: 'User' },
   { path: '/plot', title: '剧情', icon: 'Share' },
   { path: '/chapters', title: '章节', icon: 'Files' },
-  { path: '/agents', title: 'Agent', icon: 'Cpu' },
+  { path: '/agents', title: '智能体', icon: 'Cpu' },
   { path: '/tasks', title: '任务中心', icon: 'Operation' },
   { path: '/reviews', title: '质量审查', icon: 'Stamp' },
   { path: '/originality', title: '原创性审查', icon: 'MagicStick' },
@@ -92,7 +93,7 @@ const activeMenu = computed(() => {
 const currentTitle = computed(() => {
   if (route.path.startsWith('/projects/')) return '项目详情'
   const m = menus.find((x) => x.path === route.path)
-  return m ? m.title : 'Novel Factory'
+  return m ? m.title : '小说生产工厂'
 })
 
 function onSelect(index: string) {
@@ -115,8 +116,8 @@ const health = ref<any>(null)
 const healthText = computed(() => {
   if (!health.value) return '后端状态未知'
   const db = health.value.db?.ok ? '数据库正常' : '数据库异常'
-  const worker = health.value.worker?.running ? 'Worker 运行中' : 'Worker 未运行'
-  return `后端 ${health.value.status} · ${db} · ${worker}`
+  const worker = health.value.worker?.running ? '后台任务运行中' : '后台任务未运行'
+  return `后端 ${labelOf(STATUS_LABELS, health.value.status)} · ${db} · ${worker}`
 })
 const healthCls = computed(() => (health.value?.status === 'ok' ? 'ok' : 'bad'))
 

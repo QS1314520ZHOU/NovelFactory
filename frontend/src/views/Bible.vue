@@ -16,7 +16,7 @@
         </el-select>
         <el-button :loading="loading" :disabled="!pid" @click="load">刷新</el-button>
         <el-button type="primary" :disabled="!pid" @click="save" :loading="saving">保存修改</el-button>
-        <el-button type="success" :disabled="!pid" :loading="generating" @click="generate">AI 生成圣经</el-button>
+        <el-button type="success" :disabled="!pid" :loading="generating" @click="generate">智能生成圣经</el-button>
       </template>
     </PageHeader>
 
@@ -25,8 +25,8 @@
     <template v-else v-loading="loading">
       <div class="nf-card">
         <div class="nf-card-title">
-          <span>总编策划 plan（只读，由策划任务写入）</span>
-          <el-tag size="small">version {{ bible?.version ?? 0 }}</el-tag>
+          <span>总编策划（只读，由策划任务写入）</span>
+          <el-tag size="small">第 {{ bible?.version ?? 0 }} 版</el-tag>
         </div>
         <el-descriptions v-if="plan" :column="2" border size="small">
           <el-descriptions-item label="核心定位">{{ plan.core_positioning || '暂无数据' }}</el-descriptions-item>
@@ -37,15 +37,15 @@
           <el-descriptions-item label="目标章数">{{ plan.target_chapters ?? '暂无数据' }}</el-descriptions-item>
           <el-descriptions-item label="风格指南">{{ plan.style_guide || '暂无数据' }}</el-descriptions-item>
           <el-descriptions-item label="总体大纲">{{ plan.total_outline || '暂无数据' }}</el-descriptions-item>
-          <el-descriptions-item label="主线 main_arc" :span="2">
+          <el-descriptions-item label="主线" :span="2">
             <JsonBlock v-if="plan.main_arc && Object.keys(plan.main_arc).length" :value="plan.main_arc" />
             <span v-else class="text-muted">暂无数据</span>
           </el-descriptions-item>
-          <el-descriptions-item label="支线 sub_arcs" :span="2">
+          <el-descriptions-item label="支线" :span="2">
             <JsonBlock v-if="(plan.sub_arcs || []).length" :value="plan.sub_arcs" />
             <span v-else class="text-muted">暂无数据</span>
           </el-descriptions-item>
-          <el-descriptions-item label="卷规划 volume_plan" :span="2">
+          <el-descriptions-item label="卷规划" :span="2">
             <JsonBlock v-if="plan.volume_plan && Object.keys(plan.volume_plan).length" :value="plan.volume_plan" />
             <span v-else class="text-muted">暂无数据</span>
           </el-descriptions-item>
@@ -57,16 +57,16 @@
         <div class="nf-card-title">文本区块（可编辑）</div>
         <el-form label-width="110px">
           <el-form-item label="世界背景">
-            <el-input v-model="form.world_background" type="textarea" :rows="5" placeholder="world_background" />
+            <el-input v-model="form.world_background" type="textarea" :rows="5" placeholder="填写世界背景" />
           </el-form-item>
           <el-form-item label="力量体系">
-            <el-input v-model="form.power_system" type="textarea" :rows="3" placeholder="power_system" />
+            <el-input v-model="form.power_system" type="textarea" :rows="3" placeholder="填写力量体系" />
           </el-form-item>
           <el-form-item label="社会结构">
-            <el-input v-model="form.society" type="textarea" :rows="3" placeholder="society" />
+            <el-input v-model="form.society" type="textarea" :rows="3" placeholder="填写社会结构" />
           </el-form-item>
           <el-form-item label="风格指南">
-            <el-input v-model="form.style_guide" type="textarea" :rows="3" placeholder="style_guide" />
+            <el-input v-model="form.style_guide" type="textarea" :rows="3" placeholder="填写风格指南" />
           </el-form-item>
         </el-form>
       </div>
@@ -74,7 +74,7 @@
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">
-            <span>规则 rules</span>
+            <span>规则</span>
             <el-button size="small" @click="addRow('rules')">加行</el-button>
           </div>
           <el-table :data="form.rules" size="small">
@@ -95,7 +95,7 @@
 
         <div class="nf-card">
           <div class="nf-card-title">
-            <span>地点 locations</span>
+            <span>地点</span>
             <el-button size="small" @click="addRow('locations')">加行</el-button>
           </div>
           <el-table :data="form.locations" size="small">
@@ -118,7 +118,7 @@
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">
-            <span>组织 organizations</span>
+            <span>组织</span>
             <el-button size="small" @click="addRow('organizations')">加行</el-button>
           </div>
           <el-table :data="form.organizations" size="small">
@@ -139,7 +139,7 @@
 
         <div class="nf-card">
           <div class="nf-card-title">
-            <span>历史 history</span>
+            <span>历史</span>
             <el-button size="small" @click="addRow('history')">加行</el-button>
           </div>
           <el-table :data="form.history" size="small">
@@ -161,7 +161,7 @@
 
       <div class="nf-card">
         <div class="nf-card-title">
-          <span>未决冲突 unresolved_conflicts</span>
+          <span>未决冲突</span>
           <el-button size="small" @click="addRow('unresolved_conflicts')">加行</el-button>
         </div>
         <el-table :data="form.unresolved_conflicts" size="small">
@@ -181,7 +181,7 @@
       </div>
 
       <div class="nf-card">
-        <div class="nf-card-title">事实 facts（只读）</div>
+        <div class="nf-card-title">事实（只读）</div>
         <JsonBlock v-if="(bible?.facts || []).length" :value="bible.facts" />
         <EmptyHint v-else text="暂无事实记录" />
       </div>

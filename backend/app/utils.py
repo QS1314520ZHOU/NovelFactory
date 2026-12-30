@@ -10,6 +10,44 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+# 用户可见中文标签（日志/接口文案用；枚举存储值不变）
+STATUS_LABELS_CN = {
+    "PENDING": "待处理", "RUNNING": "进行中", "REVIEWING": "审查中", "REVISING": "修订中",
+    "APPROVED": "已通过", "ARCHIVED": "已归档", "PUBLISH_PENDING": "待发布",
+    "PUBLISHED": "已发布", "FAILED": "失败", "QUARANTINED": "已隔离",
+}
+TASK_TYPE_LABELS_CN = {
+    "write_chapter": "章节生产", "plan_novel": "整本策划", "publish_prepare": "发布包准备",
+}
+SETTING_LABELS_CN = {
+    "worker_concurrency": "全局并发任务数", "project_concurrency": "单项目并发任务数",
+    "task_lease_seconds": "任务租约秒数", "task_timeout_seconds": "任务超时秒数",
+    "max_rework_rounds": "最大返工轮数", "quality_pass_score": "质量通过分数",
+    "word_count_min": "章节最少字数", "word_count_max": "章节最多字数",
+    "rework_word_count_min": "返工稿最少字数",
+    "originality_internal_threshold": "项目内相似度阈值",
+    "originality_cross_threshold": "跨项目相似度阈值",
+    "global_cost_limit": "全局费用上限", "max_llm_calls_per_task": "单任务模型调用上限",
+    "backup_interval_minutes": "自动备份间隔（分钟）",
+    "default_max_tokens": "默认最大输出长度", "default_temperature": "默认温度",
+    "initial_plan_chapters": "初始策划章节数", "worker_enabled": "启用后台任务",
+    "model_assignments": "任务模型分配", "default_model_id": "默认模型",
+    "auto_publish_enabled": "自动发布开关", "publish_mode": "发布模式",
+}
+
+
+def status_cn(v) -> str:
+    return STATUS_LABELS_CN.get(str(v), str(v or "无"))
+
+
+def task_type_cn(v) -> str:
+    return TASK_TYPE_LABELS_CN.get(str(v), str(v or ""))
+
+
+def setting_cn(v) -> str:
+    return SETTING_LABELS_CN.get(str(v), str(v or ""))
+
+
 def now() -> datetime:
     return datetime.now(timezone.utc)
 

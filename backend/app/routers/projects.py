@@ -193,7 +193,7 @@ async def produce(project_id: str, payload: ProduceRequest, db: Database = Depen
     if not p:
         raise HTTPException(status_code=404, detail="项目不存在")
     if payload.count < 1 or payload.count > 20:
-        raise HTTPException(status_code=400, detail="count 取值应在 1-20 之间")
+        raise HTTPException(status_code=400, detail="生产数量应在 1-20 之间")
     numbers: list[int] = []
     if payload.chapter_number is not None:
         numbers = [int(payload.chapter_number)]

@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
 from ..production import enqueue_task
-from ..utils import now, page_args, paged, serialize
+from ..utils import now, page_args, paged, serialize, status_cn
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 ACTIVE = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]
@@ -56,9 +56,9 @@ async def list_tasks(page: int = 1, page_size: int = 15, project_id: str = "", s
 @router.post("")
 async def create_task(payload: TaskCreate, db: Database = Depends(get_db)):
     if payload.task_type not in ("write_chapter", "plan_novel", "publish_prepare"):
-        raise HTTPException(status_code=400, detail="task_type 仅支持 write_chapter / plan_novel / publish_prepare")
+        raise HTTPException(status_code=400, detail="任务类型仅支持章节生产、整本策划、发布包准备")
     if payload.task_type in ("write_chapter", "plan_novel", "publish_prepare") and not payload.project_id:
-        raise HTTPException(status_code=400, detail="该任务类型需要 project_id")
+        raise HTTPException(status_code=400, detail="该任务类型需要指定项目")
     if payload.project_id and not await db.col("projects").find_one({"_id": payload.project_id}):
         raise HTTPException(status_code=404, detail="项目不存在")
     task, created = await enqueue_task(db, payload.project_id, payload.task_type, payload.payload,
@@ -90,7 +90,7 @@ async def pause_task(task_id: str, db: Database = Depends(get_db)):
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     if t["status"] not in IN_PROGRESS:
-        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可暂停（仅进行中的任务可暂停）")
+        raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，不可暂停（仅进行中的任务可暂停）")
     if t.get("paused"):
         return ok(serialize(t), "任务已处于暂停状态")
     res = await db.col("agent_tasks").update_one(
@@ -99,7 +99,7 @@ async def pause_task(task_id: str, db: Database = Depends(get_db)):
     if res.matched_count == 0:
         raise HTTPException(status_code=409, detail="任务状态已变化，无法暂停")
     if t["status"] == "PENDING":
-        await db.log("task", "任务已暂停（PENDING）", project_id=t.get("project_id"), task_id=task_id)
+        await db.log("task", "任务已暂停", project_id=t.get("project_id"), task_id=task_id)
     else:
         await db.log("task", "已请求暂停，任务将在当前阶段检查点暂停", project_id=t.get("project_id"), task_id=task_id)
     return ok(serialize(await db.col("agent_tasks").find_one({"_id": task_id})), "暂停请求已记录")
@@ -113,7 +113,7 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
     if t["status"] == "QUARANTINED":
         raise HTTPException(status_code=409, detail="合规隔离的任务不能恢复，请人工处理合规问题")
     if t["status"] not in ("FAILED", "PENDING") and not t.get("paused"):
-        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 无需恢复")
+        raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，无需恢复")
     updated = {"paused": False, "updated_at": now()}
     if t["status"] == "FAILED":
         updated.update({"status": "PENDING", "attempts": 0, "cancel_requested": False, "error": None, "finished_at": None})
@@ -137,7 +137,7 @@ async def retry_task(task_id: str, db: Database = Depends(get_db)):
     if t["status"] == "QUARANTINED":
         raise HTTPException(status_code=409, detail="合规隔离的任务不能重试")
     if t["status"] in ("PUBLISH_PENDING", "PUBLISHED"):
-        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可重试")
+        raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，不可重试")
     lease = t.get("lease_expires_at")
     if t.get("locked_by") and lease and lease > now():
         raise HTTPException(status_code=409,
@@ -157,7 +157,7 @@ async def cancel_task(task_id: str, db: Database = Depends(get_db)):
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     if t["status"] not in IN_PROGRESS:
-        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可取消")
+        raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，不可取消")
     if t["status"] == "PENDING":
         done = await db.transition_task(
             t, "FAILED", "用户取消任务",

@@ -12,7 +12,7 @@ from .agents import (compliance_review_agent, memory_agent, originality_review_a
 from .context import build_chapter_context
 from .db import Database, DuplicateKeyError
 from .llm import LLMError
-from .utils import count_cjk_words, iso, new_id, now, shingle_hashes, write_text_lf
+from .utils import count_cjk_words, iso, new_id, now, shingle_hashes, task_type_cn, write_text_lf
 
 logger = logging.getLogger("novelfactory.production")
 
@@ -65,8 +65,8 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
         raise
     await db.col("task_logs").insert_one({
         "_id": new_id("tlog_"), "task_id": doc["_id"], "project_id": project_id, "from_status": None,
-        "to_status": "PENDING", "reason": f"创建任务 {task_type}", "created_at": now()})
-    await db.log("task", f"创建任务 {task_type}", project_id=project_id, task_id=doc["_id"], status="PENDING")
+        "to_status": "PENDING", "reason": f"创建任务：{task_type_cn(task_type)}", "created_at": now()})
+    await db.log("task", f"创建任务：{task_type_cn(task_type)}", project_id=project_id, task_id=doc["_id"], status="PENDING")
     return doc, True
 
 

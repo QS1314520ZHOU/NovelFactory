@@ -45,7 +45,7 @@ async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)
             errors.append(f"第{i}行缺少 date / metric_type / value")
             continue
         if metric_type not in METRIC_TYPES:
-            errors.append(f"第{i}行 metric_type 无效：{metric_type}（可选：{'/'.join(METRIC_TYPES)}）")
+            errors.append(f"第{i}行指标类型无效：{metric_type}（可选：阅读量/留存率/收益/读者反馈/收藏/章节阅读/其他）")
             continue
         d = parse_dt(date)
         if not d:

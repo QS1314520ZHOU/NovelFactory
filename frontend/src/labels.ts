@@ -1,0 +1,319 @@
+/** 用户可见中文标签映射：后端枚举值/字段名只作存储与接口值，界面一律显示中文。未知值回退原值。 */
+
+export type LabelMap = Record<string, string>
+
+export function labelOf(map: LabelMap, v: any, fallback = '—'): string {
+  if (v == null || v === '') return fallback
+  return map[String(v)] || String(v)
+}
+
+/** 质量审查六维 */
+export const SCORE_LABELS: LabelMap = {
+  plot_advance: '情节推进',
+  character: '人物表现',
+  language: '语言自然度',
+  scene_detail: '场景细节',
+  readability: '阅读吸引力',
+  coherence: '前后连贯性',
+}
+
+/** 选题评分维度 */
+export const TOPIC_SCORE_LABELS: LabelMap = {
+  market_heat: '市场热度',
+  competition: '竞争空间',
+  expandability: '可扩展性',
+  opening_appeal: '开篇吸引力',
+  originality: '原创性',
+  compliance_safety: '合规安全',
+}
+
+export const SEVERITY_LABELS: LabelMap = {
+  critical: '致命',
+  major: '严重',
+  minor: '轻微',
+  unknown: '未知',
+}
+
+/** 全部状态枚举（任务/章节/项目/选题/剧情弧/章节计划/伏笔/发布/运行记录） */
+export const STATUS_LABELS: LabelMap = {
+  PENDING: '待处理',
+  RUNNING: '进行中',
+  REVIEWING: '审查中',
+  REVISING: '修订中',
+  APPROVED: '已通过',
+  ARCHIVED: '已归档',
+  PUBLISH_PENDING: '待发布',
+  PUBLISHED: '已发布',
+  FAILED: '失败',
+  QUARANTINED: '已隔离',
+  draft: '草稿',
+  planning: '策划中',
+  writing: '创作中',
+  archived: '已归档',
+  published: '已发布',
+  candidate: '候选',
+  shortlisted: '入围',
+  adopted: '已采用',
+  rejected: '未入选',
+  active: '进行中',
+  completed: '已完成',
+  paused: '已暂停',
+  planned: '已计划',
+  written: '已创作',
+  revised: '已修订',
+  done: '已完成',
+  open: '未回收',
+  in_progress: '推进中',
+  resolved: '已回收',
+  planted: '已埋设',
+  success: '成功',
+  failed: '失败',
+  error: '出错',
+  blocked: '已阻断',
+  quarantined: '已隔离',
+  not_ready: '未就绪',
+  ok: '正常',
+  degraded: '降级',
+  healthy: '健康',
+  unhealthy: '不健康',
+  unknown: '未知',
+}
+
+export const LEVEL_LABELS: LabelMap = {
+  INFO: '信息',
+  WARNING: '警告',
+  ERROR: '错误',
+}
+
+export const RISK_LABELS: LabelMap = {
+  low: '低风险',
+  medium: '中风险',
+  high: '高风险',
+  unknown: '未知',
+  无: '无风险',
+  低: '低风险',
+  中: '中风险',
+  高: '高风险',
+}
+
+/** 任务类型（worker 任务 + 模型调用类型） */
+export const TASK_TYPE_LABELS: LabelMap = {
+  write_chapter: '章节生产',
+  plan_novel: '整本策划',
+  publish_prepare: '发布包准备',
+  market_report: '市场研究报告',
+  topic_selection: '选题候选生成',
+  world_building: '世界观构建',
+  characters: '人物设计',
+  plot_plan: '剧情与章节计划',
+  scene_plan: '场景计划',
+  chapter_draft: '主笔正文创作',
+  chapter_revise: '返工修订',
+  quality_review: '质量审查',
+  originality_review: '原创性审查',
+  compliance_review: '合规审查',
+  memory_extract: '记忆提取',
+  publishing_meta: '发布元数据',
+  ops_analysis: '运营分析',
+}
+
+/** 智能体角色 */
+export const AGENT_LABELS: LabelMap = {
+  orchestrator: '项目总控',
+  market_researcher: '市场研究',
+  topic_selector: '选题策划',
+  chief_editor: '总编',
+  world_builder: '世界观设计',
+  character_designer: '人物设计',
+  plot_planner: '剧情规划',
+  writer: '主笔',
+  quality_reviewer: '质量审查',
+  originality_reviewer: '原创性审查',
+  compliance_reviewer: '合规审查',
+  memory_manager: '记忆管理',
+  publishing_manager: '发布管理',
+  ops_analyst: '运营分析',
+}
+
+/** 系统日志分类 */
+export const LOG_CATEGORY_LABELS: LabelMap = {
+  backup: '备份',
+  bible: '故事圣经',
+  character: '人物',
+  compliance: '合规',
+  error: '错误',
+  export: '导出',
+  market: '市场',
+  market_collect: '市场采集',
+  model: '模型',
+  model_fallback: '模型切换',
+  operations: '运营',
+  project: '项目',
+  publishing: '发布',
+  publishing_denied: '拒绝自动发布',
+  settings: '系统配置',
+  system: '系统',
+  task: '任务',
+  task_failed: '任务失败',
+  task_state: '任务状态',
+  topic: '选题',
+}
+
+/** 运营指标类型 */
+export const METRIC_LABELS: LabelMap = {
+  reads: '阅读量',
+  retention: '留存率',
+  revenue: '收益',
+  reader_feedback: '读者反馈',
+  favorites: '收藏',
+  chapter_reads: '章节阅读',
+  other: '其他',
+}
+
+/** 市场来源接入方式 */
+export const ACCESS_TYPE_LABELS: LabelMap = {
+  manual_csv: '手工导入',
+  public_web: '公开网页',
+  public_api: '公开接口',
+}
+
+/** 模型服务类型与角色 */
+export const PROVIDER_LABELS: LabelMap = {
+  openai_compatible: 'OpenAI 兼容接口',
+  anthropic: 'Anthropic 原生接口',
+}
+
+export const MODEL_ROLE_LABELS: LabelMap = {
+  primary: '主用',
+  backup: '备用',
+}
+
+/** 剧情线类型 */
+export const ARC_TYPE_LABELS: LabelMap = {
+  main: '主线',
+  sub: '支线',
+}
+
+/** 生产阶段（checkpoint stage / agent run stage） */
+export const STAGE_LABELS: LabelMap = {
+  start: '开始',
+  context: '组装上下文',
+  scene_plan: '场景计划',
+  draft: '正文草稿',
+  review: '审查',
+  revising: '返工修订',
+  revision: '返工修订',
+  memory: '记忆更新',
+  archive: '定稿归档',
+  publish_prep: '发布准备',
+  done: '完成',
+  quarantined: '合规隔离',
+  failed: '失败',
+}
+
+/** 章节版本来源 / 审查来源 */
+export const SOURCE_LABELS: LabelMap = {
+  draft: '草稿',
+  revision: '返工稿',
+  final: '定稿',
+  'llm+deterministic': '模型审查加规则检查',
+  deterministic_only: '仅规则检查',
+  manual_csv: '手工导入',
+  public_web: '公开网页采集',
+}
+
+/** 发布模式与任务类型 */
+export const PUBLISH_MODE_LABELS: LabelMap = {
+  manual_export: '人工发布',
+  chapter_queue: '章节待发布队列',
+  publish_package: '发布包',
+  fanqie: '番茄小说',
+}
+
+/** 合规处理动作 */
+export const RESOLUTION_LABELS: LabelMap = {
+  confirm_quarantine: '确认隔离',
+  release_requires_rewrite: '改写后放行',
+  note: '仅记录',
+}
+
+/** 优先级（运营建议等中文值直通，英文值映射） */
+export const PRIORITY_LABELS: LabelMap = {
+  high: '高',
+  medium: '中',
+  low: '低',
+}
+
+/** 趋势 / 竞争程度等市场分析枚举 */
+export const TREND_LABELS: LabelMap = {
+  rising: '上升',
+  up: '上升',
+  stable: '平稳',
+  flat: '平稳',
+  falling: '下降',
+  down: '下降',
+  high: '高',
+  medium: '中',
+  low: '低',
+}
+
+/** 设置项与存储路径等字段名 */
+export const FIELD_LABELS: LabelMap = {
+  worker_concurrency: '全局并发任务数',
+  project_concurrency: '单项目并发任务数',
+  task_lease_seconds: '任务租约（秒）',
+  task_timeout_seconds: '任务超时（秒）',
+  max_llm_calls_per_task: '单任务模型调用上限',
+  worker_enabled: '启用后台任务',
+  backup_interval_minutes: '自动备份间隔（分钟）',
+  max_rework_rounds: '最大返工轮数',
+  quality_pass_score: '质量通过分数',
+  word_count_min: '章节最少字数',
+  word_count_max: '章节最多字数',
+  rework_word_count_min: '返工稿最少字数',
+  originality_internal_threshold: '项目内相似度阈值',
+  originality_cross_threshold: '跨项目相似度阈值',
+  global_cost_limit: '全局费用上限',
+  initial_plan_chapters: '初始策划章节数',
+  default_max_tokens: '默认最大输出长度',
+  default_temperature: '默认温度',
+  publish_policy: '发布策略',
+  auto_publish_available: '自动发布是否可用',
+  auto_publish_enabled: '自动发布开关',
+  publish_mode: '发布模式',
+  mode: '模式',
+  note: '说明',
+  paths: '存储路径',
+  data_dir: '数据目录',
+  export_dir: '导出目录',
+  archive_dir: '归档目录',
+  backup_dir: '备份目录',
+  package_dir: '发布包目录',
+  log_dir: '日志目录',
+  db_name: '数据库名',
+  mongodb_uri: '数据库连接',
+  reachable: '可连通',
+  basic_ok: '基本对话',
+  supports_json_mode: '结构化输出',
+  supports_tool_calls: '工具调用',
+  supports_streaming: '流式输出',
+  latency_ms: '延迟（毫秒）',
+  error: '错误',
+  healthy: '是否健康',
+  checked_at: '检查时间',
+  capabilities: '能力',
+  chapters: '章节',
+  chapter_versions: '章节版本',
+  characters: '人物',
+  character_relations: '人物关系',
+  plot_arcs: '剧情线',
+  chapter_plans: '章节计划',
+  story_memories: '长期记忆',
+  foreshadows: '伏笔',
+  story_events: '剧情事件',
+  reviews: '质量审查',
+  originality_checks: '原创性审查',
+  compliance_checks: '合规审查',
+  publishing_jobs: '发布任务',
+  publishing_records: '发布记录',
+}

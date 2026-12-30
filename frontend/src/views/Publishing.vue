@@ -23,7 +23,7 @@
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
             <el-select v-model="jobFilter.status" placeholder="状态" clearable style="width: 180px" @change="reloadJobs">
-              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="s" :value="s" />
+              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
             </el-select>
             <el-button type="primary" @click="reloadJobs">查询</el-button>
           </div>
@@ -47,7 +47,7 @@
               <template #default="{ row }">
                 <el-button size="small" type="primary" text @click="openJob(row)">详情</el-button>
                 <el-button size="small" text @click="openPackage(row)">发布包</el-button>
-                <el-button size="small" text :loading="downloading === row._id" @click="download(row)">下载 ZIP</el-button>
+                <el-button size="small" text :loading="downloading === row._id" @click="download(row)">下载压缩包</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -73,7 +73,7 @@
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
             <el-select v-model="recordFilter.status" placeholder="状态" clearable style="width: 180px" @change="reloadRecords">
-              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="s" :value="s" />
+              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
             </el-select>
             <el-button type="primary" @click="reloadRecords">查询</el-button>
           </div>
@@ -117,7 +117,7 @@
     </el-tabs>
 
     <!-- 准备发布包 -->
-    <el-dialog v-model="prepareVisible" title="生成发布包（prepare）" width="520px">
+    <el-dialog v-model="prepareVisible" title="生成发布包" width="520px">
       <el-form label-width="100px">
         <el-form-item label="选择项目" required>
           <el-select v-model="prepareProjectId" filterable>
@@ -125,7 +125,7 @@
           </el-select>
         </el-form-item>
       </el-form>
-      <div class="text-muted">将对已归档章节执行发布前检查并生成发布包，记录保持 PUBLISH_PENDING 待发布状态。</div>
+      <div class="text-muted">将对已归档章节执行发布前检查并生成发布包，记录保持待发布状态。</div>
       <template #footer>
         <el-button @click="prepareVisible = false">取消</el-button>
         <el-button type="primary" :loading="preparing" @click="doPrepare">生成</el-button>
@@ -167,14 +167,14 @@
         <template v-if="pkg">
           <div class="notice-banner">{{ pkg.note || '自动发布不可用，需人工在官方作者后台发布。' }}</div>
           <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
-            <el-descriptions-item label="meta">
+            <el-descriptions-item label="元数据">
               <JsonBlock :value="pkg.meta || {}" />
             </el-descriptions-item>
-            <el-descriptions-item label="checks">
+            <el-descriptions-item label="检查结果">
               <JsonBlock :value="pkg.checks || {}" />
             </el-descriptions-item>
           </el-descriptions>
-          <div class="nf-card-title">manifest</div>
+          <div class="nf-card-title">发布清单</div>
           <JsonBlock :value="pkg.manifest || {}" />
           <div class="nf-card-title mt-12">文件列表（{{ (pkg.files || []).length }}）</div>
           <el-table :data="pkg.files || []" size="small" max-height="220">
@@ -234,6 +234,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
 import { fmtTime, itemsOf } from '../format'
+import { labelOf, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

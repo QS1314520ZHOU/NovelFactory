@@ -52,7 +52,7 @@
           <template #default="{ row }">
             <template v-if="row.resolution">
               <el-tag size="small" :type="row.resolution.action === 'release_requires_rewrite' ? 'warning' : 'info'">
-                {{ row.resolution.action }}
+                {{ labelOf(RESOLUTION_LABELS, row.resolution.action) }}
               </el-tag>
               <div class="text-muted">{{ row.resolution.note }}</div>
             </template>
@@ -81,37 +81,37 @@
             <el-descriptions-item label="版本/轮次">v{{ detail.version_number ?? '—' }} / 第{{ detail.round ?? '—' }}轮</el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="处理状态">
-              {{ detail.resolution ? detail.resolution.action : '未处理' }}
+              {{ detail.resolution ? labelOf(RESOLUTION_LABELS, detail.resolution.action) : '未处理' }}
             </el-descriptions-item>
             <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="nf-card-title mt-12">违规项 violations（{{ (detail.violations || []).length }}）</div>
+          <div class="nf-card-title mt-12">违规项（{{ (detail.violations || []).length }}）</div>
           <el-table :data="detail.violations || []" size="small" max-height="300">
             <el-table-column label="类别" width="140" prop="category" />
             <el-table-column label="严重度" width="110">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.severity === 'critical' ? 'danger' : row.severity === 'major' ? 'warning' : 'info'">
-                  {{ row.severity || 'unknown' }}
+                  {{ labelOf(SEVERITY_LABELS, row.severity || 'unknown') }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="证据 evidence" min-width="240" show-overflow-tooltip>
+            <el-table-column label="证据" min-width="240" show-overflow-tooltip>
               <template #default="{ row }">{{ row.evidence || '—' }}</template>
             </el-table-column>
-            <el-table-column label="原因 reason" min-width="220" show-overflow-tooltip>
+            <el-table-column label="原因" min-width="220" show-overflow-tooltip>
               <template #default="{ row }">{{ row.reason || '—' }}</template>
             </el-table-column>
-            <el-table-column label="建议 suggestion" min-width="220" show-overflow-tooltip>
+            <el-table-column label="建议" min-width="220" show-overflow-tooltip>
               <template #default="{ row }">{{ row.suggestion || '—' }}</template>
             </el-table-column>
           </el-table>
           <EmptyHint v-if="!(detail.violations || []).length" text="无违规记录" />
 
-          <div class="nf-card-title mt-12">预筛命中 prefilter_hits（{{ (detail.prefilter_hits || []).length }}）</div>
+          <div class="nf-card-title mt-12">预筛命中（{{ (detail.prefilter_hits || []).length }}）</div>
           <el-table :data="detail.prefilter_hits || []" size="small" max-height="240">
             <el-table-column label="类别" width="150" prop="category" />
-            <el-table-column label="严重度" width="110" prop="severity" />
+            <el-table-column label="严重度" width="110"><template #default="{ row }">{{ labelOf(SEVERITY_LABELS, row.severity) }}</template></el-table-column>
             <el-table-column label="命中说明" min-width="260" show-overflow-tooltip>
               <template #default="{ row }">{{ row.reason || '—' }}</template>
             </el-table-column>
@@ -133,9 +133,9 @@
       <el-form label-width="90px">
         <el-form-item label="处理动作" required>
           <el-radio-group v-model="resolveForm.action">
-            <el-radio value="confirm_quarantine">confirm_quarantine 确认隔离</el-radio>
-            <el-radio value="release_requires_rewrite">release_requires_rewrite 改写后放行</el-radio>
-            <el-radio value="note">note 仅记录</el-radio>
+            <el-radio value="confirm_quarantine">确认隔离</el-radio>
+            <el-radio value="release_requires_rewrite">改写后放行</el-radio>
+            <el-radio value="note">仅记录</el-radio>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="处理说明" required>
@@ -155,6 +155,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { fmtTime, itemsOf } from '../format'
+import { labelOf, RESOLUTION_LABELS, SEVERITY_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

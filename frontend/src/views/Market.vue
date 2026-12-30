@@ -75,7 +75,7 @@
               <template #default="{ row }">{{ row.url || '—' }}</template>
             </el-table-column>
             <el-table-column label="访问方式" width="120">
-              <template #default="{ row }">{{ row.access_type }}</template>
+              <template #default="{ row }">{{ labelOf(ACCESS_TYPE_LABELS, row.access_type) }}</template>
             </el-table-column>
             <el-table-column label="可信度" width="90">
               <template #default="{ row }">{{ row.trust_level }}</template>
@@ -135,7 +135,7 @@
           </div>
 
           <div class="nf-card">
-            <div class="nf-card-title">题材明细（share / trend / heat / competition_level / avg_rank / avg_score）</div>
+            <div class="nf-card-title">题材明细</div>
             <el-table :data="analysis.genres || []" size="small" max-height="420">
               <el-table-column label="题材" prop="genre" width="130" />
               <el-table-column label="条目数" prop="entries" width="90" />
@@ -144,14 +144,14 @@
               </el-table-column>
               <el-table-column label="趋势" width="90">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.trend === '上升' ? 'success' : row.trend === '下降' ? 'danger' : 'info'">{{ row.trend }}</el-tag>
+                  <el-tag size="small" :type="row.trend === '上升' ? 'success' : row.trend === '下降' ? 'danger' : 'info'">{{ labelOf(TREND_LABELS, row.trend) }}</el-tag>
                 </template>
               </el-table-column>
               <el-table-column label="热度" prop="heat" width="90" />
               <el-table-column label="竞争" width="90">
                 <template #default="{ row }">
                   <el-tag size="small" :type="row.competition_level === '高' ? 'danger' : row.competition_level === '中' ? 'warning' : 'success'">
-                    {{ row.competition_level ?? '—' }}
+                    {{ labelOf(TREND_LABELS, row.competition_level) }}
                   </el-tag>
                 </template>
               </el-table-column>
@@ -168,7 +168,7 @@
           </div>
 
           <div class="nf-card">
-            <div class="nf-card-title">竞争分析（competition）</div>
+            <div class="nf-card-title">竞争分析</div>
             <el-table :data="analysis.competition || []" size="small">
               <el-table-column label="题材" prop="genre" width="140" />
               <el-table-column label="条目数" prop="entries" width="90" />
@@ -181,7 +181,7 @@
               <el-table-column label="竞争程度" width="110">
                 <template #default="{ row }">
                   <el-tag size="small" :type="row.competition_level === '高' ? 'danger' : row.competition_level === '中' ? 'warning' : 'success'">
-                    {{ row.competition_level }}
+                    {{ labelOf(TREND_LABELS, row.competition_level) }}
                   </el-tag>
                 </template>
               </el-table-column>
@@ -274,9 +274,9 @@
         <el-form-item label="URL"><el-input v-model="sourceForm.url" placeholder="可留空" /></el-form-item>
         <el-form-item label="访问方式">
           <el-select v-model="sourceForm.access_type">
-            <el-option label="manual_csv 手工CSV" value="manual_csv" />
-            <el-option label="public_web 公开网页" value="public_web" />
-            <el-option label="public_api 公开API" value="public_api" />
+            <el-option label="手工导入" value="manual_csv" />
+            <el-option label="公开网页" value="public_web" />
+            <el-option label="公开接口" value="public_api" />
           </el-select>
         </el-form-item>
         <el-form-item label="可信度">
@@ -317,7 +317,7 @@
       <el-form label-width="100px">
         <el-form-item label="时间范围(天)"><el-input-number v-model="reportForm.days" :min="1" :max="365" /></el-form-item>
         <el-form-item label="样本上限"><el-input-number v-model="reportForm.limit" :min="1" :max="200" /></el-form-item>
-        <el-form-item label="报告标题"><el-input v-model="reportForm.title" placeholder="留空则由 Agent 自拟" /></el-form-item>
+        <el-form-item label="报告标题"><el-input v-model="reportForm.title" placeholder="留空则由智能体自拟" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="generateVisible = false">取消</el-button>
@@ -337,38 +337,38 @@
           <el-descriptions-item label="来源" :span="2">{{ (report.sources || []).join('、') || '—' }}</el-descriptions-item>
         </el-descriptions>
 
-        <div class="nf-card-title mt-12">摘要 summary</div>
+        <div class="nf-card-title mt-12">摘要</div>
         <div class="nf-prose" style="max-height: 200px">{{ report.summary || '暂无数据' }}</div>
 
-        <div class="nf-card-title mt-12">热门题材 hot_genres</div>
+        <div class="nf-card-title mt-12">热门题材</div>
         <div v-if="(report.hot_genres || []).length">
           <div v-for="(h, i) in report.hot_genres" :key="i" class="nf-diff-block nf-diff-equal">{{ itemText(h) }}</div>
         </div>
         <div v-else class="text-muted">暂无数据</div>
 
-        <div class="nf-card-title mt-12">读者偏好 reader_preferences</div>
+        <div class="nf-card-title mt-12">读者偏好</div>
         <div v-if="(report.reader_preferences || []).length">
           <div v-for="(h, i) in report.reader_preferences" :key="i" class="nf-diff-block nf-diff-equal">{{ itemText(h) }}</div>
         </div>
         <div v-else class="text-muted">暂无数据</div>
 
-        <div class="nf-card-title mt-12">竞争分析 competition_analysis</div>
+        <div class="nf-card-title mt-12">竞争分析</div>
         <JsonBlock v-if="report.competition_analysis && Object.keys(report.competition_analysis).length" :value="report.competition_analysis" />
         <div v-else class="text-muted">暂无数据</div>
 
-        <div class="nf-card-title mt-12">同质化风险 homogenization_risks</div>
+        <div class="nf-card-title mt-12">同质化风险</div>
         <div v-if="(report.homogenization_risks || []).length">
           <div v-for="(h, i) in report.homogenization_risks" :key="i" class="nf-diff-block nf-diff-changed">{{ itemText(h) }}</div>
         </div>
         <div v-else class="text-muted">暂无数据</div>
 
-        <div class="nf-card-title mt-12">选题建议 topic_suggestions</div>
+        <div class="nf-card-title mt-12">选题建议</div>
         <div v-if="(report.topic_suggestions || []).length">
           <div v-for="(h, i) in report.topic_suggestions" :key="i" class="nf-diff-block nf-diff-added">{{ itemText(h) }}</div>
         </div>
         <div v-else class="text-muted">暂无数据</div>
 
-        <div class="nf-card-title mt-12">原始报告数据 report</div>
+        <div class="nf-card-title mt-12">原始报告数据</div>
         <JsonBlock v-if="report.report" :value="report.report" />
       </div>
     </el-dialog>
@@ -380,6 +380,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { fmtNum, fmtTime, itemsOf } from '../format'
+import { labelOf, ACCESS_TYPE_LABELS, TREND_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
@@ -422,7 +423,7 @@ const report = ref<any>(null)
 // ---- 导入 / 导出 / 采集 ----
 const importVisible = ref(false)
 const importing = ref(false)
-const importForm = reactive({ csv_text: '', source_name: '手工CSV导入', category: '榜单', credibility: 0.7 })
+const importForm = reactive({ csv_text: '', source_name: '手工导入', category: '榜单', credibility: 0.7 })
 const exportVisible = ref(false)
 const exporting = ref(false)
 const exportRes = ref<any>(null)

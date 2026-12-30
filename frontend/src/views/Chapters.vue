@@ -16,7 +16,7 @@
           <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
         </el-select>
         <el-select v-model="status" placeholder="状态" clearable style="width: 180px" @change="reload">
-          <el-option v-for="s in statuses" :key="s" :label="s" :value="s" />
+          <el-option v-for="s in statuses" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />
         </el-select>
         <el-button type="primary" @click="reload">查询</el-button>
         <el-button @click="reset">重置</el-button>
@@ -81,7 +81,7 @@
                 </el-descriptions-item>
               </el-descriptions>
 
-              <div class="nf-card-title mt-12">模型调用记录 model_records</div>
+              <div class="nf-card-title mt-12">模型调用记录</div>
               <JsonBlock v-if="(detail.model_records || []).length" :value="detail.model_records" />
               <div v-else class="text-muted">暂无数据</div>
             </el-tab-pane>
@@ -95,7 +95,7 @@
                   <template #default="{ row }">{{ row.title || '—' }}</template>
                 </el-table-column>
                 <el-table-column label="来源" width="130">
-                  <template #default="{ row }">{{ row.source || '—' }}</template>
+                  <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
                 </el-table-column>
                 <el-table-column label="字数" width="90">
                   <template #default="{ row }">{{ fmtNum(row.word_count) }}</template>
@@ -153,13 +153,13 @@
                   <div class="text-muted" style="margin-bottom: 8px">{{ r.summary || '暂无摘要' }}</div>
                   <div style="display: flex; gap: 16px; flex-wrap: wrap">
                     <div v-for="(v, k) in r.scores || {}" :key="k" style="min-width: 180px">
-                      <div class="text-muted">{{ k }}</div>
+                      <div class="text-muted">{{ labelOf(SCORE_LABELS, k) }}</div>
                       <el-progress :percentage="Math.min(100, Number(v) || 0)" :stroke-width="12" />
                     </div>
                   </div>
-                  <div class="nf-card-title mt-12">问题（issues）</div>
+                  <div class="nf-card-title mt-12">问题清单</div>
                   <div v-for="(it, i) in r.issues || []" :key="i" class="nf-diff-block" :class="severityClass(it.severity)">
-                    <el-tag size="small" :type="severityTag(it.severity)">{{ it.severity || 'unknown' }}</el-tag>
+                    <el-tag size="small" :type="severityTag(it.severity)">{{ labelOf(SEVERITY_LABELS, it.severity || 'unknown') }}</el-tag>
                     <b v-if="it.type || it.issue_type" style="margin-left: 6px">{{ it.type || it.issue_type }}</b>
                     <div class="mt-12" style="margin-top: 6px" v-if="it.evidence"><b>证据：</b>{{ it.evidence }}</div>
                     <div v-if="it.location"><b>位置：</b>{{ it.location }}</div>
@@ -218,6 +218,7 @@
 import { onMounted, ref } from 'vue'
 import { get } from '../api'
 import { fmtNum, fmtTime, itemsOf } from '../format'
+import { labelOf, SCORE_LABELS, SEVERITY_LABELS, SOURCE_LABELS, STATUS_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

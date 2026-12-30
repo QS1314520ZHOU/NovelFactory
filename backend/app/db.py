@@ -13,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from . import config
 from .security import redact
-from .utils import new_id, now
+from .utils import new_id, now, status_cn
 
 logger = logging.getLogger("novelfactory.db")
 
@@ -229,7 +229,7 @@ class Database:
             "_id": new_id("tlog_"), "task_id": tid, "project_id": pid, "from_status": from_status,
             "to_status": to_status, "reason": reason, "created_at": timestamp,
         })
-        await self.log("task_state", f"任务状态 {from_status} -> {to_status}: {reason or '-'}",
+        await self.log("task_state", f"任务状态 {status_cn(from_status)} → {status_cn(to_status)}：{reason or '-'}",
                        project_id=pid, task_id=tid, from_status=from_status, to_status=to_status)
         return True
 

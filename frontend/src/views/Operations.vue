@@ -23,27 +23,27 @@
         </div>
         <div class="nf-metrics">
           <div class="nf-metric">
-            <div class="nf-metric-label">最新阅读量 reads_latest</div>
+            <div class="nf-metric-label">最新阅读量</div>
             <div class="nf-metric-value" style="font-size: 20px">{{ orUnknown(overview.kpis?.reads_latest) }}</div>
             <div class="nf-metric-sub">序列 {{ (overview.kpis?.reads_trend || []).length }} 条</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">最新留存 retention_latest</div>
+            <div class="nf-metric-label">最新留存</div>
             <div class="nf-metric-value" style="font-size: 20px">{{ orUnknown(overview.kpis?.retention_latest) }}</div>
             <div class="nf-metric-sub">序列 {{ (overview.kpis?.retention_series || []).length }} 条</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">累计收益 revenue_total</div>
+            <div class="nf-metric-label">累计收益</div>
             <div class="nf-metric-value" style="font-size: 20px">{{ orUnknown(overview.kpis?.revenue_total) }}</div>
             <div class="nf-metric-sub">序列 {{ (overview.kpis?.revenue_series || []).length }} 条</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">最新收藏 favorites_latest</div>
+            <div class="nf-metric-label">最新收藏</div>
             <div class="nf-metric-value" style="font-size: 20px">{{ orUnknown(overview.kpis?.favorites_latest) }}</div>
             <div class="nf-metric-sub">来自导入数据</div>
           </div>
           <div class="nf-metric">
-            <div class="nf-metric-label">模型成本 cost_total</div>
+            <div class="nf-metric-label">模型成本</div>
             <div class="nf-metric-value" style="font-size: 20px">{{ fmtCost(overview.kpis?.cost_total) }}</div>
             <div class="nf-metric-sub">真实调用日志</div>
           </div>
@@ -77,7 +77,7 @@
 
       <div class="nf-grid-2" v-if="overview">
         <div class="nf-card">
-          <div class="nf-card-title">投入产出（roi_by_project）</div>
+          <div class="nf-card-title">按项目投入产出</div>
           <el-table :data="overview.kpis?.roi_by_project || []" size="small">
             <el-table-column label="项目" min-width="160" show-overflow-tooltip>
               <template #default="{ row }">{{ row.project_name || row.project_id }}</template>
@@ -91,7 +91,7 @@
             <el-table-column label="利润" width="120">
               <template #default="{ row }">{{ row.profit != null ? row.profit : '未知' }}</template>
             </el-table-column>
-            <el-table-column label="ROI" width="120">
+            <el-table-column label="投入产出比" width="120">
               <template #default="{ row }">{{ row.roi != null ? row.roi : '未知' }}</template>
             </el-table-column>
           </el-table>
@@ -106,7 +106,7 @@
               <template #default="{ row }">{{ row.content || '—' }}</template>
             </el-table-column>
             <el-table-column label="来源" width="140">
-              <template #default="{ row }">{{ row.source || '—' }}</template>
+              <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
             </el-table-column>
           </el-table>
           <EmptyHint v-if="!(overview.kpis?.feedback || []).length" text="暂无反馈数据" />
@@ -131,7 +131,7 @@
             <el-descriptions-item label="摘要" :span="2">{{ advice.advice?.summary || '暂无数据' }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="nf-card-title mt-12">发现 findings</div>
+          <div class="nf-card-title mt-12">发现</div>
           <el-table :data="advice.advice?.findings || []" size="small">
             <el-table-column label="指标" width="160" prop="metric" />
             <el-table-column label="观察" min-width="260" show-overflow-tooltip>
@@ -143,13 +143,13 @@
           </el-table>
           <EmptyHint v-if="!(advice.advice?.findings || []).length" text="暂无发现" />
 
-          <div class="nf-card-title mt-12">建议 suggestions</div>
+          <div class="nf-card-title mt-12">建议</div>
           <el-table :data="advice.advice?.suggestions || []" size="small">
             <el-table-column label="方向" width="110" prop="area" />
             <el-table-column label="优先级" width="90">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.priority === '高' ? 'danger' : row.priority === '中' ? 'warning' : 'info'">
-                  {{ row.priority || '—' }}
+                  {{ labelOf(PRIORITY_LABELS, row.priority) }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -170,18 +170,18 @@
         <div class="nf-card-title">
           <span>运营数据列表</span>
           <el-select v-model="metricType" placeholder="指标类型" clearable style="width: 190px" @change="reloadMetrics">
-            <el-option v-for="t in metricTypes" :key="t" :label="t" :value="t" />
+            <el-option v-for="t in metricTypes" :key="t" :label="labelOf(METRIC_LABELS, t)" :value="t" />
           </el-select>
         </div>
         <el-table :data="metrics" v-loading="loading">
           <el-table-column label="日期" width="120" prop="date" />
-          <el-table-column label="指标" width="150" prop="metric_type" />
+          <el-table-column label="指标" width="150"><template #default="{ row }">{{ labelOf(METRIC_LABELS, row.metric_type) }}</template></el-table-column>
           <el-table-column label="数值" width="130" prop="value" />
           <el-table-column label="章节" width="90">
             <template #default="{ row }">{{ row.extra?.chapter_number ?? '—' }}</template>
           </el-table-column>
           <el-table-column label="来源" width="150">
-            <template #default="{ row }">{{ row.source || '—' }}</template>
+            <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
           </el-table-column>
           <el-table-column label="备注" min-width="220" show-overflow-tooltip>
             <template #default="{ row }">{{ row.extra?.note || '—' }}</template>
@@ -207,7 +207,7 @@
       </el-form>
       <div class="text-muted">
         列：<code>date,metric_type,value,chapter_number,note</code>，也支持中文表头 <code>日期,指标,数值</code>；
-        metric_type 可选：{{ metricTypes.join(' / ') }}<br />
+        指标可选：{{ metricTypes.map((t) => labelOf(METRIC_LABELS, t)).join(' / ') }}（中文表头也可）<br />
         示例：<br />
         <code>date,metric_type,value,chapter_number,note</code><br />
         <code>2026-01-01,reads,1200,,首日阅读</code><br />
@@ -228,6 +228,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { fmtCost, fmtTime, itemsOf, orUnknown } from '../format'
+import { labelOf, METRIC_LABELS, PRIORITY_LABELS, SOURCE_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

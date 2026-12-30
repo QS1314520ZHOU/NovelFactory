@@ -13,32 +13,32 @@
     <div v-loading="loading">
       <div class="notice-banner">
         <b>自动发布不可用：</b>{{ publishPolicy?.note || '仅支持生成发布包与人工回填发布结果；不提供任何非官方自动发布能力。' }}
-        （auto_publish_enabled 固定为 false，本界面不提供开启入口）
+        （自动发布开关固定关闭，本界面不提供开启入口）
       </div>
 
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">调度与并发</div>
           <el-form label-width="200px" size="default">
-            <el-form-item label="worker_concurrency（1-16）">
+            <el-form-item label="全局并发任务数（1-16）">
               <el-input-number v-model="values.worker_concurrency" :min="1" :max="16" />
             </el-form-item>
-            <el-form-item label="project_concurrency（1-8）">
+            <el-form-item label="单项目并发任务数（1-8）">
               <el-input-number v-model="values.project_concurrency" :min="1" :max="8" />
             </el-form-item>
-            <el-form-item label="task_lease_seconds（10-7200）">
+            <el-form-item label="任务租约秒数（10-7200）">
               <el-input-number v-model="values.task_lease_seconds" :min="10" :max="7200" />
             </el-form-item>
-            <el-form-item label="task_timeout_seconds（10-7200）">
+            <el-form-item label="任务超时秒数（10-7200）">
               <el-input-number v-model="values.task_timeout_seconds" :min="10" :max="7200" />
             </el-form-item>
-            <el-form-item label="max_llm_calls_per_task">
+            <el-form-item label="单任务模型调用上限">
               <el-input-number v-model="values.max_llm_calls_per_task" :min="1" :max="1000" />
             </el-form-item>
-            <el-form-item label="worker_enabled">
+            <el-form-item label="启用后台任务">
               <el-switch v-model="values.worker_enabled" />
             </el-form-item>
-            <el-form-item label="backup_interval_minutes">
+            <el-form-item label="自动备份间隔（分钟）">
               <el-input-number v-model="values.backup_interval_minutes" :min="1" :max="10080" />
             </el-form-item>
           </el-form>
@@ -47,31 +47,31 @@
         <div class="nf-card">
           <div class="nf-card-title">质量与成本阈值</div>
           <el-form label-width="200px" size="default">
-            <el-form-item label="max_rework_rounds（0-5）">
+            <el-form-item label="最大返工轮数（0-5）">
               <el-input-number v-model="values.max_rework_rounds" :min="0" :max="5" />
             </el-form-item>
-            <el-form-item label="quality_pass_score（50-100）">
+            <el-form-item label="质量通过分数（50-100）">
               <el-input-number v-model="values.quality_pass_score" :min="50" :max="100" />
             </el-form-item>
-            <el-form-item label="word_count_min">
+            <el-form-item label="章节最少字数">
               <el-input-number v-model="values.word_count_min" :min="0" :max="100000" />
             </el-form-item>
-            <el-form-item label="word_count_max">
+            <el-form-item label="章节最多字数">
               <el-input-number v-model="values.word_count_max" :min="0" :max="100000" />
             </el-form-item>
-            <el-form-item label="rework_word_count_min">
+            <el-form-item label="返工稿最少字数">
               <el-input-number v-model="values.rework_word_count_min" :min="0" :max="100000" />
             </el-form-item>
-            <el-form-item label="originality_internal_threshold">
+            <el-form-item label="项目内相似度阈值">
               <el-input-number v-model="values.originality_internal_threshold" :min="0" :max="1" :step="0.05" />
             </el-form-item>
-            <el-form-item label="originality_cross_threshold">
+            <el-form-item label="跨项目相似度阈值">
               <el-input-number v-model="values.originality_cross_threshold" :min="0" :max="1" :step="0.05" />
             </el-form-item>
-            <el-form-item label="global_cost_limit（0=不限）">
+            <el-form-item label="全局费用上限（0=不限）">
               <el-input-number v-model="values.global_cost_limit" :min="0" :step="1" />
             </el-form-item>
-            <el-form-item label="initial_plan_chapters">
+            <el-form-item label="初始策划章节数">
               <el-input-number v-model="values.initial_plan_chapters" :min="0" :max="1000" />
             </el-form-item>
           </el-form>
@@ -82,34 +82,34 @@
         <div class="nf-card">
           <div class="nf-card-title">模型调用默认参数</div>
           <el-form label-width="200px" size="default">
-            <el-form-item label="default_max_tokens">
+            <el-form-item label="默认最大输出长度">
               <el-input-number v-model="values.default_max_tokens" :min="256" :max="1000000" />
             </el-form-item>
-            <el-form-item label="default_temperature">
+            <el-form-item label="默认温度">
               <el-input-number v-model="values.default_temperature" :min="0" :max="2" :step="0.1" />
             </el-form-item>
           </el-form>
 
-          <div class="nf-card-title mt-12">发布策略 publish_policy</div>
+          <div class="nf-card-title mt-12">发布策略</div>
           <el-descriptions :column="1" border size="small">
-            <el-descriptions-item label="auto_publish_available">
-              <el-tag size="small" type="danger">false（固定不可用）</el-tag>
+            <el-descriptions-item label="自动发布是否可用">
+              <el-tag size="small" type="danger">不可用（固定）</el-tag>
             </el-descriptions-item>
-            <el-descriptions-item label="mode">{{ publishPolicy?.mode || 'manual_export' }}</el-descriptions-item>
-            <el-descriptions-item label="note">{{ publishPolicy?.note || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="模式">{{ labelOf(PUBLISH_MODE_LABELS, publishPolicy?.mode || 'manual_export') }}</el-descriptions-item>
+            <el-descriptions-item label="说明">{{ publishPolicy?.note || '—' }}</el-descriptions-item>
           </el-descriptions>
           <el-form label-width="200px" style="margin-top: 12px">
-            <el-form-item label="auto_publish_enabled">
+            <el-form-item label="自动发布开关">
               <el-switch :model-value="false" disabled />
-              <span class="text-muted" style="margin-left: 8px">固定 false，不提供开启入口</span>
+              <span class="text-muted" style="margin-left: 8px">固定关闭，不提供开启入口</span>
             </el-form-item>
           </el-form>
         </div>
 
         <div class="nf-card">
-          <div class="nf-card-title">存储路径 paths</div>
+          <div class="nf-card-title">存储路径</div>
           <el-descriptions :column="1" border size="small">
-            <el-descriptions-item v-for="(v, k) in paths" :key="k" :label="String(k)">{{ v }}</el-descriptions-item>
+            <el-descriptions-item v-for="(v, k) in paths" :key="k" :label="labelOf(FIELD_LABELS, String(k))">{{ v }}</el-descriptions-item>
           </el-descriptions>
 
           <div class="nf-card-title mt-12">数据库备份</div>
@@ -133,17 +133,17 @@
       </div>
 
       <div class="nf-card">
-        <div class="nf-card-title">API 访问令牌（本机浏览器保存）</div>
+        <div class="nf-card-title">访问令牌（本机浏览器保存）</div>
         <el-form label-width="200px" size="default">
-          <el-form-item label="X-API-Token">
+          <el-form-item label="访问令牌">
             <el-input v-model="apiToken" type="password" show-password clearable
-                      placeholder="后端设置了 NF_API_TOKEN 时在此填写；未设置可留空"
+                      placeholder="后端设置了访问令牌时在此填写；未设置可留空"
                       style="max-width: 480px" />
             <el-button type="primary" style="margin-left: 8px" @click="saveToken">保存令牌</el-button>
             <el-button @click="clearToken">清除</el-button>
           </el-form-item>
         </el-form>
-        <div class="text-muted">令牌只保存在本机浏览器 localStorage，随请求以 X-API-Token 头发送；不会上传到其他地方。</div>
+        <div class="text-muted">令牌只保存在本机浏览器中，随请求发送给后端校验；不会上传到其他地方。</div>
       </div>
 
       <div class="nf-card">
@@ -159,6 +159,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post, put, getApiToken, setApiToken } from '../api'
 import { fmtTime } from '../format'
+import { labelOf, FIELD_LABELS, PUBLISH_MODE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
@@ -193,7 +194,7 @@ const values = reactive<Record<string, any>>({
 const apiToken = ref(getApiToken())
 function saveToken() {
   if (setApiToken(apiToken.value.trim())) {
-    ElMessage.success('API 令牌已保存到本机浏览器')
+    ElMessage.success('访问令牌已保存到本机浏览器')
     load()
   } else {
     ElMessage.error('令牌保存失败：浏览器本地存储不可用')
@@ -201,7 +202,7 @@ function saveToken() {
 }
 function clearToken() {
   apiToken.value = ''
-  if (setApiToken('')) ElMessage.success('API 令牌已清除')
+  if (setApiToken('')) ElMessage.success('访问令牌已清除')
   else ElMessage.error('令牌清除失败：浏览器本地存储不可用')
 }
 

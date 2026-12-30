@@ -130,7 +130,7 @@ class Worker:
                     await self.db.col("task_logs").insert_one({
                         "_id": new_id("tlog_"), "task_id": updated["_id"], "project_id": pid,
                         "from_status": "PENDING", "to_status": "RUNNING",
-                        "reason": f"worker {self.worker_id} 领取任务" + ("（断点恢复）" if (updated.get("checkpoint") or {}).get("stage") not in (None, "start") else ""),
+                        "reason": "后台任务领取任务" + ("（断点恢复）" if (updated.get("checkpoint") or {}).get("stage") not in (None, "start") else ""),
                         "created_at": now()})
                 except Exception:  # 日志失败不影响已领取任务执行
                     logger.exception("write claim task_log failed")
@@ -230,7 +230,7 @@ class Worker:
                                                   extra_set={"error": redact(str(e))[:500]})
                     result = {"failed": True}
             else:
-                raise ValueError(f"未知任务类型：{task_type}")
+                raise ValueError("未知任务类型")
             await self._update_usage(task_id, project_id)
             return result
         except production.TaskPaused:

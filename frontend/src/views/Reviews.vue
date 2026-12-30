@@ -19,7 +19,7 @@
           <el-option label="未通过" value="false" />
         </el-select>
         <el-select v-model="severity" placeholder="问题严重度" clearable style="width: 150px" @change="reload">
-          <el-option v-for="s in ['critical', 'major', 'minor']" :key="s" :label="s" :value="s" />
+          <el-option v-for="s in ['critical', 'major', 'minor']" :key="s" :label="labelOf(SEVERITY_LABELS, s)" :value="s" />
         </el-select>
         <el-button type="primary" @click="reload">查询</el-button>
         <el-button @click="reset">重置</el-button>
@@ -38,11 +38,11 @@
         <el-table-column label="是否通过" width="110">
           <template #default="{ row }"><StatusTag :value="row.passed" /></template>
         </el-table-column>
-        <el-table-column label="问题数（严重/主要/次要）" width="210">
+        <el-table-column label="问题数（致命/严重/轻微）" width="210">
           <template #default="{ row }">
-            <el-tag size="small" type="danger">critical {{ row.issue_counts?.critical ?? 0 }}</el-tag>
-            <el-tag size="small" type="warning" style="margin-left: 4px">major {{ row.issue_counts?.major ?? 0 }}</el-tag>
-            <el-tag size="small" style="margin-left: 4px">minor {{ row.issue_counts?.minor ?? 0 }}</el-tag>
+            <el-tag size="small" type="danger">致命 {{ row.issue_counts?.critical ?? 0 }}</el-tag>
+            <el-tag size="small" type="warning" style="margin-left: 4px">严重 {{ row.issue_counts?.major ?? 0 }}</el-tag>
+            <el-tag size="small" style="margin-left: 4px">轻微 {{ row.issue_counts?.minor ?? 0 }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="摘要" min-width="260" show-overflow-tooltip>
@@ -77,19 +77,19 @@
           <div class="nf-card-title mt-12">六维评分</div>
           <div style="display: flex; gap: 18px; flex-wrap: wrap">
             <div v-for="(v, k) in detail.scores || {}" :key="k" style="min-width: 200px">
-              <div class="text-muted">{{ k }}</div>
+              <div class="text-muted">{{ labelOf(SCORE_LABELS, k) }}</div>
               <el-progress :percentage="Math.min(100, Number(v) || 0)" :stroke-width="14" />
             </div>
           </div>
           <EmptyHint v-if="!Object.keys(detail.scores || {}).length" text="暂无评分数据" />
 
-          <div class="nf-card-title mt-12">问题清单 issues（{{ (detail.issues || []).length }}）</div>
+          <div class="nf-card-title mt-12">问题清单（{{ (detail.issues || []).length }}）</div>
           <div v-for="(it, i) in detail.issues || []" :key="i" class="nf-diff-block" :class="severityClass(it.severity)">
-            <el-tag size="small" :type="severityTag(it.severity)">{{ it.severity || 'unknown' }}</el-tag>
+            <el-tag size="small" :type="severityTag(it.severity)">{{ labelOf(SEVERITY_LABELS, it.severity || 'unknown') }}</el-tag>
             <b v-if="it.type || it.issue_type" style="margin-left: 6px">{{ it.type || it.issue_type }}</b>
-            <div v-if="it.evidence" style="margin-top: 6px"><b>证据 evidence：</b>{{ it.evidence }}</div>
-            <div v-if="it.location"><b>位置 location：</b>{{ it.location }}</div>
-            <div v-if="it.suggestion"><b>建议 suggestion：</b>{{ it.suggestion }}</div>
+            <div v-if="it.evidence" style="margin-top: 6px"><b>证据：</b>{{ it.evidence }}</div>
+            <div v-if="it.location"><b>位置：</b>{{ it.location }}</div>
+            <div v-if="it.suggestion"><b>建议：</b>{{ it.suggestion }}</div>
             <div v-if="it.description && !it.evidence"><b>描述：</b>{{ it.description }}</div>
           </div>
           <EmptyHint v-if="!(detail.issues || []).length" text="无问题记录" />
@@ -103,6 +103,7 @@
 import { onMounted, ref } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
+import { labelOf, SCORE_LABELS, SEVERITY_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'

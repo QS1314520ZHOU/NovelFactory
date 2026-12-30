@@ -109,13 +109,13 @@ def validate_model_base_url(url: str, *, resolve_dns: bool = False) -> None:
     """模型 base_url 校验：回环允许，非回环私网默认拒绝。违规抛 ValueError。"""
     parsed = urlparse(url or "")
     if parsed.scheme not in ("http", "https"):
-        raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+        raise ValueError("接口地址必须以 http:// 或 https:// 开头")
     _check_url_shape(parsed, url)
     if parsed.query:
-        raise ValueError("base_url 不得包含 query 参数")
+        raise ValueError("接口地址不得包含查询参数")
     host = parsed.hostname
     if not host:
-        raise ValueError("base_url 缺少主机名")
+        raise ValueError("接口地址缺少主机名")
     if os.environ.get("NF_ALLOW_PRIVATE_MODEL_URL") == "1":
         return
     if is_loopback_host(host):
@@ -128,9 +128,9 @@ def validate_model_base_url(url: str, *, resolve_dns: bool = False) -> None:
             try:
                 ips = _resolve_ips(host)
             except OSError as e:
-                raise ValueError(f"base_url 域名解析失败，拒绝保存：{e}") from e
+                raise ValueError(f"接口地址域名解析失败，拒绝保存：{e}") from e
             if not ips:
-                raise ValueError("base_url 域名解析无结果，拒绝保存")
+                raise ValueError("接口地址域名解析无结果，拒绝保存")
     for ip in ips:
         if ip.is_loopback:
             continue
