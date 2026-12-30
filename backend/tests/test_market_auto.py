@@ -45,6 +45,37 @@ def test_parse_ranking_html_extracts_metadata_without_fabrication():
     assert "登录" not in by_title
 
 
+def test_parse_ranking_table_by_header_mapping():
+    page = """
+    <html><body>
+      <table>
+        <thead><tr><th>#</th><th>书名</th><th>作者</th><th>14天在读</th>
+          <th>万字</th><th>评分</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr><td class=n>1</td>
+              <td class=t><a href="https://fanqienovel.com/page/101">请活到天明时分</a></td>
+              <td class=a>阿一不是阿二</td><td class=r>3,464,725</td>
+              <td class=r>88.7</td><td class=r>9.6</td><td class=s>连载</td></tr>
+          <tr><td class=n>2</td>
+              <td class=t><a href="/book/102">让你读高三，你把悬案全破了</a></td>
+              <td class=a>高山煮茶</td><td class=r>630,957</td>
+              <td class=r>45.7</td><td class=r>9.2</td><td class=s>完结</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+    items = parse_ranking_html(page, base_url="https://example.com/rank/")
+    by_title = {item["title"]: item for item in items}
+    first = by_title["请活到天明时分"]
+    assert first["rank"] == 1 and first["author"] == "阿一不是阿二"
+    assert "3,464,725" in first["heat"] and first["score"] == "9.6"
+    assert first["word_count"] == "88.7万字" and first["status"] == "连载中"
+    assert first["source_url"] == "https://fanqienovel.com/page/101"
+    second = by_title["让你读高三，你把悬案全破了"]
+    assert second["rank"] == 2 and second["status"] == "完本"
+    assert second["source_url"] == "https://example.com/book/102"
+
+
 @pytest.mark.anyio
 async def test_preset_sources_seed_once_and_deleted_not_resurrected(api):
     client, base, db = api["client"], api["api"], api["db"]

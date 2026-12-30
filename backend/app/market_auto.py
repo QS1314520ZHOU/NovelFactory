@@ -194,6 +194,20 @@ async def fetch_public_html(url: str, *,
                 raise MarketFetchError(
                     f"robots.txt 不可用，保守起见不采集：{str(e)[:100]}",
                     kind="robots") from e
+            if status == 404:
+                # GitHub Pages 等项目站点发布在「origin/仓库名/」下，其 robots.txt
+                # 位于该路径根而不是 origin 根；根返回 404 时尝试读取首段路径的 robots。
+                first_segment = next(
+                    (seg for seg in urlparse(target).path.split("/") if seg), "")
+                if first_segment:
+                    try:
+                        alt_status, alt_text, _ = await _safe_fetch(
+                            f"{origin}/{first_segment}/robots.txt",
+                            max_bytes=MAX_ROBOTS_BYTES, timeout=15)
+                        if alt_status == 200:
+                            status, robots_text = alt_status, alt_text
+                    except Exception:  # noqa: BLE001 - 回退拿不到则继续保守跳过
+                        pass
             if status != 200:
                 cache[origin] = None
             else:
@@ -358,6 +372,102 @@ def _json_candidates(value: Any, out: list[dict[str, Any]], depth: int = 0) -> N
             _json_candidates(child, out, depth + 1)
 
 
+def _normalize_status(value: str) -> str:
+    if value in ("连载", "连载中"):
+        return "连载中"
+    if value in ("完结", "已完结", "完本"):
+        return "完本"
+    return value
+
+
+def _table_candidates(page_html: str, base_url: str) -> list[dict[str, Any]]:
+    """按表头含义解析榜单表格（如 书名/作者/在读/评分/状态），不按固定列号硬编码。"""
+    out: list[dict[str, Any]] = []
+    for table in re.findall(r"(?is)<table\b[^>]*>(.*?)</table>", page_html):
+        thead = re.search(r"(?is)<thead\b[^>]*>(.*?)</thead>", table)
+        if not thead:
+            continue
+        headers = [_clean_text(th) for th in
+                   re.findall(r"(?is)<th\b[^>]*>(.*?)</th>", thead.group(1))]
+        if not headers:
+            continue
+
+        def find_col(*keywords: str) -> int:
+            for idx, head in enumerate(headers):
+                if any(k in head for k in keywords):
+                    return idx
+            return -1
+
+        title_i = find_col("书名", "作品", "小说名", "标题")
+        if title_i < 0:
+            continue
+        author_i = find_col("作者", "作家")
+        genre_i = find_col("分类", "类型", "题材", "标签")
+        heat_i = find_col("热度", "在读", "人气", "月票", "推荐票",
+                          "收藏", "点击", "阅读")
+        score_i = find_col("评分", "得分")
+        word_i = find_col("万字", "字数")
+        status_i = find_col("状态", "连载")
+        rank_i = next((i for i, h in enumerate(headers)
+                       if h in ("#", "排名", "排行", "名次")), -1)
+
+        body = re.search(r"(?is)<tbody\b[^>]*>(.*?)</tbody>", table)
+        rows = re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>",
+                          body.group(1) if body else table)
+
+        def cell(cells: list[str], idx: int) -> str:
+            if idx < 0 or idx >= len(cells):
+                return ""
+            val = _clean_text(cells[idx])
+            return "" if val in ("-", "—", "–") else val
+
+        for row in rows:
+            cells = re.findall(r"(?is)<t[dh]\b[^>]*>(.*?)</t[dh]>", row)
+            if len(cells) <= title_i:
+                continue
+            title_cell = cells[title_i]
+            anchor = re.search(r"(?is)<a\b([^>]*)>(.*?)</a>", title_cell)
+            href = ""
+            if anchor:
+                attrs, inner = anchor.group(1), anchor.group(2)
+                title_attr = re.search(
+                    r"(?is)\btitle\s*=\s*[\"']([^\"']+)[\"']", attrs)
+                href_match = re.search(
+                    r"(?is)\bhref\s*=\s*[\"']([^\"']+)[\"']", attrs)
+                if href_match:
+                    href = urljoin(base_url,
+                                   html_lib.unescape(href_match.group(1)))
+                title = title_attr.group(1) if title_attr else _clean_text(inner)
+            else:
+                title = _clean_text(title_cell)
+
+            rank_raw = cell(cells, rank_i).lstrip("#").strip()
+            rank = int(rank_raw) if rank_raw.isdigit() else None
+            word_val = cell(cells, word_i)
+            if word_val:
+                header = headers[word_i]
+                if "万" in header and "字" not in word_val:
+                    word_val = f"{word_val}万字"
+                elif "字" not in word_val and "万" not in word_val:
+                    word_val = f"{word_val}字"
+            heat_val = cell(cells, heat_i)
+            heat = f"{headers[heat_i]} {heat_val}" if heat_val else ""
+            status_val = _normalize_status(cell(cells, status_i))
+
+            item = _candidate(
+                title, "", href=href,
+                author=cell(cells, author_i),
+                genre=cell(cells, genre_i),
+                rank=rank, heat=heat,
+                score=cell(cells, score_i),
+                word_count=word_val,
+                status=status_val,
+            )
+            if item:
+                out.append(item)
+    return out
+
+
 def parse_ranking_html(page_html: str, *, base_url: str = "",
                        limit: int = 100) -> list[dict[str, Any]]:
     """从公开榜单 HTML 提取元数据；取不到的字段留空，绝不补造。"""
@@ -380,7 +490,10 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
         for payload in payloads:
             _json_candidates(payload, candidates)
 
-    # 2) 表格行 / 列表项 / 文章卡片：首个作品链接作书名，整块作元数据上下文
+    # 2) 语义化表格（带表头）：按表头映射书名/作者/在读/评分/状态等字段
+    candidates.extend(_table_candidates(page_html, base_url))
+
+    # 3) 表格行 / 列表项 / 文章卡片：首个作品链接作书名，整块作元数据上下文
     block_pattern = re.compile(
         r"(?is)<(li|tr|article)\b[^>]*>(.*?)</\1>")
     for _tag, block in block_pattern.findall(page_html):
