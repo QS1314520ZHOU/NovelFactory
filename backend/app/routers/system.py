@@ -1,0 +1,608 @@
+"""系统总览、Agent 管理、模型管理、成本管理、系统配置、日志中心、备份与健康检查。"""
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from .. import config
+from ..db import Database, backup_database
+from ..deps import get_db, get_worker, ok
+from ..llm import LLMError, health_check, probe_model
+from ..security import encrypt_secret, mask_key
+from ..utils import iso, new_id, now, page_args, paged, serialize
+from ..worker import Worker
+
+router = APIRouter(tags=["system"])
+
+TASK_TYPES = [
+    {"key": "market_report", "label": "市场研究报告"},
+    {"key": "topic_selection", "label": "选题候选生成"},
+    {"key": "plan_novel", "label": "整本策划（总编）"},
+    {"key": "world_building", "label": "世界观构建"},
+    {"key": "characters", "label": "人物设计"},
+    {"key": "plot_plan", "label": "剧情与章节计划"},
+    {"key": "scene_plan", "label": "场景计划"},
+    {"key": "chapter_draft", "label": "主笔正文创作"},
+    {"key": "chapter_revise", "label": "返工修订"},
+    {"key": "quality_review", "label": "质量审查"},
+    {"key": "originality_review", "label": "原创性审查"},
+    {"key": "compliance_review", "label": "合规审查"},
+    {"key": "memory_extract", "label": "记忆提取"},
+    {"key": "publishing_meta", "label": "发布元数据"},
+    {"key": "ops_analysis", "label": "运营分析"},
+]
+
+
+def public_model(m: dict) -> dict:
+    d = serialize(m)
+    d.pop("api_key_enc", None)
+    d.pop("api_key", None)
+    d["has_api_key"] = bool(m.get("api_key_enc"))
+    d["api_key_mask"] = mask_key(token=m.get("api_key_enc")) if m.get("api_key_enc") else ""
+    return d
+
+
+# ==================== 健康检查 ====================
+@router.get("/health")
+async def health(db: Database = Depends(get_db), worker: Worker = Depends(get_worker)):
+    db_ok = await db.ping()
+    return ok({"status": "ok" if db_ok else "degraded", "db": {"ok": db_ok, "name": db.db_name},
+               "worker": {"running": bool(worker._loop_task and not worker._loop_task.done()),
+                          "last_tick_at": iso(worker.last_tick_at)},
+               "auto_publish_available": False, "publish_mode": "manual_export",
+               "time": iso(now()), "version": "1.0.0"})
+
+
+# ==================== 总览 ====================
+@router.get("/dashboard/overview")
+async def dashboard(db: Database = Depends(get_db), worker: Worker = Depends(get_worker)):
+    ch_by_status: dict[str, int] = {}
+    async for row in db.col("chapters").aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+        ch_by_status[row["_id"]] = row["n"]
+    task_by_status: dict[str, int] = {}
+    async for row in db.col("agent_tasks").aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+        task_by_status[row["_id"]] = row["n"]
+    words = await db.col("chapters").aggregate([
+        {"$match": {"status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}}},
+        {"$group": {"_id": None, "words": {"$sum": "$word_count"}}}]).to_list(1)
+    cost_all = await db.col("model_usage").aggregate([
+        {"$match": {"success": True}},
+        {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
+    today_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    cost_today = await db.col("model_usage").aggregate([
+        {"$match": {"success": True, "created_at": {"$gte": today_start}}},
+        {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(1)
+    failed_calls = await db.col("model_usage").count_documents({"success": False})
+    projects = []
+    async for p in db.col("projects").find({}).sort("updated_at", -1).limit(8):
+        pc = await db.col("chapters").aggregate([
+            {"$match": {"project_id": p["_id"]}},
+            {"$group": {"_id": None, "n": {"$sum": 1}, "words": {"$sum": "$word_count"}}}]).to_list(1)
+        p_cost = await db.col("model_usage").aggregate([
+            {"$match": {"project_id": p["_id"], "success": True}}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+        projects.append({"id": p["_id"], "name": p.get("name"), "genre": p.get("genre"), "status": p.get("status"),
+                         "chapters": pc[0]["n"] if pc else 0, "words": pc[0]["words"] if pc else 0,
+                         "cost": round(p_cost[0]["cost"], 6) if p_cost else 0.0, "updated_at": iso(p.get("updated_at"))})
+    models = [public_model(m) async for m in db.col("model_configs").find({}).sort("priority", 1)]
+    recent_logs = [serialize(l) async for l in db.col("system_logs").find({}).sort("created_at", -1).limit(10)]
+    recent_tasks = []
+    async for t in db.col("agent_tasks").find({}, {"checkpoint": 0}).sort("created_at", -1).limit(8):
+        item = serialize(t)
+        if t.get("project_id"):
+            p = await db.col("projects").find_one({"_id": t["project_id"]}, {"name": 1})
+            item["project_name"] = (p or {}).get("name", "")
+        recent_tasks.append(item)
+    recent_chapters = []
+    async for c in db.col("chapters").find({}, {"content": 0}).sort("updated_at", -1).limit(8):
+        item = serialize(c)
+        p = await db.col("projects").find_one({"_id": c["project_id"]}, {"name": 1})
+        item["project_name"] = (p or {}).get("name", "")
+        recent_chapters.append(item)
+    # 近 14 天成本趋势
+    days = []
+    start_day = (now() - timedelta(days=13)).replace(hour=0, minute=0, second=0, microsecond=0)
+    agg = await db.col("model_usage").aggregate([
+        {"$match": {"success": True, "created_at": {"$gte": start_day}}},
+        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}}, "cost": {"$sum": "$cost"},
+                    "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(30)
+    by_day = {a["_id"]: a for a in agg}
+    for i in range(14):
+        d = (start_day + timedelta(days=i)).strftime("%Y-%m-%d")
+        a = by_day.get(d)
+        days.append({"date": d, "cost": round(a["cost"], 6) if a else 0.0, "calls": a["calls"] if a else 0,
+                     "tokens": a["tokens"] if a else 0})
+    return ok({
+        "counts": {
+            "projects": await db.col("projects").count_documents({}),
+            "chapters": sum(ch_by_status.values()),
+            "archived_chapters": ch_by_status.get("ARCHIVED", 0) + ch_by_status.get("PUBLISH_PENDING", 0) + ch_by_status.get("PUBLISHED", 0),
+            "published_chapters": ch_by_status.get("PUBLISHED", 0),
+            "pending_publish": await db.col("publishing_records").count_documents({"status": "PUBLISH_PENDING"}),
+            "quarantined": ch_by_status.get("QUARANTINED", 0),
+            "failed_tasks": task_by_status.get("FAILED", 0),
+            "characters": await db.col("characters").count_documents({}),
+            "market_entries": await db.col("market_entries").count_documents({}),
+            "market_reports": await db.col("market_reports").count_documents({}),
+            "topic_candidates": await db.col("topic_candidates").count_documents({}),
+            "total_words": words[0]["words"] if words else 0,
+        },
+        "chapter_status": ch_by_status, "task_status": task_by_status,
+        "cost": {"total": round(cost_all[0]["cost"], 6) if cost_all else 0.0,
+                 "tokens": cost_all[0]["tokens"] if cost_all else 0, "calls": cost_all[0]["calls"] if cost_all else 0,
+                 "today_cost": round(cost_today[0]["cost"], 6) if cost_today else 0.0,
+                 "today_calls": cost_today[0]["calls"] if cost_today else 0,
+                 "today_tokens": cost_today[0]["tokens"] if cost_today else 0,
+                 "failed_calls": failed_calls},
+        "projects": projects, "models": models, "recent_logs": recent_logs, "recent_tasks": recent_tasks,
+        "recent_chapters": recent_chapters, "cost_trend": days,
+        "worker": {"running": bool(worker._loop_task and not worker._loop_task.done()), "last_tick_at": iso(worker.last_tick_at)},
+    })
+
+
+# ==================== Agent 管理 ====================
+@router.get("/agents")
+async def list_agents(db: Database = Depends(get_db)):
+    settings = await db.get_settings()
+    assign = settings.get("model_assignments") or {}
+    counts: dict[str, dict] = {}
+    async for row in db.col("agent_runs").aggregate([
+        {"$group": {"_id": "$agent", "runs": {"$sum": 1}, "cost": {"$sum": "$cost"},
+                    "avg_latency": {"$avg": "$latency_ms"}, "tokens": {"$sum": {"$add": ["$prompt_tokens", "$completion_tokens"]}}}}]):
+        counts[row["_id"]] = row
+    task_map = {"market_researcher": ["market_report"], "topic_selector": ["topic_selection"], "chief_editor": ["plan_novel"],
+                "world_builder": ["world_building"], "character_designer": ["characters"], "plot_planner": ["plot_plan"],
+                "writer": ["scene_plan", "chapter_draft", "chapter_revise"], "quality_reviewer": ["quality_review"],
+                "originality_reviewer": ["originality_review"], "compliance_reviewer": ["compliance_review"],
+                "memory_manager": ["memory_extract"], "publishing_manager": ["publishing_meta"], "ops_analyst": ["ops_analysis"]}
+    items = []
+    for key, meta in config.AGENT_ROLES.items():
+        c = counts.get(key, {})
+        tts = task_map.get(key, [])
+        items.append({"key": key, "name": meta["name"], "description": meta["description"],
+                      "runs": c.get("runs", 0), "cost": round(c.get("cost", 0.0), 6), "tokens": c.get("tokens", 0),
+                      "avg_latency_ms": round(c.get("avg_latency", 0) or 0), "task_types": tts,
+                      "assigned_model_id": next((assign.get(t) for t in tts if assign.get(t)), None)})
+    return ok({"items": items, "total": len(items)})
+
+
+@router.get("/agents/runs")
+async def list_agent_runs(page: int = 1, page_size: int = 15, project_id: str = "", agent: str = "",
+                          status: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if agent:
+        q["agent"] = agent
+    if status:
+        q["status"] = status
+    total = await db.col("agent_runs").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = [serialize(r) async for r in db.col("agent_runs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
+    return ok(paged(items, total, page, page_size))
+
+
+# ==================== 模型管理 ====================
+class ModelIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    provider_type: str = "openai_compatible"     # openai_compatible | anthropic
+    base_url: str
+    model_name: str
+    api_key: str = ""
+    context_length: int = 32768
+    max_output_tokens: int = 4096
+    input_cost_per_1k: float = 0.0
+    output_cost_per_1k: float = 0.0
+    timeout_seconds: int = 90
+    max_retries: int = 1
+    enabled: bool = True
+    is_default: bool = False
+    priority: int = 100
+    role: str = "primary"                        # primary | backup
+
+
+class ModelUpdate(BaseModel):
+    name: str | None = None
+    provider_type: str | None = None
+    base_url: str | None = None
+    model_name: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    context_length: int | None = None
+    max_output_tokens: int | None = None
+    input_cost_per_1k: float | None = None
+    output_cost_per_1k: float | None = None
+    timeout_seconds: int | None = None
+    max_retries: int | None = None
+    enabled: bool | None = None
+    is_default: bool | None = None
+    priority: int | None = None
+    role: str | None = None
+
+
+class AssignIn(BaseModel):
+    assignments: dict[str, str] = {}
+    default_model_id: str | None = None
+
+
+@router.get("/models")
+async def list_models(db: Database = Depends(get_db)):
+    settings = await db.get_settings()
+    models = []
+    async for m in db.col("model_configs").find({}).sort([("is_default", -1), ("priority", 1)]):
+        pm = public_model(m)
+        usage = await db.col("model_usage").aggregate([
+            {"$match": {"model_config_id": m["_id"], "success": True}},
+            {"$group": {"_id": None, "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}}}]).to_list(1)
+        pm["usage"] = {"calls": usage[0]["calls"] if usage else 0, "tokens": usage[0]["tokens"] if usage else 0,
+                       "cost": round(usage[0]["cost"], 6) if usage else 0.0}
+        models.append(pm)
+    return ok({"items": models, "total": len(models), "default_model_id": settings.get("default_model_id"),
+               "assignments": settings.get("model_assignments") or {}, "task_types": TASK_TYPES,
+               "provider_types": [{"value": "openai_compatible", "label": "OpenAI 兼容（OpenAI / Qwen / MiMo 等）"},
+                                  {"value": "anthropic", "label": "Anthropic Claude 原生"}]})
+
+
+@router.post("/models")
+async def create_model(payload: ModelIn, db: Database = Depends(get_db)):
+    if await db.col("model_configs").find_one({"name": payload.name}):
+        raise HTTPException(status_code=409, detail="模型配置名称已存在")
+    data = payload.model_dump()
+    api_key = data.pop("api_key", "")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="必须填写 API Key（将以加密形式保存，不会明文返回或写入日志）")
+    if not data["base_url"].startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="base_url 必须以 http:// 或 https:// 开头")
+    doc = {"_id": new_id("model_"), **data, "api_key_enc": encrypt_secret(api_key),
+           "capabilities": {"checked_at": None}, "health_status": "unknown", "health_checked_at": None,
+           "created_at": now(), "updated_at": now()}
+    await db.col("model_configs").insert_one(doc)
+    if payload.is_default:
+        await _make_default(db, doc["_id"])
+    elif not await db.col("model_configs").find_one({"is_default": True}):
+        await _make_default(db, doc["_id"])
+    await db.log("model", f"新增模型配置「{payload.name}」（{payload.model_name}）", model_id=doc["_id"])
+    return ok(public_model(await db.col("model_configs").find_one({"_id": doc["_id"]})), "模型已创建，API Key 已加密保存")
+
+
+async def _make_default(db: Database, model_id: str) -> None:
+    await db.col("model_configs").update_many({"_id": {"$ne": model_id}}, {"$set": {"is_default": False}})
+    await db.col("model_configs").update_one({"_id": model_id}, {"$set": {"is_default": True, "enabled": True}})
+    await db.set_setting("default_model_id", model_id)
+
+
+@router.get("/models/assignments")
+async def get_assignments(db: Database = Depends(get_db)):
+    settings = await db.get_settings()
+    return ok({"assignments": settings.get("model_assignments") or {}, "default_model_id": settings.get("default_model_id"),
+               "task_types": TASK_TYPES})
+
+
+@router.put("/models/assignments")
+async def set_assignments(payload: AssignIn, db: Database = Depends(get_db)):
+    valid_types = {t["key"] for t in TASK_TYPES}
+    clean = {}
+    for k, v in payload.assignments.items():
+        if k not in valid_types:
+            raise HTTPException(status_code=400, detail=f"未知任务类型：{k}")
+        if v:
+            if not await db.col("model_configs").find_one({"_id": v}):
+                raise HTTPException(status_code=400, detail=f"模型不存在：{v}")
+            clean[k] = v
+    await db.set_setting("model_assignments", clean)
+    if payload.default_model_id is not None:
+        if payload.default_model_id:
+            if not await db.col("model_configs").find_one({"_id": payload.default_model_id}):
+                raise HTTPException(status_code=400, detail="默认模型不存在")
+            await _make_default(db, payload.default_model_id)
+        else:
+            await db.set_setting("default_model_id", "")
+    await db.log("model", "更新任务模型分配", assignments=clean)
+    settings = await db.get_settings()
+    return ok({"assignments": settings.get("model_assignments") or {}, "default_model_id": settings.get("default_model_id")},
+              "模型分配已保存")
+
+
+@router.put("/models/{model_id}")
+async def update_model(model_id: str, payload: ModelUpdate, db: Database = Depends(get_db)):
+    m = await db.col("model_configs").find_one({"_id": model_id})
+    if not m:
+        raise HTTPException(status_code=404, detail="模型配置不存在")
+    data = payload.model_dump(exclude_unset=True)
+    api_key = data.pop("api_key", None)
+    clear_key = data.pop("clear_api_key", False)
+    is_default = data.pop("is_default", None)
+    updates = {k: v for k, v in data.items() if v is not None}
+    if "name" in updates and updates["name"] != m["name"]:
+        if await db.col("model_configs").find_one({"name": updates["name"]}):
+            raise HTTPException(status_code=409, detail="模型配置名称已存在")
+    if api_key:
+        updates["api_key_enc"] = encrypt_secret(api_key)
+    if clear_key:
+        updates["api_key_enc"] = ""
+    if updates:
+        updates["capabilities"] = {**(m.get("capabilities") or {}), "stale": True} if any(
+            k in updates for k in ("base_url", "model_name", "provider_type")) else m.get("capabilities") or {}
+        updates["updated_at"] = now()
+        await db.col("model_configs").update_one({"_id": model_id}, {"$set": updates})
+    if is_default is True:
+        await _make_default(db, model_id)
+    elif is_default is False:
+        await db.col("model_configs").update_one({"_id": model_id}, {"$set": {"is_default": False}})
+    return ok(public_model(await db.col("model_configs").find_one({"_id": model_id})), "模型配置已更新")
+
+
+@router.delete("/models/{model_id}")
+async def delete_model(model_id: str, db: Database = Depends(get_db)):
+    m = await db.col("model_configs").find_one({"_id": model_id})
+    if not m:
+        raise HTTPException(status_code=404, detail="模型配置不存在")
+    await db.col("model_configs").delete_one({"_id": model_id})
+    settings = await db.get_settings()
+    if settings.get("default_model_id") == model_id:
+        await db.set_setting("default_model_id", "")
+    assign = {k: v for k, v in (settings.get("model_assignments") or {}).items() if v != model_id}
+    await db.set_setting("model_assignments", assign)
+    await db.log("model", f"删除模型配置「{m.get('name')}」", level="WARNING")
+    return ok(None, "模型配置已删除")
+
+
+@router.post("/models/{model_id}/probe")
+async def probe(model_id: str, db: Database = Depends(get_db)):
+    m = await db.col("model_configs").find_one({"_id": model_id})
+    if not m:
+        raise HTTPException(status_code=404, detail="模型配置不存在")
+    if not m.get("api_key_enc"):
+        raise HTTPException(status_code=400, detail="该模型未配置 API Key")
+    result = await probe_model(db, m)
+    await db.log("model", f"能力探测「{m.get('name')}」：连通={result.get('reachable')}，JSON={result.get('supports_json_mode')}，"
+                 f"工具调用={result.get('supports_tool_calls')}", level="INFO" if result.get("reachable") else "WARNING", model_id=model_id)
+    # 探测过程本身也消耗少量 token，这里不额外记账（探测请求走 _do_request 直接调用）
+    return ok(result, "能力探测完成" if result.get("reachable") else "能力探测失败，请检查地址、模型名与密钥")
+
+
+@router.post("/models/{model_id}/health")
+async def model_health(model_id: str, db: Database = Depends(get_db)):
+    m = await db.col("model_configs").find_one({"_id": model_id})
+    if not m:
+        raise HTTPException(status_code=404, detail="模型配置不存在")
+    if not m.get("api_key_enc"):
+        raise HTTPException(status_code=400, detail="该模型未配置 API Key")
+    result = await health_check(db, m)
+    return ok(result, "健康检查通过" if result["healthy"] else "健康检查失败")
+
+
+# ==================== 成本管理 ====================
+@router.get("/costs/summary")
+async def costs_summary(project_id: str = "", days: int = 30, db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if days > 0:
+        q["created_at"] = {"$gte": now() - timedelta(days=days)}
+    match = {"$match": q}
+    ok_match = {"$match": {**q, "success": True}}
+    totals = await db.col("model_usage").aggregate([match, {"$group": {
+        "_id": None, "calls": {"$sum": 1}, "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
+        "failed_calls": {"$sum": {"$cond": ["$success", 0, 1]}},
+        "prompt_tokens": {"$sum": "$prompt_tokens"}, "completion_tokens": {"$sum": "$completion_tokens"},
+        "total_tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}, "avg_latency_ms": {"$avg": "$latency_ms"}}}]).to_list(1)
+    t = totals[0] if totals else {}
+    by_model = await db.col("model_usage").aggregate([
+        ok_match, {"$group": {"_id": {"id": "$model_config_id", "name": "$model_display_name", "model": "$model_name"},
+                              "calls": {"$sum": 1}, "prompt_tokens": {"$sum": "$prompt_tokens"},
+                              "completion_tokens": {"$sum": "$completion_tokens"}, "total_tokens": {"$sum": "$total_tokens"},
+                              "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(50)
+    by_agent = await db.col("model_usage").aggregate([
+        ok_match, {"$group": {"_id": "$agent", "calls": {"$sum": 1}, "total_tokens": {"$sum": "$total_tokens"},
+                              "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(50)
+    proj_names = {p["_id"]: p.get("name") async for p in db.col("projects").find({}, {"name": 1})}
+    by_project = await db.col("model_usage").aggregate([
+        ok_match, {"$group": {"_id": "$project_id", "calls": {"$sum": 1}, "total_tokens": {"$sum": "$total_tokens"},
+                              "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(100)
+    by_task = await db.col("model_usage").aggregate([
+        ok_match, {"$group": {"_id": "$task_type", "calls": {"$sum": 1}, "total_tokens": {"$sum": "$total_tokens"},
+                              "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(50)
+    start_day = (now() - timedelta(days=min(days, 60) - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    by_day_raw = await db.col("model_usage").aggregate([
+        {"$match": {**{k: v for k, v in q.items() if k != "created_at"}, "success": True, "created_at": {"$gte": start_day}}},
+        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}}, "cost": {"$sum": "$cost"},
+                    "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(100)
+    day_map = {r["_id"]: r for r in by_day_raw}
+    n_days = 14 if days <= 0 else min(days, 60)
+    base_day = (now() - timedelta(days=n_days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    by_day = []
+    for i in range(n_days):
+        ds = (base_day + timedelta(days=i)).strftime("%Y-%m-%d")
+        r = day_map.get(ds)
+        by_day.append({"date": ds, "cost": round(r["cost"], 6) if r else 0.0, "calls": r["calls"] if r else 0,
+                       "tokens": r["tokens"] if r else 0})
+    return ok({
+        "range_days": days, "project_id": project_id or None,
+        "totals": {"calls": t.get("calls", 0), "success_calls": t.get("success_calls", 0), "failed_calls": t.get("failed_calls", 0),
+                   "prompt_tokens": t.get("prompt_tokens", 0), "completion_tokens": t.get("completion_tokens", 0),
+                   "total_tokens": t.get("total_tokens", 0), "cost": round(t.get("cost", 0.0), 6),
+                   "avg_latency_ms": round(t.get("avg_latency_ms", 0) or 0)},
+        "by_model": [{"model_config_id": r["_id"].get("id"), "name": r["_id"].get("name"), "model_name": r["_id"].get("model"),
+                      "calls": r["calls"], "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
+                      "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_model],
+        "by_agent": [{"agent": r["_id"], "calls": r["calls"], "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_agent],
+        "by_project": [{"project_id": r["_id"], "project_name": proj_names.get(r["_id"], "未关联项目"), "calls": r["calls"],
+                        "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_project],
+        "by_task_type": [{"task_type": r["_id"], "calls": r["calls"], "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_task],
+        "by_day": by_day,
+        "pricing_note": "费用按模型配置的 每千 Token 单价 × 实际 Token 用量 计算，仅代表模型调用成本。",
+    })
+
+
+@router.get("/costs/usage")
+async def costs_usage(page: int = 1, page_size: int = 20, project_id: str = "", model_config_id: str = "",
+                      task_type: str = "", agent: str = "", success: str = "", task_id: str = "",
+                      db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if model_config_id:
+        q["model_config_id"] = model_config_id
+    if task_type:
+        q["task_type"] = task_type
+    if agent:
+        q["agent"] = agent
+    if task_id:
+        q["task_id"] = task_id
+    if success in ("true", "false"):
+        q["success"] = success == "true"
+    total = await db.col("model_usage").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for u in db.col("model_usage").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(u)
+        base_id = item.get("fallback_from")
+        if base_id:
+            bm = await db.col("model_configs").find_one({"_id": base_id}, {"name": 1})
+            item["fallback_from_name"] = (bm or {}).get("name", base_id)
+        items.append(item)
+    data = paged(items, total, page, page_size)
+    data["facets"] = {
+        "task_types": sorted(await db.col("model_usage").distinct("task_type")),
+        "agents": sorted(await db.col("model_usage").distinct("agent")),
+    }
+    return ok(data)
+
+
+# ==================== 系统配置 ====================
+class SettingsIn(BaseModel):
+    values: dict[str, Any]
+
+
+def _validate_settings(settings: dict, values: dict) -> dict:
+    out = {}
+    for k, v in values.items():
+        if k == "auto_publish_enabled":
+            if v:
+                raise HTTPException(status_code=400, detail="未获得番茄小说平台正式授权的自动发布能力，禁止开启自动发布")
+            out[k] = False
+            continue
+        if k == "publish_mode":
+            if v != "manual_export":
+                raise HTTPException(status_code=400, detail="发布模式仅支持 manual_export（人工发布）")
+            out[k] = "manual_export"
+            continue
+        if k == "model_assignments":
+            if not isinstance(v, dict):
+                raise HTTPException(status_code=400, detail="model_assignments 必须是对象")
+            out[k] = {kk: vv for kk, vv in v.items() if vv}
+            continue
+        if k == "default_model_id":
+            out[k] = str(v or "")
+            continue
+        if k not in config.DEFAULT_SETTINGS and k not in ("initial_plan_chapters", "default_model_id"):
+            raise HTTPException(status_code=400, detail=f"未知配置项：{k}")
+        default = config.DEFAULT_SETTINGS.get(k, 0)
+        try:
+            if isinstance(default, bool):
+                out[k] = bool(v)
+            elif isinstance(default, int):
+                iv = int(v)
+                if k in ("worker_concurrency",) and not 1 <= iv <= 16:
+                    raise ValueError("worker_concurrency 需在 1-16 之间")
+                if k in ("project_concurrency",) and not 1 <= iv <= 8:
+                    raise ValueError("project_concurrency 需在 1-8 之间")
+                if k in ("max_rework_rounds",) and not 0 <= iv <= 5:
+                    raise ValueError("max_rework_rounds 需在 0-5 之间")
+                if k in ("quality_pass_score",) and not 50 <= iv <= 100:
+                    raise ValueError("quality_pass_score 需在 50-100 之间")
+                if k in ("task_lease_seconds", "task_timeout_seconds") and not 10 <= iv <= 7200:
+                    raise ValueError(f"{k} 需在 10-7200 之间")
+                out[k] = iv
+            elif isinstance(default, float):
+                fv = float(v)
+                if fv < 0:
+                    raise ValueError(f"{k} 不能为负数")
+                out[k] = fv
+        except (TypeError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"配置项 {k} 无效：{e}")
+    return out
+
+
+@router.get("/settings")
+async def get_settings(db: Database = Depends(get_db)):
+    s = await db.get_settings()
+    models = [{"id": m["_id"], "name": m.get("name"), "model_name": m.get("model_name"), "enabled": m.get("enabled"),
+               "is_default": m.get("is_default")} async for m in db.col("model_configs").find({})]
+    return ok({"settings": s, "models": models, "task_types": TASK_TYPES, "agents": config.AGENT_ROLES,
+               "publish_policy": {"auto_publish_available": False, "mode": "manual_export",
+                                  "note": "仅支持生成发布包与人工回填发布结果；不提供任何非官方自动发布能力。"},
+               "paths": {"data_dir": str(config.DATA_DIR), "archive_dir": str(config.ARCHIVE_DIR),
+                         "export_dir": str(config.EXPORT_DIR), "package_dir": str(config.PACKAGE_DIR),
+                         "backup_dir": str(config.BACKUP_DIR)}})
+
+
+@router.put("/settings")
+async def put_settings(payload: SettingsIn, db: Database = Depends(get_db)):
+    current = await db.get_settings()
+    clean = _validate_settings(current, payload.values)
+    if clean.get("default_model_id"):
+        if not await db.col("model_configs").find_one({"_id": clean["default_model_id"]}):
+            raise HTTPException(status_code=400, detail="默认模型不存在")
+        await _make_default(db, clean["default_model_id"])
+    for k, v in clean.items():
+        if k == "default_model_id":
+            continue
+        await db.set_setting(k, v)
+    await db.log("settings", f"更新系统配置：{', '.join(clean.keys())}")
+    return ok(await db.get_settings(), "系统配置已保存")
+
+
+# ==================== 日志中心 ====================
+@router.get("/logs")
+async def list_logs(page: int = 1, page_size: int = 25, category: str = "", level: str = "",
+                    project_id: str = "", search: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if category:
+        q["category"] = category
+    if level:
+        q["level"] = level
+    if project_id:
+        q["project_id"] = project_id
+    if search:
+        q["message"] = {"$regex": search, "$options": "i"}
+    total = await db.col("system_logs").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = [serialize(l) async for l in db.col("system_logs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
+    data = paged(items, total, page, page_size)
+    data["facets"] = {"categories": sorted(await db.col("system_logs").distinct("category")), "levels": ["INFO", "WARNING", "ERROR"]}
+    return ok(data)
+
+
+@router.get("/logs/transitions")
+async def list_transitions(page: int = 1, page_size: int = 25, task_id: str = "", project_id: str = "",
+                           db: Database = Depends(get_db)):
+    q: dict = {}
+    if task_id:
+        q["task_id"] = task_id
+    if project_id:
+        q["project_id"] = project_id
+    total = await db.col("task_logs").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = [serialize(l) async for l in db.col("task_logs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
+    return ok(paged(items, total, page, page_size))
+
+
+# ==================== 备份 ====================
+@router.post("/system/backups")
+async def create_backup(db: Database = Depends(get_db)):
+    res = await backup_database(db)
+    await db.log("backup", f"创建数据库备份：{res['documents']} 条文档，{res['size_bytes']} 字节")
+    return ok(res, "备份已创建")
+
+
+@router.get("/system/backups")
+async def list_backups():
+    files = []
+    for f in sorted(config.BACKUP_DIR.glob("novel_factory_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        st = f.stat()
+        files.append({"name": f.name, "size_bytes": st.st_size, "created_at": iso(__import__("datetime").datetime.fromtimestamp(st.st_mtime, tz=__import__("datetime").timezone.utc))})
+    return ok({"items": files, "total": len(files), "backup_dir": str(config.BACKUP_DIR)})

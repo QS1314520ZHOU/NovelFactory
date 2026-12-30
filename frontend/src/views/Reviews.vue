@@ -1,0 +1,182 @@
+<template>
+  <div>
+    <PageHeader
+      title="质量审查"
+      description="多维度审稿记录检索：总分、通过状态、问题严重程度与六维评分详情"
+    >
+      <template #actions>
+        <el-button :loading="loading" @click="load">刷新</el-button>
+      </template>
+    </PageHeader>
+
+    <div class="nf-card">
+      <div class="toolbar">
+        <el-select v-model="projectId" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reload">
+          <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+        </el-select>
+        <el-select v-model="passed" placeholder="是否通过" clearable style="width: 140px" @change="reload">
+          <el-option label="通过" value="true" />
+          <el-option label="未通过" value="false" />
+        </el-select>
+        <el-select v-model="severity" placeholder="问题严重度" clearable style="width: 150px" @change="reload">
+          <el-option v-for="s in ['critical', 'major', 'minor']" :key="s" :label="s" :value="s" />
+        </el-select>
+        <el-button type="primary" @click="reload">查询</el-button>
+        <el-button @click="reset">重置</el-button>
+      </div>
+
+      <el-table :data="items" v-loading="loading">
+        <el-table-column label="章节" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-link type="primary" @click="openDetail(row)">{{ row.chapter_title || row.chapter_id || '—' }}</el-link>
+            <div class="text-muted">轮次 {{ row.round ?? '—' }} · 版本 v{{ row.version_number ?? '—' }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="总分" width="90">
+          <template #default="{ row }"><b>{{ row.total ?? '—' }}</b></template>
+        </el-table-column>
+        <el-table-column label="是否通过" width="110">
+          <template #default="{ row }"><StatusTag :value="row.passed" /></template>
+        </el-table-column>
+        <el-table-column label="问题数（严重/主要/次要）" width="210">
+          <template #default="{ row }">
+            <el-tag size="small" type="danger">critical {{ row.issue_counts?.critical ?? 0 }}</el-tag>
+            <el-tag size="small" type="warning" style="margin-left: 4px">major {{ row.issue_counts?.major ?? 0 }}</el-tag>
+            <el-tag size="small" style="margin-left: 4px">minor {{ row.issue_counts?.minor ?? 0 }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="摘要" min-width="260" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.summary || '暂无数据' }}</template>
+        </el-table-column>
+        <el-table-column label="创建时间" width="165">
+          <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="90" fixed="right">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <EmptyHint v-if="!loading && !items.length" text="暂无审稿记录" />
+      <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
+    </div>
+
+    <el-dialog v-model="detailVisible" title="审稿详情" width="820px">
+      <div v-loading="detailLoading">
+        <template v-if="detail">
+          <el-descriptions :column="2" border size="small">
+            <el-descriptions-item label="总分">{{ detail.total ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="是否通过"><StatusTag :value="detail.passed" /></el-descriptions-item>
+            <el-descriptions-item label="轮次">{{ detail.round ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="版本">v{{ detail.version_number ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="章节">{{ detail.chapter_title || detail.chapter_id || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
+            <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
+          </el-descriptions>
+
+          <div class="nf-card-title mt-12">六维评分</div>
+          <div style="display: flex; gap: 18px; flex-wrap: wrap">
+            <div v-for="(v, k) in detail.scores || {}" :key="k" style="min-width: 200px">
+              <div class="text-muted">{{ k }}</div>
+              <el-progress :percentage="Math.min(100, Number(v) || 0)" :stroke-width="14" />
+            </div>
+          </div>
+          <EmptyHint v-if="!Object.keys(detail.scores || {}).length" text="暂无评分数据" />
+
+          <div class="nf-card-title mt-12">问题清单 issues（{{ (detail.issues || []).length }}）</div>
+          <div v-for="(it, i) in detail.issues || []" :key="i" class="nf-diff-block" :class="severityClass(it.severity)">
+            <el-tag size="small" :type="severityTag(it.severity)">{{ it.severity || 'unknown' }}</el-tag>
+            <b v-if="it.type || it.issue_type" style="margin-left: 6px">{{ it.type || it.issue_type }}</b>
+            <div v-if="it.evidence" style="margin-top: 6px"><b>证据 evidence：</b>{{ it.evidence }}</div>
+            <div v-if="it.location"><b>位置 location：</b>{{ it.location }}</div>
+            <div v-if="it.suggestion"><b>建议 suggestion：</b>{{ it.suggestion }}</div>
+            <div v-if="it.description && !it.evidence"><b>描述：</b>{{ it.description }}</div>
+          </div>
+          <EmptyHint v-if="!(detail.issues || []).length" text="无问题记录" />
+        </template>
+      </div>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { get } from '../api'
+import { fmtTime, itemsOf } from '../format'
+import store from '../store'
+import PageHeader from '../components/PageHeader.vue'
+import Pager from '../components/Pager.vue'
+import StatusTag from '../components/StatusTag.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+
+const loading = ref(false)
+const items = ref<any[]>([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(12)
+const projectId = ref('')
+const passed = ref('')
+const severity = ref('')
+
+const detailVisible = ref(false)
+const detailLoading = ref(false)
+const detail = ref<any>(null)
+
+function reload() {
+  page.value = 1
+  load()
+}
+
+function reset() {
+  projectId.value = ''
+  passed.value = ''
+  severity.value = ''
+  reload()
+}
+
+async function load() {
+  loading.value = true
+  try {
+    const data: any = await get('/api/reviews', {
+      page: page.value,
+      page_size: pageSize.value,
+      project_id: projectId.value,
+      passed: passed.value,
+      severity: severity.value,
+    })
+    items.value = itemsOf(data)
+    total.value = data?.total ?? items.value.length
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+async function openDetail(row: any) {
+  detailVisible.value = true
+  detail.value = null
+  detailLoading.value = true
+  try {
+    detail.value = await get(`/api/reviews/${row._id}`)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+function severityTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
+  return ({ critical: 'danger', major: 'warning', minor: 'info' } as any)[s] || 'info'
+}
+
+function severityClass(s: string): string {
+  return ({ critical: 'nf-diff-removed', major: 'nf-diff-changed', minor: 'nf-diff-equal' } as any)[s] || 'nf-diff-equal'
+}
+
+onMounted(() => {
+  store.loadProjects()
+  projectId.value = store.currentProjectId
+  load()
+})
+</script>

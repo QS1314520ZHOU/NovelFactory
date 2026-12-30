@@ -1,0 +1,248 @@
+"""通用工具：时间、ID、序列化、分页、相似度、CSV、文本处理。"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_id(prefix: str = "") -> str:
+    return f"{prefix}{uuid.uuid4().hex}" if prefix else uuid.uuid4().hex
+
+
+def iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_dt(s: str | datetime | None) -> datetime | None:
+    if s is None or isinstance(s, datetime):
+        return s
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def serialize(doc: Any) -> Any:
+    """把 Mongo 文档转换为可 JSON 序列化的结构（_id -> id，datetime -> ISO）。"""
+    if doc is None:
+        return None
+    if isinstance(doc, list):
+        return [serialize(d) for d in doc]
+    if isinstance(doc, datetime):
+        return iso(doc)
+    if isinstance(doc, dict):
+        out = {}
+        for k, v in doc.items():
+            key = "id" if k == "_id" else k
+            out[key] = serialize(v)
+        return out
+    if isinstance(doc, (str, int, float, bool)):
+        return doc
+    return str(doc)
+
+
+def page_args(page: int, page_size: int) -> tuple[int, int]:
+    page = max(1, page)
+    page_size = min(100, max(1, page_size))
+    return (page - 1) * page_size, page_size
+
+
+def paged(items: list, total: int, page: int, page_size: int) -> dict:
+    return {"items": items, "total": total, "page": page, "page_size": page_size,
+            "pages": (total + page_size - 1) // page_size if page_size else 0}
+
+
+def parse_json_loose(text: str) -> Any:
+    """容错解析 LLM 输出的 JSON：去除代码围栏，截取首个 JSON 对象/数组。"""
+    if text is None:
+        raise ValueError("空内容")
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    start_candidates = [i for i in (t.find("{"), t.find("[")) if i >= 0]
+    if not start_candidates:
+        raise ValueError("未找到 JSON 内容")
+    start = min(start_candidates)
+    opener = t[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(t)):
+        ch = t[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return json.loads(t[start:i + 1])
+    raise ValueError("JSON 不完整")
+
+
+def safe_json_dumps(obj, **kwargs) -> str:
+    """带 datetime 转字符串兜底的 json.dumps。"""
+    kwargs.setdefault("ensure_ascii", False)
+    kwargs.setdefault("default", str)
+    return json.dumps(obj, **kwargs)
+
+
+def count_cjk_words(text: str) -> int:
+    """中文小说字数：统计非空白字符数（含标点），与网文平台惯例接近。"""
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+# ---------------- 文本相似度 / 重复检测 ----------------
+def _normalize(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def shingles(text: str, k: int = 8) -> set[str]:
+    n = _normalize(text)
+    if len(n) < k:
+        return {n} if n else set()
+    return {n[i:i + k] for i in range(len(n) - k + 1)}
+
+
+def jaccard(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def containment(a: set, b: set) -> float:
+    """a 中被 b 覆盖的比例（用于检测整段搬运）。"""
+    if not a:
+        return 0.0
+    return len(a & b) / len(a)
+
+
+def write_text_lf(path, text: str, *, exclusive: bool = False) -> None:
+    """以固定 LF 换行写文本文件（Windows 下也保证正文/归档内容与数据库完全一致）。exclusive=True 时不覆盖已有文件。"""
+    with open(path, "x" if exclusive else "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def split_paragraphs(text: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"\n+", text or "") if p.strip()]
+    return parts
+
+
+def duplicate_paragraphs(text: str, min_len: int = 20) -> list[dict]:
+    """检测章节内部重复段落（完全相同或高度相似）。"""
+    paras = split_paragraphs(text)
+    found = []
+    seen: list[tuple[int, str, set]] = []
+    for idx, p in enumerate(paras):
+        norm = _normalize(p)
+        if len(norm) < min_len:
+            seen.append((idx, p, set()))
+            continue
+        sh = shingles(p, 6)
+        for j, prev, psh in seen:
+            if not psh:
+                continue
+            same = norm == _normalize(prev)
+            sim = containment(sh, psh)
+            if same or sim >= 0.8:
+                found.append({"first_paragraph": j + 1, "duplicate_paragraph": idx + 1,
+                              "similarity": round(1.0 if same else sim, 3),
+                              "evidence": p[:120]})
+                break
+        seen.append((idx, p, sh))
+    return found
+
+
+def repeated_sentences(text: str, min_len: int = 12, max_items: int = 10) -> list[dict]:
+    """重复句检测（机械重复表达）。"""
+    sents = [s.strip() for s in re.split(r"[。！？!?\n]+", text or "") if len(_normalize(s)) >= min_len]
+    counter: dict[str, int] = {}
+    for s in sents:
+        k = _normalize(s)
+        counter[k] = counter.get(k, 0) + 1
+    out = []
+    for s in sents:
+        k = _normalize(s)
+        if counter.get(k, 0) >= 3:
+            out.append({"sentence": s[:100], "count": counter[k]})
+            counter[k] = 0
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def extract_quotes(text: str, max_quotes: int = 200) -> list[str]:
+    """抽取对话句，用于人物语言风格与重复检查。"""
+    quotes = re.findall(r"[“\"]([^”\"]{2,80})[”\"]", text or "")
+    return quotes[:max_quotes]
+
+
+def language_profile(text: str) -> dict:
+    paras = split_paragraphs(text)
+    quotes = extract_quotes(text)
+    n = max(1, len(_normalize(text)))
+    return {
+        "paragraph_count": len(paras),
+        "dialogue_count": len(quotes),
+        "dialogue_ratio": round(sum(len(q) for q in quotes) / n, 3),
+        "avg_paragraph_len": round(sum(len(p) for p in paras) / max(1, len(paras)), 1),
+    }
+
+
+# ---------------- CSV ----------------
+def parse_csv_text(csv_text: str) -> list[dict]:
+    csv_text = (csv_text or "").lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(csv_text))
+    rows = []
+    for row in reader:
+        clean = {(k or "").strip(): (v or "").strip() for k, v in row.items() if k is not None}
+        if any(clean.values()):
+            rows.append(clean)
+    return rows
+
+
+def to_csv_text(rows: list[dict], columns: list[str]) -> str:
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        flat = {}
+        for c in columns:
+            v = r.get(c, "")
+            flat[c] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+        w.writerow(flat)
+    return buf.getvalue()
+
+
+def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, v))
+
+
+def money(v: float) -> float:
+    return round(float(v) + 1e-12, 6)

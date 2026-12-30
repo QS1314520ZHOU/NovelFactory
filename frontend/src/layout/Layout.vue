@@ -1,0 +1,141 @@
+<template>
+  <div class="nf-layout">
+    <aside class="nf-sidebar">
+      <div class="nf-brand">
+        <div class="nf-brand-title">Novel Factory</div>
+        <div class="nf-brand-sub">AI 小说生产工厂</div>
+      </div>
+      <el-menu
+        :default-active="activeMenu"
+        background-color="transparent"
+        text-color="#a9b1c3"
+        active-text-color="#ffffff"
+        @select="onSelect"
+      >
+        <el-menu-item v-for="m in menus" :key="m.path" :index="m.path">
+          <el-icon><component :is="m.icon" /></el-icon>
+          <span>{{ m.title }}</span>
+        </el-menu-item>
+      </el-menu>
+    </aside>
+
+    <div class="nf-main">
+      <header class="nf-topbar">
+        <span class="nf-topbar-title">{{ currentTitle }}</span>
+        <span class="nf-health" :class="healthCls">
+          <span class="dot" />
+          {{ healthText }}
+        </span>
+        <span class="spacer" />
+        <el-select
+          :model-value="store.currentProjectId"
+          placeholder="全局当前项目（可不选）"
+          clearable
+          filterable
+          style="width: 260px"
+          :loading="store.projectsLoading"
+          @update:model-value="onProjectChange"
+        >
+          <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id">
+            <span>{{ p.name }}</span>
+            <span class="text-muted" style="float: right">{{ p.status }}</span>
+          </el-option>
+        </el-select>
+        <el-button size="small" @click="refreshAll">刷新</el-button>
+      </header>
+
+      <main class="nf-content">
+        <router-view />
+      </main>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import store from '../store'
+import { get } from '../api'
+
+const route = useRoute()
+const router = useRouter()
+
+const menus = [
+  { path: '/dashboard', title: '系统总览', icon: 'Odometer' },
+  { path: '/projects', title: '项目列表', icon: 'FolderOpened' },
+  { path: '/project-detail', title: '项目详情', icon: 'Document' },
+  { path: '/market', title: '市场研究', icon: 'TrendCharts' },
+  { path: '/topics', title: '题材选题', icon: 'Star' },
+  { path: '/bible', title: '故事圣经', icon: 'Reading' },
+  { path: '/characters', title: '人物', icon: 'User' },
+  { path: '/plot', title: '剧情', icon: 'Share' },
+  { path: '/chapters', title: '章节', icon: 'Files' },
+  { path: '/agents', title: 'Agent', icon: 'Cpu' },
+  { path: '/tasks', title: '任务中心', icon: 'Operation' },
+  { path: '/reviews', title: '质量审查', icon: 'Stamp' },
+  { path: '/originality', title: '原创性审查', icon: 'MagicStick' },
+  { path: '/compliance', title: '合规审查', icon: 'ShieldChecked' },
+  { path: '/publishing', title: '发布管理', icon: 'Promotion' },
+  { path: '/operations', title: '运营分析', icon: 'DataLine' },
+  { path: '/models', title: '模型管理', icon: 'Platform' },
+  { path: '/costs', title: '成本管理', icon: 'Money' },
+  { path: '/settings', title: '系统配置', icon: 'Setting' },
+  { path: '/logs', title: '日志中心', icon: 'Notebook' },
+]
+
+const activeMenu = computed(() => {
+  if (route.path.startsWith('/projects/')) return '/project-detail'
+  return route.path
+})
+
+const currentTitle = computed(() => {
+  if (route.path.startsWith('/projects/')) return '项目详情'
+  const m = menus.find((x) => x.path === route.path)
+  return m ? m.title : 'Novel Factory'
+})
+
+function onSelect(index: string) {
+  if (index === '/project-detail') {
+    if (!store.currentProjectId) {
+      ElMessage.warning('请先在顶栏选择一个项目')
+      return
+    }
+    router.push(`/projects/${store.currentProjectId}`)
+    return
+  }
+  router.push(index)
+}
+
+function onProjectChange(id: string) {
+  store.setCurrentProject(id || '')
+}
+
+const health = ref<any>(null)
+const healthText = computed(() => {
+  if (!health.value) return '后端状态未知'
+  const db = health.value.db?.ok ? '数据库正常' : '数据库异常'
+  const worker = health.value.worker?.running ? 'Worker 运行中' : 'Worker 未运行'
+  return `后端 ${health.value.status} · ${db} · ${worker}`
+})
+const healthCls = computed(() => (health.value?.status === 'ok' ? 'ok' : 'bad'))
+
+async function loadHealth() {
+  try {
+    health.value = await get('/api/health')
+  } catch (e) {
+    health.value = null
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([store.loadProjects(), loadHealth()])
+  router.go(0)
+}
+
+onMounted(() => {
+  store.loadProjects()
+  loadHealth()
+  setInterval(loadHealth, 30000)
+})
+</script>

@@ -1,0 +1,154 @@
+"""确定性检查（不依赖模型）：字数、重复段落/句子、人物状态矛盾、时间线冲突、原创性相似度、合规词表。"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .utils import (containment, count_cjk_words, duplicate_paragraphs, language_profile,
+                    repeated_sentences, shingles, split_paragraphs)
+
+# 仅作初筛的显式违规词表（命中后交由合规 Agent 复核，不自动判定）
+COMPLIANCE_TERMS = [
+    "制毒", "贩毒", "恐怖袭击", "爆炸物制作", "邪教仪式", "自杀教程",
+    "儿童色情", "未成年人性", "强奸", "拐卖儿童", "器官买卖教程",
+    "诈骗教程", "洗钱教程", "黑客攻击教程", "制造枪支",
+]
+
+
+def quality_heuristics(text: str, *, word_count_min: int = 2000) -> dict:
+    wc = count_cjk_words(text)
+    dup_paras = duplicate_paragraphs(text)
+    rep_sents = repeated_sentences(text)
+    profile = language_profile(text)
+    issues: list[dict] = []
+    if wc < word_count_min:
+        issues.append({"type": "内容完整性", "severity": "major",
+                       "evidence": f"全章仅 {wc} 字（要求不少于 {word_count_min} 字）",
+                       "location": "全章", "suggestion": "扩展场景细节与冲突推进，补足篇幅"})
+    for d in dup_paras[:5]:
+        issues.append({"type": "重复表达", "severity": "major",
+                       "evidence": d["evidence"], "location": f"第{d['duplicate_paragraph']}段（与第{d['first_paragraph']}段重复，相似度 {d['similarity']}）",
+                       "suggestion": "删除重复段落或改写为新的信息/冲突推进"})
+    for s in rep_sents[:5]:
+        issues.append({"type": "重复表达", "severity": "minor",
+                       "evidence": s["sentence"], "location": "全章",
+                       "suggestion": f"该句重复出现 {s['count']} 次，请改写或删除"})
+    paras = split_paragraphs(text)
+    long_paras = [i + 1 for i, p in enumerate(paras) if len(p) > 600]
+    if long_paras:
+        issues.append({"type": "章节结构", "severity": "minor",
+                       "evidence": f"第 {long_paras[:3]} 段单段超过 600 字", "location": "段落结构",
+                       "suggestion": "拆分为更易读的段落"})
+    if profile["dialogue_count"] == 0:
+        issues.append({"type": "人物表现", "severity": "minor", "evidence": "全章没有人物对话",
+                       "location": "全章", "suggestion": "增加符合人物身份的对话场景"})
+    return {"word_count": wc, "duplicate_paragraphs": dup_paras, "repeated_sentences": rep_sents,
+            "profile": profile, "issues": issues}
+
+
+def check_duplicate_opening(text: str, prev_text: str) -> list[dict]:
+    """与上一章开头/结尾过度雷同检测。"""
+    issues = []
+    cur_p = split_paragraphs(text)
+    prev_p = split_paragraphs(prev_text or "")
+    if cur_p and prev_p:
+        a = shingles(cur_p[0], 6)
+        b = shingles(prev_p[0], 6)
+        sim = containment(a, b)
+        if sim >= 0.5:
+            issues.append({"type": "重复表达", "severity": "major",
+                           "evidence": f"本章开头「{cur_p[0][:40]}」与上一章开头高度相似（{round(sim, 2)}）",
+                           "location": "第1段", "suggestion": "更换开头方式与切入场景"})
+    if len(cur_p) > 2 and len(prev_p) > 2:
+        a = shingles(cur_p[-1], 6)
+        b = shingles(prev_p[-1], 6)
+        sim = containment(a, b)
+        if sim >= 0.5:
+            issues.append({"type": "重复表达", "severity": "minor",
+                           "evidence": f"本章结尾「{cur_p[-1][:40]}」与上一章结尾高度相似（{round(sim, 2)}）",
+                           "location": "最后一段", "suggestion": "更换结尾钩子"})
+    return issues
+
+
+def detect_contradictions(text: str, ctx: dict) -> list[dict]:
+    """针对人物当前状态、世界观规则做确定性矛盾筛查。"""
+    issues: list[dict] = []
+    characters = {c["name"]: c for c in ctx.get("characters", [])}
+    # 1) 已死亡/昏迷/重伤/被囚禁的人物不应无解释地正常行动或说话
+    for name, c in characters.items():
+        state = f"{c.get('condition', '')} {c.get('state_summary', '')}"
+        quotes = re.findall(r"[“\"]([^”\"]{2,80})[”\"]", text)
+        speaks = any(name in q for q in quotes)
+        # 也检测 "名字说道/笑道/喊道" 等直接动作
+        acts = bool(re.search(rf"{re.escape(name)}[^。！？\n]{{0,12}}(说|道|笑|喊|问|答|站|走|跑|冲|抬手|点头|摇头)", text))
+        if re.search(r"死亡|已死|阵亡|身亡", state):
+            if speaks or acts:
+                ev = next((s for s in re.split(r"[。！？\n]+", text) if name in s), name)[:100]
+                issues.append({"type": "人物一致性", "severity": "critical",
+                               "evidence": ev, "location": f"涉及人物「{name}」的段落",
+                               "suggestion": f"{name} 当前状态为「{c.get('condition')}」，不应直接出场说话或行动；如为回忆/幻象需明确标注"})
+        elif re.search(r"昏迷|重伤|瘫痪|被囚|关押|失踪", state):
+            if acts and not re.search(r"醒|苏醒|挣脱|逃|被扶|搀|抬|背|抱|推着|轮椅", text):
+                ev = next((s for s in re.split(r"[。！？\n]+", text) if name in s), name)[:100]
+                issues.append({"type": "人物一致性", "severity": "major",
+                               "evidence": ev, "location": f"涉及人物「{name}」的段落",
+                               "suggestion": f"{name} 当前状态为「{c.get('condition')}」，出场行动需交代原因或过渡"})
+    # 2) 时间线冲突：文中出现与已记录时间锚点矛盾的绝对时间
+    timeline = ctx.get("facts", [])
+    anchors = []
+    for f in timeline:
+        m = re.search(r"第([一二三四五六七八九十百\d]+)天", f)
+        if m:
+            anchors.append(m.group(0))
+    if anchors:
+        latest = anchors[-1]
+        mentioned = set(re.findall(r"第([一二三四五六七八九十百\d]+)天", text))
+        if mentioned and latest not in mentioned:
+            # 仅当明确写“第X天”且与最新锚点不一致时提示
+            for mm in mentioned:
+                issues.append({"type": "时间线矛盾", "severity": "major",
+                               "evidence": f"正文写「第{mm}天」，而前文时间线已推进到「{latest}」",
+                               "location": "正文时间描述", "suggestion": "核对时间线，统一为最新时间锚点或补充倒叙说明"})
+    return issues
+
+
+def compliance_prefilter(text: str) -> list[dict]:
+    hits = []
+    for term in COMPLIANCE_TERMS:
+        idx = text.find(term)
+        if idx >= 0:
+            start = max(0, idx - 20)
+            hits.append({"category": "平台内容要求", "severity": "major",
+                         "evidence": text[start:idx + len(term) + 20], "reason": f"命中高风险词「{term}」",
+                         "suggestion": "请人工复核该情节是否属于违规内容描写，必要时删除或改写"})
+    return hits
+
+
+def originality_similarity(text: str, compare_docs: list[dict]) -> dict:
+    """与历史章节/其他项目章节计算 8-gram 片段重合度。"""
+    sh = shingles(text, 8)
+    results = []
+    for d in compare_docs:
+        other = shingles(d.get("content", ""), 8)
+        c = containment(sh, other)
+        j = containment(other, sh)
+        results.append({"chapter_id": d.get("chapter_id"), "project_id": d.get("project_id"),
+                        "chapter_number": d.get("chapter_number"), "title": d.get("title", ""),
+                        "overlap": round(c, 3), "contained_in_other": round(j, 3),
+                        "score": round(max(c, j), 3)})
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return {"compared": len(compare_docs), "top": results[:5],
+            "max_score": results[0]["score"] if results else 0.0}
+
+
+def merge_issues(*lists: list[dict]) -> list[dict]:
+    out = []
+    seen = set()
+    for lst in lists:
+        for it in lst or []:
+            key = (it.get("type"), str(it.get("evidence"))[:40], it.get("location"))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(it)
+    return out

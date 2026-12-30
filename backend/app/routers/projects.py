@@ -1,0 +1,251 @@
+"""小说项目：独立管理、策划、章节生产入口、项目概况。"""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from ..context import build_chapter_context
+from ..db import Database
+from ..deps import get_db, ok
+from ..production import enqueue_task
+from ..utils import new_id, now, page_args, paged, serialize
+
+router = APIRouter(prefix="/projects", tags=["projects"])
+
+ACTIVE_TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]
+
+
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    genre: str = ""
+    description: str = ""
+    target_audience: str = ""
+    style_guide: str = ""
+    total_outline: str = ""
+    target_chapters: int = 200
+    cost_limit: float = 0.0
+    model_overrides: dict = {}
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = None
+    genre: str | None = None
+    description: str | None = None
+    target_audience: str | None = None
+    style_guide: str | None = None
+    total_outline: str | None = None
+    core_positioning: str | None = None
+    core_conflict: str | None = None
+    opening_hook: str | None = None
+    target_chapters: int | None = None
+    cost_limit: float | None = None
+    model_overrides: dict | None = None
+    status: str | None = None
+
+
+class ProduceRequest(BaseModel):
+    chapter_number: int | None = None
+    count: int = 1
+    priority: int = 5
+
+
+@router.get("")
+async def list_projects(page: int = 1, page_size: int = 12, search: str = "", status: str = "", genre: str = "",
+                        db: Database = Depends(get_db)):
+    q: dict = {}
+    if search:
+        q["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"description": {"$regex": search, "$options": "i"}}]
+    if status:
+        q["status"] = status
+    if genre:
+        q["genre"] = genre
+    total = await db.col("projects").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for p in db.col("projects").find(q).sort("updated_at", -1).skip(skip).limit(limit):
+        ch_count = await db.col("chapters").count_documents({"project_id": p["_id"]})
+        archived = await db.col("chapters").count_documents({"project_id": p["_id"], "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}})
+        active_tasks = await db.col("agent_tasks").count_documents({"project_id": p["_id"], "status": {"$in": ACTIVE_TASK_STATES}})
+        cost_agg = await db.col("model_usage").aggregate([
+            {"$match": {"project_id": p["_id"], "success": True}}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+        item = serialize(p)
+        item["stats"] = {"chapters": ch_count, "archived_chapters": archived, "active_tasks": active_tasks,
+                         "cost": round(cost_agg[0]["cost"], 6) if cost_agg else 0.0}
+        items.append(item)
+    return ok(paged(items, total, page, page_size))
+
+
+@router.post("")
+async def create_project(payload: ProjectCreate, db: Database = Depends(get_db)):
+    if await db.col("projects").find_one({"name": payload.name}):
+        raise HTTPException(status_code=409, detail="已存在同名小说项目")
+    doc = {"_id": new_id("proj_"), **payload.model_dump(), "status": "draft", "created_at": now(), "updated_at": now()}
+    await db.col("projects").insert_one(doc)
+    await db.log("project", f"创建小说项目《{payload.name}》", project_id=doc["_id"])
+    return ok(serialize(doc), "项目已创建")
+
+
+@router.get("/{project_id}")
+async def get_project(project_id: str, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return ok(serialize(p))
+
+
+@router.put("/{project_id}")
+async def update_project(project_id: str, payload: ProjectUpdate, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "name" in updates and updates["name"] != p["name"]:
+        if await db.col("projects").find_one({"name": updates["name"], "_id": {"$ne": project_id}}):
+            raise HTTPException(status_code=409, detail="已存在同名小说项目")
+    if updates:
+        updates["updated_at"] = now()
+        await db.col("projects").update_one({"_id": project_id}, {"$set": updates})
+    return ok(serialize(await db.col("projects").find_one({"_id": project_id})), "项目已更新")
+
+
+@router.delete("/{project_id}")
+async def delete_project(project_id: str, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if await db.col("chapters").count_documents({"project_id": project_id}) > 0:
+        raise HTTPException(status_code=409, detail="项目已有章节，禁止删除；请将状态改为“已归档”")
+    if await db.col("agent_tasks").count_documents({"project_id": project_id, "status": {"$in": ACTIVE_TASK_STATES}}) > 0:
+        raise HTTPException(status_code=409, detail="项目存在进行中的任务，不能删除")
+    await db.col("projects").delete_one({"_id": project_id})
+    await db.log("project", f"删除空项目《{p.get('name')}》", level="WARNING", project_id=project_id)
+    return ok(None, "项目已删除")
+
+
+@router.get("/{project_id}/overview")
+async def project_overview(project_id: str, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    ch_status: dict[str, int] = {}
+    async for row in db.col("chapters").aggregate([{"$match": {"project_id": project_id}},
+                                                    {"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+        ch_status[row["_id"]] = row["n"]
+    words_agg = await db.col("chapters").aggregate([
+        {"$match": {"project_id": project_id, "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}}},
+        {"$group": {"_id": None, "words": {"$sum": "$word_count"}}}]).to_list(1)
+    task_status: dict[str, int] = {}
+    async for row in db.col("agent_tasks").aggregate([{"$match": {"project_id": project_id}},
+                                                       {"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+        task_status[row["_id"]] = row["n"]
+    cost_agg = await db.col("model_usage").aggregate([
+        {"$match": {"project_id": project_id, "success": True}},
+        {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
+    recent_chapters = [serialize(c) async for c in db.col("chapters").find(
+        {"project_id": project_id}, {"content": 0}).sort("chapter_number", -1).limit(5)]
+    recent_tasks = [serialize(t) async for t in db.col("agent_tasks").find(
+        {"project_id": project_id}, {"checkpoint": 0}).sort("created_at", -1).limit(6)]
+    quality = await db.col("reviews").aggregate([
+        {"$match": {"project_id": project_id}},
+        {"$group": {"_id": None, "avg": {"$avg": "$total"}, "count": {"$sum": 1}}}]).to_list(1)
+    return ok({
+        "project": serialize(p),
+        "chapter_status": ch_status,
+        "chapter_count": sum(ch_status.values()),
+        "total_words": (words_agg[0]["words"] if words_agg else 0),
+        "task_status": task_status,
+        "cost": {"cost": round(cost_agg[0]["cost"], 6) if cost_agg else 0.0,
+                 "tokens": cost_agg[0]["tokens"] if cost_agg else 0, "calls": cost_agg[0]["calls"] if cost_agg else 0},
+        "recent_chapters": recent_chapters,
+        "recent_tasks": recent_tasks,
+        "quality": {"avg_score": round(quality[0]["avg"], 1) if quality else None,
+                    "review_count": quality[0]["count"] if quality else 0},
+        "counts": {
+            "characters": await db.col("characters").count_documents({"project_id": project_id}),
+            "foreshadows_open": await db.col("foreshadows").count_documents({"project_id": project_id, "status": {"$ne": "resolved"}}),
+            "memories": await db.col("story_memories").count_documents({"project_id": project_id}),
+            "reviews": await db.col("reviews").count_documents({"project_id": project_id}),
+            "pending_publish": await db.col("publishing_records").count_documents({"project_id": project_id, "status": "PUBLISH_PENDING"}),
+            "quarantined": await db.col("chapters").count_documents({"project_id": project_id, "status": "QUARANTINED"}),
+        },
+    })
+
+
+@router.post("/{project_id}/auto-plan")
+async def auto_plan(project_id: str, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    existing = await db.col("agent_tasks").find_one({
+        "project_id": project_id, "task_type": "plan_novel", "idempotency_key": "plan_novel",
+        "status": {"$in": ACTIVE_TASK_STATES}})
+    if existing:
+        return ok({"task": serialize(existing), "deduplicated": True}, "策划任务已在队列中")
+    task, _ = await enqueue_task(db, project_id, "plan_novel", {}, priority=8, idempotency_key="plan_novel")
+    return ok({"task": serialize(task), "deduplicated": False}, "策划任务已创建")
+
+
+@router.post("/{project_id}/produce")
+async def produce(project_id: str, payload: ProduceRequest, db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if payload.count < 1 or payload.count > 20:
+        raise HTTPException(status_code=400, detail="count 取值应在 1-20 之间")
+    numbers: list[int] = []
+    if payload.chapter_number is not None:
+        numbers = [int(payload.chapter_number)]
+    else:
+        last = await db.col("chapters").find_one({"project_id": project_id, "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}},
+                                                sort=[("chapter_number", -1)])
+        start = int((last or {}).get("chapter_number", 0)) + 1
+        planned_max = await db.col("chapter_plans").find_one({"project_id": project_id}, sort=[("chapter_number", -1)])
+        start = min(start, int((planned_max or {}).get("chapter_number", start)))
+        # 跳过已有进行中任务
+        busy = {int(t["payload"].get("chapter_number", 0)) async for t in db.col("agent_tasks").find({
+            "project_id": project_id, "task_type": "write_chapter", "status": {"$in": ACTIVE_TASK_STATES}})}
+        n = start
+        while len(numbers) < payload.count:
+            if n not in busy:
+                numbers.append(n)
+            n += 1
+    tasks, dedup = [], 0
+    for n in numbers:
+        if n < 1:
+            raise HTTPException(status_code=400, detail="章节编号必须从 1 开始")
+        key = f"write:{n}"
+        existing = await db.col("agent_tasks").find_one({
+            "project_id": project_id, "idempotency_key": key,
+            "status": {"$in": ACTIVE_TASK_STATES + ["PUBLISHED"]}})
+        if existing:
+            tasks.append(serialize(existing))
+            dedup += 1
+            continue
+        failed = await db.col("agent_tasks").find_one({"project_id": project_id, "idempotency_key": key, "status": "FAILED"})
+        if failed:
+            key = f"write:{n}:retry:{new_id()[:6]}"
+        task, created = await enqueue_task(db, project_id, "write_chapter", {"chapter_number": n},
+                                           priority=payload.priority, idempotency_key=key)
+        tasks.append(serialize(task))
+        if not created:
+            dedup += 1
+    return ok({"tasks": tasks, "deduplicated": dedup, "chapter_numbers": numbers}, "章节生产任务已提交")
+
+
+@router.get("/{project_id}/context-preview")
+async def context_preview(project_id: str, chapter_number: int = Query(1, ge=1), db: Database = Depends(get_db)):
+    p = await db.col("projects").find_one({"_id": project_id})
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    ctx = await build_chapter_context(db, project_id, chapter_number)
+    return ok(serialize(ctx))
+
+
+@router.get("/{project_id}/export")
+async def export_project_data(project_id: str, db: Database = Depends(get_db)):
+    from ..export import export_project
+    try:
+        res = await export_project(db, project_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return ok(res, "导出完成")

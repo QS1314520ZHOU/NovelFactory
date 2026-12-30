@@ -1,0 +1,218 @@
+"""章节管理、版本对比、审稿记录、原创性检查、合规审查。"""
+from __future__ import annotations
+
+import difflib
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from ..db import Database
+from ..deps import get_db, ok
+from ..utils import now, page_args, paged, serialize, split_paragraphs
+
+router = APIRouter(tags=["chapters"])
+
+
+# ---------------- 章节 ----------------
+@router.get("/chapters")
+async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = "", status: str = "",
+                        search: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if status:
+        q["status"] = status
+    if search:
+        q["$or"] = [{"title": {"$regex": search, "$options": "i"}}, {"summary": {"$regex": search, "$options": "i"}}]
+    total = await db.col("chapters").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for c in db.col("chapters").find(q, {"content": 0}).sort([("project_id", 1), ("chapter_number", 1)]).skip(skip).limit(limit):
+        item = serialize(c)
+        item["has_content"] = True
+        items.append(item)
+    data = paged(items, total, page, page_size)
+    data["facets"] = {"statuses": ["RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "FAILED", "QUARANTINED"]}
+    return ok(data)
+
+
+@router.get("/chapters/{chapter_id}")
+async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
+    c = await db.col("chapters").find_one({"_id": chapter_id})
+    if not c:
+        raise HTTPException(status_code=404, detail="章节不存在")
+    data = serialize(c)
+    data["reviews"] = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    data["originality_checks"] = [serialize(r) async for r in db.col("originality_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    data["compliance_checks"] = [serialize(r) async for r in db.col("compliance_checks").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    data["versions"] = [serialize(v) async for v in db.col("chapter_versions").find(
+        {"chapter_id": chapter_id}, {"content": 0}).sort("version_number", 1)]
+    return ok(data)
+
+
+@router.get("/chapters/{chapter_id}/versions")
+async def list_versions(chapter_id: str, db: Database = Depends(get_db)):
+    if not await db.col("chapters").find_one({"_id": chapter_id}):
+        raise HTTPException(status_code=404, detail="章节不存在")
+    items = [serialize(v) async for v in db.col("chapter_versions").find({"chapter_id": chapter_id}, {"content": 0}).sort("version_number", 1)]
+    return ok({"items": items, "total": len(items)})
+
+
+@router.get("/chapter-versions/{version_id}")
+async def get_version(version_id: str, db: Database = Depends(get_db)):
+    v = await db.col("chapter_versions").find_one({"_id": version_id})
+    if not v:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    return ok(serialize(v))
+
+
+@router.get("/chapters/{chapter_id}/versions/compare")
+async def compare_versions(chapter_id: str, from_version: int, to_version: int, db: Database = Depends(get_db)):
+    a = await db.col("chapter_versions").find_one({"chapter_id": chapter_id, "version_number": from_version})
+    b = await db.col("chapter_versions").find_one({"chapter_id": chapter_id, "version_number": to_version})
+    if not a or not b:
+        raise HTTPException(status_code=404, detail="指定的版本不存在")
+    pa, pb = split_paragraphs(a.get("content", "")), split_paragraphs(b.get("content", ""))
+    sm = difflib.SequenceMatcher(None, pa, pb)
+    diff = []
+    stats = {"added": 0, "removed": 0, "changed": 0, "unchanged": 0}
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            stats["unchanged"] += i2 - i1
+            diff.append({"type": "equal", "old": pa[i1:i2], "new": pb[j1:j2]})
+        elif tag == "delete":
+            stats["removed"] += i2 - i1
+            diff.append({"type": "removed", "old": pa[i1:i2], "new": []})
+        elif tag == "insert":
+            stats["added"] += j2 - j1
+            diff.append({"type": "added", "old": [], "new": pb[j1:j2]})
+        else:
+            stats["changed"] += max(i2 - i1, j2 - j1)
+            diff.append({"type": "changed", "old": pa[i1:i2], "new": pb[j1:j2]})
+    return ok({
+        "from": {"version_number": a["version_number"], "title": a.get("title"), "source": a.get("source"),
+                 "word_count": a.get("word_count"), "created_at": a.get("created_at"), "content": a.get("content", "")},
+        "to": {"version_number": b["version_number"], "title": b.get("title"), "source": b.get("source"),
+               "word_count": b.get("word_count"), "created_at": b.get("created_at"), "content": b.get("content", "")},
+        "stats": stats, "diff": diff,
+    })
+
+
+@router.get("/chapters/{chapter_id}/reviews")
+async def chapter_reviews(chapter_id: str, db: Database = Depends(get_db)):
+    items = [serialize(r) async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
+    return ok({"items": items, "total": len(items)})
+
+
+# ---------------- 质量审查 ----------------
+@router.get("/reviews")
+async def list_reviews(page: int = 1, page_size: int = 12, project_id: str = "", chapter_id: str = "",
+                       passed: str = "", severity: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if chapter_id:
+        q["chapter_id"] = chapter_id
+    if passed in ("true", "false"):
+        q["passed"] = passed == "true"
+    if severity:
+        q["issues.severity"] = severity
+    total = await db.col("reviews").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for r in db.col("reviews").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(r)
+        item["issue_counts"] = {"critical": sum(1 for i in r.get("issues", []) if i.get("severity") == "critical"),
+                                "major": sum(1 for i in r.get("issues", []) if i.get("severity") == "major"),
+                                "minor": sum(1 for i in r.get("issues", []) if i.get("severity") == "minor")}
+        ch = await db.col("chapters").find_one({"_id": r.get("chapter_id")}, {"title": 1, "chapter_number": 1})
+        item["chapter_title"] = (ch or {}).get("title", "")
+        items.append(item)
+    return ok(paged(items, total, page, page_size))
+
+
+@router.get("/reviews/{review_id}")
+async def get_review(review_id: str, db: Database = Depends(get_db)):
+    r = await db.col("reviews").find_one({"_id": review_id})
+    if not r:
+        raise HTTPException(status_code=404, detail="审稿记录不存在")
+    return ok(serialize(r))
+
+
+# ---------------- 原创性检查 ----------------
+@router.get("/originality-checks")
+async def list_originality(page: int = 1, page_size: int = 12, project_id: str = "", chapter_id: str = "",
+                           passed: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if chapter_id:
+        q["chapter_id"] = chapter_id
+    if passed in ("true", "false"):
+        q["passed"] = passed == "true"
+    total = await db.col("originality_checks").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for r in db.col("originality_checks").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(r)
+        ch = await db.col("chapters").find_one({"_id": r.get("chapter_id")}, {"title": 1, "chapter_number": 1})
+        item["chapter_title"] = (ch or {}).get("title", "")
+        items.append(item)
+    return ok(paged(items, total, page, page_size))
+
+
+@router.get("/originality-checks/{check_id}")
+async def get_originality(check_id: str, db: Database = Depends(get_db)):
+    r = await db.col("originality_checks").find_one({"_id": check_id})
+    if not r:
+        raise HTTPException(status_code=404, detail="原创性检查记录不存在")
+    return ok(serialize(r))
+
+
+# ---------------- 合规审查 ----------------
+class ResolveIn(BaseModel):
+    resolution: str
+    action: str = "confirm_quarantine"     # confirm_quarantine | release_requires_rewrite | note
+
+
+@router.get("/compliance-checks")
+async def list_compliance(page: int = 1, page_size: int = 12, project_id: str = "", chapter_id: str = "",
+                          passed: str = "", db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if chapter_id:
+        q["chapter_id"] = chapter_id
+    if passed in ("true", "false"):
+        q["passed"] = passed == "true"
+    total = await db.col("compliance_checks").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for r in db.col("compliance_checks").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(r)
+        ch = await db.col("chapters").find_one({"_id": r.get("chapter_id")}, {"title": 1, "chapter_number": 1, "status": 1})
+        item["chapter_title"] = (ch or {}).get("title", "")
+        item["chapter_status"] = (ch or {}).get("status", "")
+        items.append(item)
+    return ok(paged(items, total, page, page_size))
+
+
+@router.get("/compliance-checks/{check_id}")
+async def get_compliance(check_id: str, db: Database = Depends(get_db)):
+    r = await db.col("compliance_checks").find_one({"_id": check_id})
+    if not r:
+        raise HTTPException(status_code=404, detail="合规检查记录不存在")
+    return ok(serialize(r))
+
+
+@router.post("/compliance-checks/{check_id}/resolve")
+async def resolve_compliance(check_id: str, payload: ResolveIn, db: Database = Depends(get_db)):
+    r = await db.col("compliance_checks").find_one({"_id": check_id})
+    if not r:
+        raise HTTPException(status_code=404, detail="合规检查记录不存在")
+    await db.col("compliance_checks").update_one({"_id": check_id}, {"$set": {
+        "resolution": {"note": payload.resolution, "action": payload.action, "resolved_at": now()},
+        "updated_at": now()}})
+    await db.log("compliance", f"记录合规问题处理结果：{payload.action} - {payload.resolution[:80]}",
+                 project_id=r.get("project_id"), check_id=check_id)
+    return ok(serialize(await db.col("compliance_checks").find_one({"_id": check_id})), "处理结果已记录")

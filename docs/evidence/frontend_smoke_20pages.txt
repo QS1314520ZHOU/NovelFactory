@@ -1,0 +1,25 @@
+﻿HOME title: 系统总览 · Novel Factory
+HOME has sidebar: True
+/dashboard         -> OK         系统总览
+/projects          -> OK         项目列表
+/projects/proj_28377dcbe72e41ddb021350c89a24e20 -> OK         项目详情 · 真实模型端到端验证-20261230-024024
+/market            -> OK         市场研究
+/topics            -> OK         题材选题
+/bible             -> OK         故事圣经
+/characters        -> OK         人物
+/plot              -> OK         剧情
+/chapters          -> OK         章节
+/agents            -> OK         Agent
+/tasks             -> OK         任务中心
+/reviews           -> OK         质量审查
+/originality       -> OK         原创性审查
+/compliance        -> OK         合规审查
+/publishing        -> OK         发布管理
+/operations        -> OK         运营分析
+/models            -> OK         模型管理
+/costs             -> OK         成本管理
+/settings          -> OK         系统配置
+/logs              -> OK         日志中心
+
+=== total console/page errors: 0
+=== failed/4xx requests: 0

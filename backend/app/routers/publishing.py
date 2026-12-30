@@ -1,0 +1,160 @@
+"""模块G 发布管理：发布包生成、发布前检查、待发布队列、人工发布结果回填。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from ..db import Database
+from ..deps import get_db, ok
+from ..publishing import (NO_AUTO_PUBLISH_NOTE, deny_auto_publish, mark_publish_failed, mark_published,
+                          prepare_publish_job, zip_package)
+from ..utils import page_args, paged, serialize
+
+router = APIRouter(prefix="/publishing", tags=["publishing"])
+
+
+class PrepareIn(BaseModel):
+    project_id: str
+    chapter_ids: list[str] | None = None
+
+
+class MarkPublishedIn(BaseModel):
+    published_at: str | None = None
+    result: str | None = None
+    url: str | None = None
+
+
+class MarkFailedIn(BaseModel):
+    failure_reason: str
+
+
+@router.post("/prepare")
+async def prepare(payload: PrepareIn, db: Database = Depends(get_db)):
+    try:
+        job = await prepare_publish_job(db, payload.project_id, payload.chapter_ids)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(job), "发布包已生成，记录保持待发布状态（需人工在官方作者后台发布）")
+
+
+@router.get("/jobs")
+async def list_jobs(page: int = 1, page_size: int = 10, project_id: str = "", status: str = "",
+                    db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if status:
+        q["status"] = status
+    total = await db.col("publishing_jobs").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for j in db.col("publishing_jobs").find(q).sort("created_at", -1).skip(skip).limit(limit):
+        item = serialize(j)
+        p = await db.col("projects").find_one({"_id": j.get("project_id")}, {"name": 1})
+        item["project_name"] = (p or {}).get("name", "")
+        item["chapter_count"] = len(j.get("chapter_ids") or [])
+        items.append(item)
+    return ok(paged(items, total, page, page_size))
+
+
+@router.get("/jobs/{job_id}")
+async def get_job(job_id: str, db: Database = Depends(get_db)):
+    j = await db.col("publishing_jobs").find_one({"_id": job_id})
+    if not j:
+        raise HTTPException(status_code=404, detail="发布任务不存在")
+    data = serialize(j)
+    data["records"] = [serialize(r) async for r in db.col("publishing_records").find({"job_id": job_id}).sort("chapter_number", 1)]
+    return ok(data)
+
+
+@router.get("/jobs/{job_id}/package")
+async def get_package(job_id: str, db: Database = Depends(get_db)):
+    j = await db.col("publishing_jobs").find_one({"_id": job_id})
+    if not j:
+        raise HTTPException(status_code=404, detail="发布任务不存在")
+    pkg = Path(j.get("package_path") or "")
+    if not j.get("package_path") or not pkg.exists():
+        raise HTTPException(status_code=404, detail="该任务尚未生成发布包")
+    files = []
+    for f in sorted(pkg.rglob("*")):
+        if f.is_file() and f.suffix in (".md", ".json", ".txt"):
+            rel = str(f.relative_to(pkg)).replace("\\", "/")
+            files.append({"path": rel, "size": f.stat().st_size})
+    info = (pkg / "publish_info.md").read_text(encoding="utf-8") if (pkg / "publish_info.md").exists() else ""
+    manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8")) if (pkg / "manifest.json").exists() else {}
+    return ok({"files": files, "publish_info": info, "manifest": manifest,
+               "meta": j.get("meta") or {}, "checks": j.get("checks") or {}, "note": NO_AUTO_PUBLISH_NOTE})
+
+
+@router.get("/jobs/{job_id}/download")
+async def download_package(job_id: str, db: Database = Depends(get_db)):
+    j = await db.col("publishing_jobs").find_one({"_id": job_id})
+    if not j:
+        raise HTTPException(status_code=404, detail="发布任务不存在")
+    try:
+        zip_path = zip_package(j)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return FileResponse(str(zip_path), filename=zip_path.name, media_type="application/zip")
+
+
+@router.get("/records")
+async def list_records(page: int = 1, page_size: int = 15, project_id: str = "", status: str = "",
+                       db: Database = Depends(get_db)):
+    q: dict = {}
+    if project_id:
+        q["project_id"] = project_id
+    if status:
+        q["status"] = status
+    total = await db.col("publishing_records").count_documents(q)
+    skip, limit = page_args(page, page_size)
+    items = []
+    async for r in db.col("publishing_records").find(q).sort([("created_at", -1), ("chapter_number", 1)]).skip(skip).limit(limit):
+        item = serialize(r)
+        p = await db.col("projects").find_one({"_id": r.get("project_id")}, {"name": 1})
+        item["project_name"] = (p or {}).get("name", "")
+        items.append(item)
+    data = paged(items, total, page, page_size)
+    data["status_counts"] = {}
+    async for row in db.col("publishing_records").aggregate([{"$match": q}, {"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+        data["status_counts"][row["_id"]] = row["n"]
+    return ok(data)
+
+
+@router.get("/records/{record_id}")
+async def get_record(record_id: str, db: Database = Depends(get_db)):
+    r = await db.col("publishing_records").find_one({"_id": record_id})
+    if not r:
+        raise HTTPException(status_code=404, detail="发布记录不存在")
+    return ok(serialize(r))
+
+
+@router.post("/records/{record_id}/mark-published")
+async def mark_record_published(record_id: str, payload: MarkPublishedIn, db: Database = Depends(get_db)):
+    try:
+        r = await mark_published(db, record_id, payload.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(r), "已回填发布结果")
+
+
+@router.post("/records/{record_id}/mark-failed")
+async def mark_record_failed(record_id: str, payload: MarkFailedIn, db: Database = Depends(get_db)):
+    try:
+        r = await mark_publish_failed(db, record_id, payload.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return ok(serialize(r), "已记录发布失败原因")
+
+
+@router.post("/records/{record_id}/attempt-auto")
+async def attempt_auto_publish(record_id: str, db: Database = Depends(get_db)):
+    rec = await db.col("publishing_records").find_one({"_id": record_id})
+    if not rec:
+        raise HTTPException(status_code=404, detail="发布记录不存在")
+    await deny_auto_publish(db, rec)
+    raise HTTPException(status_code=409, detail=NO_AUTO_PUBLISH_NOTE)

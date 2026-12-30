@@ -1,0 +1,115 @@
+import axios, { type AxiosRequestConfig } from 'axios'
+import { ElMessage } from 'element-plus'
+
+/** 统一响应包装：成功 {"success":true,"message":"ok","data":...}；失败为 FastAPI 标准 {"detail": ...} */
+export interface ApiError {
+  status: number
+  detail: string
+}
+
+const instance = axios.create({
+  baseURL: '',
+  timeout: 120000,
+})
+
+function formatDetail(detail: any): string {
+  if (detail == null) return ''
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail
+      .map((i: any) => {
+        const loc = Array.isArray(i?.loc) ? i.loc.join('.') : ''
+        return loc ? `${loc}: ${i?.msg ?? ''}` : (i?.msg ?? JSON.stringify(i))
+      })
+      .join('；')
+  }
+  if (typeof detail === 'object') return detail.message || JSON.stringify(detail)
+  return String(detail)
+}
+
+/**
+ * 兼容归一化：后端 utils.serialize() 会把文档的 `_id` 转成 `id`。
+ * 这里在返回前为含有字符串 `id` 且没有 `_id` 的对象补一个 `_id` 别名，
+ * 使前端可以统一使用 `._id` 访问主键。
+ */
+function aliasId(data: any, depth = 0): any {
+  if (!data || typeof data !== 'object' || depth > 8) return data
+  if (Array.isArray(data)) {
+    for (const item of data) aliasId(item, depth + 1)
+    return data
+  }
+  if (typeof data.id === 'string' && data._id === undefined) {
+    data._id = data.id
+  }
+  for (const k of Object.keys(data)) {
+    if (k === 'id' || k === '_id') continue
+    aliasId(data[k], depth + 1)
+  }
+  return data
+}
+
+instance.interceptors.response.use(
+  (res) => {
+    // 下载 blob 时直接返回原始数据
+    if ((res.config as any).responseType === 'blob') return res.data
+    return aliasId(res.data?.data)
+  },
+  (err) => {
+    const resp = err?.response
+    const data = resp?.data
+    let msg = ''
+    if (data && typeof data !== 'string' && !(data instanceof Blob)) {
+      msg = formatDetail(data.detail) || data.message || ''
+    } else if (data instanceof Blob) {
+      // blob 错误体：尝试读取 JSON 文本
+      msg = ''
+    }
+    if (!msg) {
+      if (err?.code === 'ECONNABORTED') msg = '请求超时，请稍后重试'
+      else if (!resp) msg = '无法连接服务器，请确认后端已启动'
+      else msg = `请求失败（HTTP ${resp.status}）`
+    }
+    ElMessage.error(msg)
+    return Promise.reject(err)
+  },
+)
+
+export function get<T = any>(url: string, params?: Record<string, any>, config?: AxiosRequestConfig): Promise<T> {
+  return instance.get(url, { params, ...config }) as Promise<T>
+}
+
+export function post<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<T> {
+  return instance.post(url, data, config) as Promise<T>
+}
+
+export function put<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<T> {
+  return instance.put(url, data, config) as Promise<T>
+}
+
+export function del<T = any>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  return instance.delete(url, config) as Promise<T>
+}
+
+/** 文件下载（blob），成功返回是否触发浏览器下载 */
+export async function downloadBlob(
+  url: string,
+  params?: Record<string, any>,
+  filename?: string,
+): Promise<boolean> {
+  try {
+    const data: Blob = await instance.get(url, { params, responseType: 'blob' })
+    const objectUrl = URL.createObjectURL(data)
+    const a = document.createElement('a')
+    a.href = objectUrl
+    a.download = filename || url.split('/').pop() || 'download'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(objectUrl)
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+export default instance

@@ -1,0 +1,187 @@
+# Novel Factory · AI 小说生产工厂
+
+面向番茄小说平台的本地可部署 AI 小说生产系统：多项目隔离、多模型接入与主备切换、14 个专业 Agent 协作、10 维验收保障、20 个中文前端页面。后端 Python 3.12 + FastAPI + MongoDB，前端 Vue 3 + TypeScript + Vite + Element Plus + ECharts。
+
+> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（29 个集合、73 个索引），不影响机器上其它已有数据库。
+
+---
+
+## 1. 快速开始（Windows）
+
+### 一键启动 / 停止
+
+```bat
+scripts\start.bat     :: 检查 MongoDB -> 启动后端(8010) -> 等待健康检查 -> 启动前端(5173)
+scripts\stop.bat      :: 停止前端与后端（按 data\*.pid 精确停止，并清理残留子进程）
+```
+
+PowerShell 等价：`powershell -ExecutionPolicy Bypass -File scripts\start.ps1` / `stop.ps1`。
+
+启动后访问：
+
+| 入口 | 地址 |
+| --- | --- |
+| 前端界面（Vite 开发服务，`/api` 代理到 8010） | http://127.0.0.1:5173/ |
+| 前端构建产物（由后端静态托管） | http://127.0.0.1:8010/ |
+| 后端 API 文档（Swagger） | http://127.0.0.1:8010/docs |
+| 健康检查 | http://127.0.0.1:8010/api/health |
+
+运行日志位于 `data/logs/`（`backend.out.log`、`backend.err.log`、`frontend.out.log`、`frontend.err.log`）。
+PID 文件：`data/backend.pid`、`data/frontend.pid`。
+
+### 首次配置模型
+
+1. 打开「模型管理」页面新增模型：`base_url`（OpenAI 兼容或 Anthropic 原生）、`model_name`、API Key（提交后以 Fernet 加密存储，任何接口/日志/备份都不会明文返回）；
+2. 在「模型管理 → 任务模型分配」为 15 类任务指定默认模型，或直接“设为默认”主模型；
+3. 点击「能力探测」实测连通性 / JSON 模式 / 工具调用 / 流式输出 / 延迟；点击「健康检查」确认可用。
+
+本机交付环境已配置并探测通过两个真实模型（小米 MiMo Flash 主模型 / Pro 备用模型）。真实模型实测已完成探测、自动策划、第 1 章草稿与三路审查；返工阶段因 MiMo 长输出截断未完成到归档（已如实记录，详见 `docs/06-真实模型端到端验证报告.md`）。
+
+### 手动启动（与脚本等价）
+
+```powershell
+# 后端
+cd D:\NovelFactory\backend
+C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8010
+
+# 前端（PowerShell 若拦截 npm，使用 cmd /c）
+cd D:\NovelFactory\frontend
+cmd /c "npm install"
+cmd /c "npm run dev -- --host 127.0.0.1 --port 5173"
+cmd /c "npm run build"        # 生成 dist/，后端会自动托管
+```
+
+### 依赖安装
+
+```powershell
+C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pip install -r backend\requirements.txt
+```
+
+`backend/requirements.txt`：fastapi 0.168.1、uvicorn 0.57.0、pydantic 2.14.4、pymongo 4.20.2、httpx 0.29.0、cryptography 50.0.2、pytest 9.2.0、anyio 4.16.0。
+
+---
+
+## 2. 核心能力
+
+- **14 个 Agent**：项目总控、市场研究、选题策划、总编、世界观设计、人物设计、剧情规划、主笔、质量审查、原创性审查、合规审查、记忆管理、发布管理、运营分析（`app/config.py: AGENT_ROLES`）。
+- **选题**：每轮 10 个原创候选，量化评分排序，前 3 名进入策划，可人工勾选/采用并绑定项目。
+- **章节生产状态机**：`start → context → scene_plan → draft → review ↔ revising → memory → archive → publish_prep → done`，每个阶段持久化 checkpoint；任务状态 `PENDING/RUNNING/REVIEWING/REVISING/APPROVED/ARCHIVED/PUBLISH_PENDING/PUBLISHED/FAILED/QUARANTINED`，每次状态流转写入 `task_logs`。
+- **质量审查**：6 维度（满分 100），85 分通过；合并 LLM 审稿意见与确定性检查（字数、重复段落/句子、开头结尾雷同、人物状态矛盾、时间线锚点）；存在 critical/major 问题时返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。
+- **原创性审查**：章节内重复段落/句子、章节间 n-gram 相似度、跨项目相似度检测，超阈值即返工。
+- **合规审查一票否决**：确定性违规词初筛 + LLM 审查；不通过立即 `QUARANTINED` 隔离、不返工、不进入发布队列，需人工处理并留痕。
+- **记忆一致性**：每章提取摘要、事实、人物状态变化、时间线、伏笔变化写入 `story_memories`；人物 `current_state`/`version` 按章更新（同章多次变化只递增一次版本）；下一章上下文强制注入人物位置/状态/时间线/未回收伏笔，保证前后一致。
+- **可靠性与成本**：任务租约 + 心跳续租、超时回收、原子领取、幂等键防重复章节与重复发布、按项目并发限制、模型超时重试与主备切换（每次调用含失败均记入 `model_usage`）、全局与项目费用上限、单任务最大 LLM 调用次数防无限递归与反复返工、定时/手动 JSON 备份、项目完整导出（Markdown + JSON + manifest + zip）、日志脱敏不泄露 API Key。
+- **发布保护**：未获番茄小说平台正式授权，自动发布一律拒绝（`409` + 说明），系统仅生成发布包并使记录停留在 `PUBLISH_PENDING`，需人工在官方作者后台发布后回填结果（`mark-published` / `mark-failed`）。
+- **20 个中文前端页面**：系统总览、项目列表、项目详情、市场研究、题材选题、故事圣经、人物、剧情、章节（正文/版本对比/审稿意见）、Agent、任务中心（暂停/恢复/重试/取消/自动刷新）、质量审查、原创性审查、合规审查、发布管理、运营分析、模型管理、成本管理、系统配置、日志中心。所有页面读取真实后端接口，支持分页/搜索/筛选，无数据时显示“未知/暂无数据”，不编造业务指标。
+- **市场研究**：公开来源管理、CSV 手工导入导出（幂等去重）、仅采集 robots.txt 允许的公开页面（禁止即 403 并记录日志）、批次趋势对比、竞争分析、生成市场报告。
+- **运营分析**：仅使用用户合法导入的真实数据（CSV，支持中英文表头）与系统真实成本；未导入指标显示未知（null）；计算阅读/留存/收益/章节表现与项目投入产出（ROI），生成运营建议。
+
+---
+
+## 3. 目录结构
+
+```
+D:\NovelFactory
+├─ backend/
+│  ├─ app/
+│  │  ├─ main.py            FastAPI 入口、lifespan（worker + 定时备份）、静态托管 frontend/dist
+│  │  ├─ config.py          路径/环境变量/默认配置/14 个 Agent 角色
+│  │  ├─ db.py              MongoDB 访问层、29 集合、44 个业务索引、任务状态流转、备份
+│  │  ├─ security.py        Fernet 密钥加密、掩码、日志脱敏
+│  │  ├─ llm.py             模型链解析、调用日志、重试/主备切换、预算、能力探测、健康检查
+│  │  ├─ context.py         章节上下文组装（人物状态/时间线/记忆/伏笔/前情）
+│  │  ├─ checks.py          确定性质量/原创性/合规检查
+│  │  ├─ agents.py          14 个 Agent 提示词与调用、选题评分、采用、市场/运营分析
+│  │  ├─ production.py      章节生产状态机、checkpoint、版本归档、任务入队
+│  │  ├─ publishing.py      发布队列、发布包生成、人工回填、自动发布拒绝
+│  │  ├─ export.py          项目完整导出（Markdown/JSON/manifest/zip）
+│  │  ├─ worker.py          任务 worker：租约/心跳/回收/原子领取/并发控制/多种 handler
+│  │  └─ routers/           projects, market, topics, story, chapters, tasks, publishing, operations, system
+│  ├─ scripts/              import_opencode_key.py（可选本地凭据导入）、real_model_e2e.py（真实模型端到端验证）
+│  ├─ tests/                mock_llm.py、conftest.py、helpers.py、test_acceptance.py、test_extended.py
+│  └─ requirements.txt
+├─ frontend/                Vue 3 + TS + Vite + Element Plus + ECharts（20 个页面）
+├─ scripts/                 start.ps1 / stop.ps1 / start.bat / stop.bat
+├─ docs/                    环境检查报告、架构与数据库设计、API 清单、验收报告、部署手册、真实模型验证
+└─ data/                    运行时数据（已 gitignore）：.secret.key、archives/、backups/、exports/、packages/、logs/
+```
+
+---
+
+## 4. 测试
+
+测试使用**独立测试库** `novel_factory_test`（`conftest.py` 中断言库名以 `_test` 结尾，绝不触碰正式库 `novel_factory`），并使用本地模拟的 OpenAI 兼容服务（随机端口），不消耗真实模型额度。
+
+```powershell
+cd D:\NovelFactory\backend
+$env:PYTHONIOENCODING="utf-8"
+C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pytest tests\ -q
+```
+
+- `tests/test_acceptance.py`：10 项验收测试（多项目隔离、模型切换、章节生产、记忆一致性、剧情矛盾、自动返工、断点恢复、成本统计、发布保护、完整导出）。
+- `tests/test_extended.py`：8 组扩展测试（合规隔离、任务控制与幂等、模型管理与密钥保护、任务/项目级模型切换、市场研究全链路、运营真实数据、设定/人物/剧情管理 API、系统管理/总览/日志/备份）。
+
+最近一次完整运行结果见 `docs/04-八阶段交付与验收测试报告.md`。
+
+### 真实模型端到端验证
+
+后端启动后运行：
+
+```powershell
+cd D:\NovelFactory\backend
+C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_model_e2e.py
+```
+
+脚本通过真实 HTTP API 完成：健康检查 → 默认模型能力探测 → 新建项目 → 自动策划 → 生产第 1 章 → 生成发布包 → 导出项目，并把不含任何密钥的证据写入 `docs/evidence/real_model_e2e.json`。结果说明见 `docs/06-真实模型端到端验证报告.md`。
+
+---
+
+## 5. 配置项（环境变量）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NF_DB_NAME` | `novel_factory` | MongoDB 数据库名（独立库） |
+| `NF_MONGODB_URI` | `mongodb://127.0.0.1:27017` | MongoDB 连接串 |
+| `NF_DATA_DIR` | `D:\NovelFactory\data` | 归档/备份/导出/发布包/日志根目录 |
+| `NF_API_HOST` / `NF_API_PORT` | `127.0.0.1` / `8010` | 后端监听地址与端口 |
+| `NF_SECRET_KEY` | 无（使用 `data/.secret.key`） | Fernet 主密钥；未设置时自动生成并保存到 `data/.secret.key` |
+| `NF_WORKER_DISABLED` | 未设置 | 设为 `1` 仅用于测试（不启动后台 worker） |
+| `NF_BACKUP_DISABLED` | 未设置 | 设为 `1` 关闭定时备份（测试用） |
+| `NF_PYTHON` | 自动探测 Python 3.12 | 启动脚本使用的 Python 解释器 |
+| `NF_API_PORT` / `NF_FRONTEND_PORT` | `8010` / `5173` | 启动/停止脚本使用的端口 |
+
+系统业务参数（返工轮数、通过分数、字数上下限、原创性阈值、全局费用上限、单任务最大 LLM 调用数、并发数、租约、备份间隔、默认模型、任务模型分配等）可在「系统配置」页面热更新并立即对新任务生效。`auto_publish_enabled` 固定为 `false`、`publish_mode` 固定为 `manual_export`，接口拒绝任何开启尝试。
+
+---
+
+## 6. 安全与数据说明
+
+- **密钥**：API Key 使用 Fernet 加密存入 `model_configs.api_key_enc`；对外接口只返回 `has_api_key` 与掩码 `api_key_mask`（如 `sk-****39vq`）；系统日志、任务日志、模型调用日志、错误信息均经过脱敏；备份文件不包含 `api_key_enc` 字段；`.gitignore` 排除 `data/` 与 `*.key`。
+- **数据隔离**：所有业务集合均带 `project_id`；项目名唯一；跨项目查询均按 `project_id` 过滤（见验收测试 `test_01`）。
+- **不可变归档**：`chapter_versions` 版本不可修改，归档 Markdown 以独占模式 `x` 写入 `data/archives/{project_id}/chapter_%04d_v%d.md`，绝不覆盖已归档正文（Windows 下统一 LF 换行）。
+- **备份**：`POST /api/system/backups` 生成 JSON 备份（不含密钥字段），定时任务按 `backup_interval_minutes` 自动执行；路径 `data/backups/novel_factory_<时间>.json`；恢复方式见 `docs/05-部署运维手册.md`。
+- **已有数据保护**：仅使用独立库 `novel_factory`；测试使用 `novel_factory_test`；不修改机器上其它任何数据库。
+
+---
+
+## 7. 已知边界与未实现项（如实说明）
+
+1. **未接入番茄小说平台自动发布**：因未获得平台正式授权，系统不实现也不提供自动发布入口；发布流程只生成发布包并停留在 `PUBLISH_PENDING`，自动发布 API 一律返回 `409`。人工在官方作者后台发布后，可在「发布管理」回填已发布/失败结果。
+2. **市场采集边界**：只处理用户手工导入的 CSV 与 `robots.txt` 允许的公开页面，不登录、不绕过验证码、不采集个人信息；公开页面解析为通用标题/描述提取，不针对特定平台做反爬适配。
+3. **真实模型计费单价**：本机小米 MiMo 模型的 `input_cost_per_1k` / `output_cost_per_1k` 默认配置为 `0`（未在代码中硬编码官方价格），Token 会真实统计但成本金额为 0；请按官方计费标准在「模型管理」中填写后，成本统计与项目费用上限即按真实单价生效。
+4. **运营数据来源**：阅读/留存/收益等指标必须由用户从作者后台导出 CSV 后导入，系统不自动抓取平台后台数据，未导入指标显示“未知”。
+5. **前端构建**：`frontend/dist` 已在本地构建用于后端静态托管；源码在 `frontend/`，可按需重新 `npm run build`。
+6. **真实模型端到端验证现状**：小米 MiMo 真实模型已完成能力探测、自动策划（`APPROVED`）、第 1 章草稿（3826 字 v1）与质量/原创性/合规三路审查（质量 78.7 分未通过→正确进入返工）。但在真实模型返工（`chapter_revise`）阶段，Flash/Pro 在 `max_tokens=6000/8192` 下均返回空内容（`finish_reason=length`），第 1 章未能完成到归档/发布准备；验证项目 `proj_28377dcbe72e41ddb021350c89a24e20` 的第 1 章任务已暂停并保留 `revising` 检查点（`paused=true`）。返工、记忆、归档、发布保护、导出等完整流程目前由 18 项自动化测试在独立测试库 + 本地 mock 模型上验证通过。详见 `docs/06-真实模型端到端验证报告.md`。
+7. **单机部署**：当前面向 Windows 本机单实例部署，未提供 Docker/Kubernetes 编排与多机分布式 worker；MongoDB 使用本机已安装的 Windows 服务。
+
+---
+
+## 8. 文档索引
+
+- `docs/01-环境检查报告.md`
+- `docs/02-架构与数据库设计.md`
+- `docs/03-API接口清单.md`
+- `docs/04-八阶段交付与验收测试报告.md`
+- `docs/05-部署运维手册.md`
+- `docs/06-真实模型端到端验证报告.md`
+- `docs/evidence/real_model_e2e.json`（真实模型端到端验证原始证据，不含密钥）

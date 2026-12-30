@@ -1,0 +1,409 @@
+<template>
+  <div>
+    <PageHeader
+      title="模型管理"
+      description="模型配置、能力探测、健康检查与任务类型模型分配；API Key 仅加密保存，界面永不显示明文"
+    >
+      <template #actions>
+        <el-button type="primary" @click="openCreate">新增模型</el-button>
+        <el-button :loading="loading" @click="load">刷新</el-button>
+      </template>
+    </PageHeader>
+
+    <el-tabs v-model="tab" @tab-change="onTab">
+      <el-tab-pane label="模型列表" name="models">
+        <div class="nf-card" v-loading="loading">
+          <el-table :data="models">
+            <el-table-column label="名称" min-width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <b>{{ row.name }}</b>
+                <div class="text-muted">{{ row._id }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="模型" min-width="160" show-overflow-tooltip>
+              <template #default="{ row }">
+                {{ row.model_name }}
+                <div class="text-muted">{{ row.provider_type }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="Base URL" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.base_url }}</template>
+            </el-table-column>
+            <el-table-column label="Key" width="130">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.has_api_key ? 'success' : 'danger'">
+                  {{ row.has_api_key ? row.api_key_mask || '已配置' : '未配置' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="默认" width="70">
+              <template #default="{ row }">
+                <el-tag v-if="row.is_default" size="small" type="warning">默认</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="启用" width="80">
+              <template #default="{ row }">
+                <el-switch :model-value="row.enabled" @change="toggleEnabled(row)" />
+              </template>
+            </el-table-column>
+            <el-table-column label="健康" width="110">
+              <template #default="{ row }"><StatusTag :value="row.health_status" /></template>
+            </el-table-column>
+            <el-table-column label="调用/成本" width="140">
+              <template #default="{ row }">
+                {{ fmtNum(row.usage?.calls) }} 次<br />
+                <span class="text-muted">{{ fmtCost(row.usage?.cost) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="上下文/输出" width="130">
+              <template #default="{ row }">
+                {{ fmtNum(row.context_length) }} / {{ fmtNum(row.max_output_tokens) }}
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="320" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" type="primary" text @click="openEdit(row)">编辑</el-button>
+                <el-button size="small" text @click="probe(row)">探测</el-button>
+                <el-button size="small" text @click="health(row)">体检</el-button>
+                <el-button size="small" text :disabled="row.is_default" @click="makeDefault(row)">设为默认</el-button>
+                <el-popconfirm title="确定删除该模型配置？" @confirm="remove(row)">
+                  <template #reference><el-button size="small" type="danger" text>删除</el-button></template>
+                </el-popconfirm>
+              </template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!loading && !models.length" text="暂无模型配置" />
+        </div>
+      </el-tab-pane>
+
+      <el-tab-pane label="任务模型分配" name="assignments">
+        <div class="nf-card">
+          <div class="nf-card-title">
+            <span>每个任务类型可指定模型，留空表示“跟随默认”</span>
+            <el-button size="small" type="primary" :loading="assignSaving" @click="saveAssignments">保存分配</el-button>
+          </div>
+          <el-table :data="taskTypes" size="small">
+            <el-table-column label="任务类型" prop="key" width="220" />
+            <el-table-column label="说明" prop="label" min-width="220" />
+            <el-table-column label="分配模型" min-width="260">
+              <template #default="{ row }">
+                <el-select v-model="assignments[row.key]" clearable placeholder="跟随默认" style="width: 100%">
+                  <el-option v-for="m in models" :key="m._id" :label="`${m.name}（${m.model_name}）`" :value="m._id" />
+                </el-select>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div class="nf-card-title mt-12">默认模型</div>
+          <el-select v-model="defaultModelId" clearable placeholder="选择默认模型" style="width: 320px">
+            <el-option v-for="m in models" :key="m._id" :label="`${m.name}（${m.model_name}）`" :value="m._id" />
+          </el-select>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 新增/编辑模型 -->
+    <el-dialog v-model="formVisible" :title="form._id ? '编辑模型配置' : '新增模型配置'" width="720px">
+      <el-form label-width="130px">
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="名称" required><el-input v-model="form.name" maxlength="40" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="提供商类型">
+              <el-select v-model="form.provider_type" style="width: 100%">
+                <el-option v-for="p in providerTypes" :key="p.value" :label="p.label" :value="p.value" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item label="Base URL" required>
+              <el-input v-model="form.base_url" placeholder="https://api.example.com/v1" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item label="模型名" required><el-input v-model="form.model_name" /></el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item :label="form._id ? 'API Key（留空不修改）' : 'API Key'" :required="!form._id">
+              <el-input
+                v-model="form.api_key"
+                type="password"
+                show-password
+                autocomplete="new-password"
+                placeholder="仅加密保存，界面不显示明文"
+                @input="keyTouched = true"
+              />
+            </el-form-item>
+          </el-col>
+          <el-col v-if="form._id" :span="24">
+            <el-form-item label="清除 Key">
+              <el-switch v-model="form.clear_api_key" active-text="保存时清除已存密钥" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="上下文长度"><el-input-number v-model="form.context_length" :min="1000" :max="10000000" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="最大输出"><el-input-number v-model="form.max_output_tokens" :min="256" :max="1000000" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="输入单价/1k"><el-input-number v-model="form.input_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="输出单价/1k"><el-input-number v-model="form.output_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="超时(秒)"><el-input-number v-model="form.timeout_seconds" :min="5" :max="600" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="最大重试"><el-input-number v-model="form.max_retries" :min="0" :max="5" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="优先级"><el-input-number v-model="form.priority" :min="1" :max="1000" style="width: 100%" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="角色">
+              <el-select v-model="form.role" style="width: 100%">
+                <el-option label="primary 主用" value="primary" />
+                <el-option label="backup 备用" value="backup" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="设为默认"><el-switch v-model="form.is_default" /></el-form-item>
+          </el-col>
+        </el-row>
+      </el-form>
+      <div class="text-muted">系统不会显示已保存的密钥明文；提交后输入框内容会立即清空。</div>
+      <template #footer>
+        <el-button @click="formVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 探测/体检结果 -->
+    <el-dialog v-model="resultVisible" :title="resultTitle" width="620px">
+      <template v-if="result">
+        <el-descriptions :column="2" border size="small">
+          <template v-for="(v, k) in result" :key="k">
+            <el-descriptions-item :label="String(k)">
+              <el-tag v-if="typeof v === 'boolean'" size="small" :type="v ? 'success' : 'danger'">{{ v ? '支持/正常' : '不支持/异常' }}</el-tag>
+              <JsonBlock v-else-if="v !== null && typeof v === 'object'" :value="v" />
+              <span v-else>{{ v ?? '—' }}</span>
+            </el-descriptions-item>
+          </template>
+        </el-descriptions>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { del, get, post, put } from '../api'
+import { fmtCost, fmtNum } from '../format'
+import PageHeader from '../components/PageHeader.vue'
+import StatusTag from '../components/StatusTag.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+import JsonBlock from '../components/JsonBlock.vue'
+
+const loading = ref(false)
+const tab = ref('models')
+const models = ref<any[]>([])
+const taskTypes = ref<any[]>([])
+const providerTypes = ref<{ value: string; label: string }[]>([])
+const assignments = ref<Record<string, string>>({})
+const defaultModelId = ref('')
+const assignSaving = ref(false)
+
+const formVisible = ref(false)
+const saving = ref(false)
+const keyTouched = ref(false)
+const form = reactive<any>({})
+
+const resultVisible = ref(false)
+const resultTitle = ref('')
+const result = ref<any>(null)
+
+function onTab() {
+  if (tab.value === 'assignments') return
+}
+
+async function load() {
+  loading.value = true
+  try {
+    const data: any = await get('/api/models')
+    models.value = data?.items || []
+    taskTypes.value = data?.task_types || []
+    providerTypes.value = data?.provider_types || []
+    assignments.value = { ...(data?.assignments || {}) }
+    defaultModelId.value = data?.default_model_id || ''
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+function baseForm() {
+  return {
+    _id: undefined,
+    name: '',
+    provider_type: 'openai_compatible',
+    base_url: '',
+    model_name: '',
+    api_key: '',
+    clear_api_key: false,
+    context_length: 32768,
+    max_output_tokens: 4096,
+    input_cost_per_1k: 0,
+    output_cost_per_1k: 0,
+    timeout_seconds: 90,
+    max_retries: 1,
+    enabled: true,
+    is_default: false,
+    priority: 100,
+    role: 'primary',
+  }
+}
+
+function openCreate() {
+  Object.assign(form, baseForm())
+  formVisible.value = true
+}
+
+function openEdit(row: any) {
+  Object.assign(form, baseForm(), {
+    _id: row._id,
+    name: row.name || '',
+    provider_type: row.provider_type || 'openai_compatible',
+    base_url: row.base_url || '',
+    model_name: row.model_name || '',
+    context_length: row.context_length ?? 32768,
+    max_output_tokens: row.max_output_tokens ?? 4096,
+    input_cost_per_1k: row.input_cost_per_1k ?? 0,
+    output_cost_per_1k: row.output_cost_per_1k ?? 0,
+    timeout_seconds: row.timeout_seconds ?? 90,
+    max_retries: row.max_retries ?? 1,
+    enabled: row.enabled !== false,
+    is_default: !!row.is_default,
+    priority: row.priority ?? 100,
+    role: row.role || 'primary',
+  })
+  formVisible.value = true
+}
+
+async function save() {
+  const body: any = {
+    name: form.name,
+    provider_type: form.provider_type,
+    base_url: form.base_url,
+    model_name: form.model_name,
+    context_length: form.context_length,
+    max_output_tokens: form.max_output_tokens,
+    input_cost_per_1k: form.input_cost_per_1k,
+    output_cost_per_1k: form.output_cost_per_1k,
+    timeout_seconds: form.timeout_seconds,
+    max_retries: form.max_retries,
+    enabled: form.enabled,
+    is_default: form.is_default,
+    priority: form.priority,
+    role: form.role,
+  }
+  saving.value = true
+  try {
+    if (form._id) {
+      body.api_key = form.api_key || undefined
+      body.clear_api_key = !!form.clear_api_key
+      await put(`/api/models/${form._id}`, body)
+    } else {
+      body.api_key = form.api_key
+      await post('/api/models', body)
+    }
+    ElMessage.success('模型配置已保存，API Key 已加密')
+    formVisible.value = false
+    form.api_key = ''
+    keyTouched.value = false
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    saving.value = false
+    // 提交后立即清空密码框，避免明文残留
+    form.api_key = ''
+  }
+}
+
+async function remove(row: any) {
+  try {
+    await del(`/api/models/${row._id}`)
+    ElMessage.success('模型配置已删除')
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function toggleEnabled(row: any) {
+  try {
+    await put(`/api/models/${row._id}`, { enabled: !row.enabled })
+    ElMessage.success('已更新启用状态')
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function makeDefault(row: any) {
+  try {
+    await put(`/api/models/${row._id}`, { is_default: true })
+    ElMessage.success('已设为默认模型')
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function probe(row: any) {
+  try {
+    result.value = await post(`/api/models/${row._id}/probe`)
+    resultTitle.value = `能力探测 · ${row.name}`
+    resultVisible.value = true
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function health(row: any) {
+  try {
+    result.value = await post(`/api/models/${row._id}/health`)
+    resultTitle.value = `健康检查 · ${row.name}`
+    resultVisible.value = true
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function saveAssignments() {
+  assignSaving.value = true
+  try {
+    await put('/api/models/assignments', {
+      assignments: assignments.value,
+      default_model_id: defaultModelId.value || null,
+    })
+    ElMessage.success('模型分配已保存')
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    assignSaving.value = false
+  }
+}
+
+onMounted(load)
+</script>

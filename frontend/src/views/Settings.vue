@@ -1,0 +1,242 @@
+<template>
+  <div>
+    <PageHeader
+      title="系统配置"
+      description="运行参数、发布策略、数据库备份与存储路径"
+    >
+      <template #actions>
+        <el-button :loading="loading" @click="load">刷新</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
+      </template>
+    </PageHeader>
+
+    <div v-loading="loading">
+      <div class="notice-banner">
+        <b>自动发布不可用：</b>{{ publishPolicy?.note || '仅支持生成发布包与人工回填发布结果；不提供任何非官方自动发布能力。' }}
+        （auto_publish_enabled 固定为 false，本界面不提供开启入口）
+      </div>
+
+      <div class="nf-grid-2">
+        <div class="nf-card">
+          <div class="nf-card-title">调度与并发</div>
+          <el-form label-width="200px" size="default">
+            <el-form-item label="worker_concurrency（1-16）">
+              <el-input-number v-model="values.worker_concurrency" :min="1" :max="16" />
+            </el-form-item>
+            <el-form-item label="project_concurrency（1-8）">
+              <el-input-number v-model="values.project_concurrency" :min="1" :max="8" />
+            </el-form-item>
+            <el-form-item label="task_lease_seconds（10-7200）">
+              <el-input-number v-model="values.task_lease_seconds" :min="10" :max="7200" />
+            </el-form-item>
+            <el-form-item label="task_timeout_seconds（10-7200）">
+              <el-input-number v-model="values.task_timeout_seconds" :min="10" :max="7200" />
+            </el-form-item>
+            <el-form-item label="max_llm_calls_per_task">
+              <el-input-number v-model="values.max_llm_calls_per_task" :min="1" :max="1000" />
+            </el-form-item>
+            <el-form-item label="worker_enabled">
+              <el-switch v-model="values.worker_enabled" />
+            </el-form-item>
+            <el-form-item label="backup_interval_minutes">
+              <el-input-number v-model="values.backup_interval_minutes" :min="1" :max="10080" />
+            </el-form-item>
+          </el-form>
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">质量与成本阈值</div>
+          <el-form label-width="200px" size="default">
+            <el-form-item label="max_rework_rounds（0-5）">
+              <el-input-number v-model="values.max_rework_rounds" :min="0" :max="5" />
+            </el-form-item>
+            <el-form-item label="quality_pass_score（50-100）">
+              <el-input-number v-model="values.quality_pass_score" :min="50" :max="100" />
+            </el-form-item>
+            <el-form-item label="word_count_min">
+              <el-input-number v-model="values.word_count_min" :min="0" :max="100000" />
+            </el-form-item>
+            <el-form-item label="originality_internal_threshold">
+              <el-input-number v-model="values.originality_internal_threshold" :min="0" :max="1" :step="0.05" />
+            </el-form-item>
+            <el-form-item label="originality_cross_threshold">
+              <el-input-number v-model="values.originality_cross_threshold" :min="0" :max="1" :step="0.05" />
+            </el-form-item>
+            <el-form-item label="global_cost_limit（0=不限）">
+              <el-input-number v-model="values.global_cost_limit" :min="0" :step="1" />
+            </el-form-item>
+            <el-form-item label="initial_plan_chapters">
+              <el-input-number v-model="values.initial_plan_chapters" :min="0" :max="1000" />
+            </el-form-item>
+          </el-form>
+        </div>
+      </div>
+
+      <div class="nf-grid-2">
+        <div class="nf-card">
+          <div class="nf-card-title">模型调用默认参数</div>
+          <el-form label-width="200px" size="default">
+            <el-form-item label="default_max_tokens">
+              <el-input-number v-model="values.default_max_tokens" :min="256" :max="1000000" />
+            </el-form-item>
+            <el-form-item label="default_temperature">
+              <el-input-number v-model="values.default_temperature" :min="0" :max="2" :step="0.1" />
+            </el-form-item>
+          </el-form>
+
+          <div class="nf-card-title mt-12">发布策略 publish_policy</div>
+          <el-descriptions :column="1" border size="small">
+            <el-descriptions-item label="auto_publish_available">
+              <el-tag size="small" type="danger">false（固定不可用）</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="mode">{{ publishPolicy?.mode || 'manual_export' }}</el-descriptions-item>
+            <el-descriptions-item label="note">{{ publishPolicy?.note || '—' }}</el-descriptions-item>
+          </el-descriptions>
+          <el-form label-width="200px" style="margin-top: 12px">
+            <el-form-item label="auto_publish_enabled">
+              <el-switch :model-value="false" disabled />
+              <span class="text-muted" style="margin-left: 8px">固定 false，不提供开启入口</span>
+            </el-form-item>
+          </el-form>
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">存储路径 paths</div>
+          <el-descriptions :column="1" border size="small">
+            <el-descriptions-item v-for="(v, k) in paths" :key="k" :label="String(k)">{{ v }}</el-descriptions-item>
+          </el-descriptions>
+
+          <div class="nf-card-title mt-12">数据库备份</div>
+          <div class="toolbar">
+            <el-button type="primary" :loading="backingUp" @click="doBackup">立即备份</el-button>
+            <el-button :loading="backupLoading" @click="loadBackups">刷新备份列表</el-button>
+          </div>
+          <el-table :data="backups" size="small" v-loading="backupLoading" max-height="260">
+            <el-table-column label="文件名" min-width="280" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.name }}</template>
+            </el-table-column>
+            <el-table-column label="大小" width="130">
+              <template #default="{ row }">{{ fmtSize(row.size_bytes) }}</template>
+            </el-table-column>
+            <el-table-column label="创建时间" width="180">
+              <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!backupLoading && !backups.length" text="暂无备份文件" />
+        </div>
+      </div>
+
+      <div class="nf-card">
+        <div class="nf-card-title">全部配置项（只读快照）</div>
+        <JsonBlock :value="settingsRaw" />
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { get, post, put } from '../api'
+import { fmtTime } from '../format'
+import PageHeader from '../components/PageHeader.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+import JsonBlock from '../components/JsonBlock.vue'
+
+const loading = ref(false)
+const saving = ref(false)
+const settingsRaw = ref<Record<string, any>>({})
+const publishPolicy = ref<any>(null)
+const paths = ref<Record<string, string>>({})
+
+const values = reactive<Record<string, any>>({
+  worker_concurrency: 2,
+  project_concurrency: 1,
+  task_lease_seconds: 90,
+  task_timeout_seconds: 600,
+  max_rework_rounds: 3,
+  quality_pass_score: 85,
+  word_count_min: 2000,
+  originality_internal_threshold: 0.55,
+  originality_cross_threshold: 0.55,
+  global_cost_limit: 0,
+  max_llm_calls_per_task: 30,
+  worker_enabled: true,
+  default_max_tokens: 4096,
+  default_temperature: 0.8,
+  initial_plan_chapters: 0,
+  backup_interval_minutes: 360,
+})
+
+const backups = ref<any[]>([])
+const backupLoading = ref(false)
+const backingUp = ref(false)
+
+function fmtSize(n: any): string {
+  if (n == null) return '未知'
+  const v = Number(n)
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`
+  return `${(v / 1024 / 1024).toFixed(2)} MB`
+}
+
+async function load() {
+  loading.value = true
+  try {
+    const data: any = await get('/api/settings')
+    settingsRaw.value = data?.settings || {}
+    publishPolicy.value = data?.publish_policy || null
+    paths.value = data?.paths || {}
+    for (const k of Object.keys(values)) {
+      if (settingsRaw.value[k] !== undefined) values[k] = settingsRaw.value[k]
+    }
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  saving.value = true
+  try {
+    await put('/api/settings', { values: { ...values } })
+    ElMessage.success('系统配置已保存')
+    load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    saving.value = false
+  }
+}
+
+async function loadBackups() {
+  backupLoading.value = true
+  try {
+    const data: any = await get('/api/system/backups')
+    backups.value = data?.items || []
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    backupLoading.value = false
+  }
+}
+
+async function doBackup() {
+  backingUp.value = true
+  try {
+    await post('/api/system/backups')
+    ElMessage.success('备份已创建')
+    loadBackups()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    backingUp.value = false
+  }
+}
+
+onMounted(() => {
+  load()
+  loadBackups()
+})
+</script>

@@ -1,0 +1,270 @@
+"""发布管理：生成发布包、发布前检查、待发布队列与人工发布结果记录。
+平台未提供正式授权的自动发布接口，因此所有发布仅生成完整发布包并停留在 PUBLISH_PENDING。"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import zipfile
+from pathlib import Path
+
+from . import checks, config
+from .agents import publishing_meta_agent
+from .db import Database
+from .utils import iso, new_id, now, parse_dt, safe_json_dumps, write_text_lf
+
+NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
+                        "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
+
+
+async def add_chapter_to_publish_queue(db: Database, project: dict, chapter_id: str, task_id: str | None = None) -> dict:
+    """章节定稿后进入发布准备队列（幂等）。"""
+    key = f"queue:{chapter_id}"
+    existing = await db.col("publishing_jobs").find_one({"project_id": project["_id"], "idempotency_key": key})
+    if existing:
+        return existing
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    job = {
+        "_id": new_id("pubjob_"), "project_id": project["_id"], "chapter_ids": [chapter_id],
+        "job_type": "chapter_queue", "status": "PUBLISH_PENDING", "mode": "manual_export",
+        "package_path": None, "checks": {}, "idempotency_key": key, "task_id": task_id,
+        "note": NO_AUTO_PUBLISH_NOTE, "created_at": now(), "updated_at": now(),
+    }
+    try:
+        await db.col("publishing_jobs").insert_one(job)
+    except Exception:
+        return await db.col("publishing_jobs").find_one({"project_id": project["_id"], "idempotency_key": key})
+    await db.col("publishing_records").update_one(
+        {"job_id": job["_id"], "chapter_id": chapter_id},
+        {"$setOnInsert": {
+            "_id": new_id("pubrec_"), "project_id": project["_id"], "job_id": job["_id"], "chapter_id": chapter_id,
+            "chapter_number": (chapter or {}).get("chapter_number"), "chapter_title": (chapter or {}).get("title"),
+            "platform": "fanqie", "mode": "manual_export", "status": "PUBLISH_PENDING", "published_at": None,
+            "result": None, "failure_reason": None, "note": NO_AUTO_PUBLISH_NOTE, "created_at": now(),
+            "updated_at": now()}}, upsert=True)
+    return job
+
+
+def _title_ok(title: str) -> tuple[bool, str]:
+    t = (title or "").strip()
+    if len(t) < 2:
+        return False, "章节标题过短"
+    if len(t) > 40:
+        return False, "章节标题过长（>40字）"
+    if re.search(r"[<>{}`#*\\]", t):
+        return False, "章节标题包含非法符号"
+    return True, ""
+
+
+def _format_ok(content: str) -> tuple[bool, list[str]]:
+    problems = []
+    if not content or len(re.sub(r"\s+", "", content)) < 500:
+        problems.append("正文内容过短或为空")
+    if "```" in content:
+        problems.append("正文包含 Markdown 代码围栏")
+    if re.search(r"(?m)^#{1,6}\s", content):
+        problems.append("正文包含 Markdown 标题标记")
+    if "\r" in content:
+        problems.append("正文包含回车符，请统一为 \\n")
+    return (not problems), problems
+
+
+async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[str] | None = None,
+                              task_id: str | None = None) -> dict:
+    """为已定稿章节生成发布包并进入待发布队列。所有检查通过才生成；任何情况下不自动发布。"""
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    if chapter_ids:
+        chapters = [c async for c in db.col("chapters").find(
+            {"project_id": project_id, "_id": {"$in": chapter_ids}}).sort("chapter_number", 1)]
+    else:
+        chapters = [c async for c in db.col("chapters").find(
+            {"project_id": project_id, "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}}
+        ).sort("chapter_number", 1)]
+    if not chapters:
+        raise ValueError("没有可发布的已定稿章节")
+    if chapter_ids and len(chapters) != len(set(chapter_ids)):
+        raise ValueError("部分章节不存在或不属于该项目")
+    key = "job:" + ",".join(sorted(c["_id"] for c in chapters))
+    existing = await db.col("publishing_jobs").find_one({"project_id": project_id, "idempotency_key": key})
+    if existing and existing.get("package_path") and Path(existing["package_path"]).exists():
+        return existing
+
+    checks_result: dict = {"title": [], "description": {}, "format": [], "duplicate": {}, "compliance": []}
+    errors: list[str] = []
+    for c in chapters:
+        ok, msg = _title_ok(c.get("title", ""))
+        checks_result["title"].append({"chapter": c["chapter_number"], "ok": ok, "message": msg})
+        if not ok:
+            errors.append(f"第{c['chapter_number']}章标题检查失败：{msg}")
+        fok, probs = _format_ok(c.get("content", ""))
+        checks_result["format"].append({"chapter": c["chapter_number"], "ok": fok, "problems": probs})
+        if not fok:
+            errors.append(f"第{c['chapter_number']}章格式检查失败：{'；'.join(probs)}")
+        comp = await db.col("compliance_checks").find_one({"_id": c.get("compliance_check_id")}) if c.get("compliance_check_id") else None
+        if comp is None:
+            comp = await db.col("compliance_checks").find_one(
+                {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
+        passed_comp = bool(comp and comp.get("passed") and comp.get("version_number") == c.get("version_count"))
+        checks_result["compliance"].append({"chapter": c["chapter_number"], "ok": passed_comp,
+                                            "check_id": (comp or {}).get("_id")})
+        if not passed_comp:
+            errors.append(f"第{c['chapter_number']}章缺少针对当前版本的合规通过记录")
+    # 标题重复检查
+    titles = [c.get("title", "") for c in chapters]
+    dup_titles = sorted({t for t in titles if titles.count(t) > 1})
+    if dup_titles:
+        errors.append("存在重复章节标题：" + "、".join(dup_titles))
+    # 章节重复检查（8-gram 片段重合）
+    max_sim = 0.0
+    if len(chapters) > 1:
+        import itertools
+        for a, b in itertools.combinations(chapters, 2):
+            sim = checks.containment(checks.shingles(a.get("content", ""), 8), checks.shingles(b.get("content", ""), 8))
+            max_sim = max(max_sim, sim)
+            if sim >= 0.5:
+                errors.append(f"第{a['chapter_number']}章与第{b['chapter_number']}章内容高度重复（{sim:.2f}）")
+    checks_result["duplicate"] = {"max_similarity": round(max_sim, 3), "duplicate_titles": dup_titles}
+
+    # 标题/简介检查（使用发布元数据）
+    try:
+        meta = await publishing_meta_agent(db, project, chapters, task_id=task_id)
+    except Exception as e:  # 模型不可用时保留项目原始信息，不阻断发布包生成
+        meta = {"title": project.get("name", ""), "description": project.get("description", ""),
+                "tags": [project.get("genre", "")] if project.get("genre") else [],
+                "checklist": {"title_ok": False, "description_ok": False, "tags_ok": False},
+                "notes": f"发布元数据模型生成失败，沿用项目原始信息：{str(e)[:120]}"}
+    book_title = str(meta.get("title") or project.get("name") or "").strip()
+    book_desc = str(meta.get("description") or project.get("description") or "").strip()
+    title_ok = 2 <= len(book_title) <= 30 and not re.search(r"[<>{}`#*\\]", book_title)
+    desc_ok = len(book_desc) >= 20
+    tags_ok = bool(meta.get("tags"))
+    checks_result["description"] = {"title_ok": title_ok, "title": book_title, "description_ok": desc_ok,
+                                    "description_length": len(book_desc), "tags_ok": tags_ok, "tags": meta.get("tags", [])}
+    if not title_ok:
+        errors.append("书名检查失败（长度需 2-30 字且不含非法符号）")
+    if not desc_ok:
+        errors.append("简介检查失败（至少 20 字）")
+    if not tags_ok:
+        errors.append("标签检查失败（至少 1 个标签）")
+    checks_result["all_passed"] = not errors
+    checks_result["errors"] = errors
+    if errors:
+        raise ValueError("发布前检查未通过：" + "；".join(errors))
+
+    job_id = existing["_id"] if existing else new_id("pubjob_")
+    pkg_dir = config.PACKAGE_DIR / project_id / job_id
+    if pkg_dir.exists():
+        shutil.rmtree(pkg_dir)
+    (pkg_dir / "chapters").mkdir(parents=True, exist_ok=True)
+    manifest_chapters = []
+    for c in chapters:
+        fname = f"chapter_{int(c['chapter_number']):04d}_{re.sub(r'[\\\\/:*?\"<>|\\s]+', '_', c.get('title') or 'untitled')[:30]}.txt"
+        header = f"第{c['chapter_number']}章 {c.get('title', '')}\n\n"
+        write_text_lf(pkg_dir / "chapters" / fname, header + c.get("content", ""))
+        write_text_lf(pkg_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
+                      f"# 第{c['chapter_number']}章 {c.get('title', '')}\n\n{c.get('content', '')}\n")
+        manifest_chapters.append({"chapter_id": c["_id"], "chapter_number": c["chapter_number"],
+                                  "title": c.get("title"), "file": f"chapters/{fname}",
+                                  "word_count": c.get("word_count"), "version": c.get("version_count")})
+    publish_meta = {"title": book_title, "description": book_desc, "tags": meta.get("tags", []),
+                    "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
+                    "note": NO_AUTO_PUBLISH_NOTE, "chapters": manifest_chapters,
+                    "checks": checks_result, "generated_at": iso(now())}
+    (pkg_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    info_md = [f"# 《{book_title}》发布包", "", f"- 题材：{project.get('genre', '')}", f"- 标签：{'、'.join(meta.get('tags', []))}",
+               f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
+               f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表", ""]
+    for mc in manifest_chapters:
+        info_md.append(f"- 第{mc['chapter_number']}章 {mc['title']}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
+    (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
+    manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
+                "book_title": book_title, "created_at": iso(now()), "chapters": manifest_chapters,
+                "checks": checks_result, "mode": "manual_export"}
+    (pkg_dir / "manifest.json").write_text(safe_json_dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    job_doc = {
+        "_id": job_id, "project_id": project_id, "chapter_ids": [c["_id"] for c in chapters],
+        "job_type": "publish_package", "status": "PUBLISH_PENDING", "mode": "manual_export",
+        "package_path": str(pkg_dir), "checks": checks_result, "meta": publish_meta,
+        "idempotency_key": key, "task_id": task_id, "note": NO_AUTO_PUBLISH_NOTE,
+        "created_at": existing["created_at"] if existing else now(), "updated_at": now(),
+    }
+    await db.col("publishing_jobs").replace_one({"_id": job_id}, job_doc, upsert=True)
+    for c in chapters:
+        await db.col("publishing_records").update_one(
+            {"job_id": job_id, "chapter_id": c["_id"]},
+            {"$set": {"chapter_number": c["chapter_number"], "chapter_title": c.get("title"),
+                      "project_id": project_id, "platform": "fanqie", "mode": "manual_export",
+                      "status": "PUBLISH_PENDING", "note": NO_AUTO_PUBLISH_NOTE, "updated_at": now()},
+             "$setOnInsert": {"_id": new_id("pubrec_"), "job_id": job_id, "chapter_id": c["_id"],
+                              "published_at": None, "result": None, "failure_reason": None, "created_at": now()}},
+            upsert=True)
+        await db.col("chapters").update_one({"_id": c["_id"]}, {"$set": {
+            "publish_status": "PUBLISH_PENDING", "publish_job_id": job_id,
+            "status": "PUBLISH_PENDING" if c.get("status") == "ARCHIVED" else c.get("status"), "updated_at": now()}})
+    await db.log("publishing", f"生成发布包（{len(chapters)}章），状态 PUBLISH_PENDING，等待人工发布",
+                 project_id=project_id, job_id=job_id)
+    return await db.col("publishing_jobs").find_one({"_id": job_id})
+
+
+def zip_package(job: dict) -> Path:
+    pkg = Path(job.get("package_path") or "")
+    if not pkg.exists():
+        raise ValueError("发布包目录不存在，请先生成发布包")
+    zip_path = pkg.with_suffix(".zip")
+    if not zip_path.exists():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in pkg.rglob("*"):
+                if f.is_file():
+                    zf.write(f, f.relative_to(pkg.parent))
+    return zip_path
+
+
+async def mark_published(db: Database, record_id: str, payload: dict) -> dict:
+    rec = await db.col("publishing_records").find_one({"_id": record_id})
+    if not rec:
+        raise ValueError("发布记录不存在")
+    if rec.get("status") == "PUBLISHED":
+        raise ValueError("该记录已标记为已发布，不能重复发布")
+    when = parse_dt(payload.get("published_at")) or now()
+    await db.col("publishing_records").update_one({"_id": record_id}, {"$set": {
+        "status": "PUBLISHED", "published_at": when, "result": payload.get("result") or "人工在官方作者后台发布成功",
+        "failure_reason": None, "external_url": payload.get("url"), "updated_at": now()}})
+    chapter = await db.col("chapters").find_one({"_id": rec["chapter_id"]})
+    if chapter and chapter.get("status") in ("PUBLISH_PENDING", "ARCHIVED", "PUBLISHED"):
+        await db.col("chapters").update_one({"_id": rec["chapter_id"]}, {"$set": {
+            "status": "PUBLISHED", "publish_status": "PUBLISHED", "published_at": when, "updated_at": now()}})
+        task = await db.col("agent_tasks").find_one({"project_id": rec["project_id"], "task_type": "write_chapter",
+                                                      "payload.chapter_number": chapter.get("chapter_number")})
+        if task and task.get("status") == "PUBLISH_PENDING":
+            await db.transition_task(task, "PUBLISHED", "人工发布完成，回填发布结果")
+    # 若任务内全部记录已发布，更新任务状态
+    job = await db.col("publishing_jobs").find_one({"_id": rec["job_id"]})
+    if job:
+        remaining = await db.col("publishing_records").count_documents({"job_id": rec["job_id"], "status": {"$ne": "PUBLISHED"}})
+        if remaining == 0:
+            await db.col("publishing_jobs").update_one({"_id": rec["job_id"]}, {"$set": {"status": "PUBLISHED", "updated_at": now()}})
+    await db.log("publishing", f"回填发布结果：第{rec.get('chapter_number')}章已发布", project_id=rec["project_id"],
+                 record_id=record_id)
+    return await db.col("publishing_records").find_one({"_id": record_id})
+
+
+async def mark_publish_failed(db: Database, record_id: str, payload: dict) -> dict:
+    rec = await db.col("publishing_records").find_one({"_id": record_id})
+    if not rec:
+        raise ValueError("发布记录不存在")
+    await db.col("publishing_records").update_one({"_id": record_id}, {"$set": {
+        "status": "FAILED", "failure_reason": payload.get("failure_reason") or "未说明的发布失败原因",
+        "result": payload.get("result"), "updated_at": now()}})
+    await db.col("chapters").update_one({"_id": rec["chapter_id"]}, {"$set": {
+        "publish_status": "FAILED", "updated_at": now()}})
+    await db.log("publishing", f"记录发布失败：第{rec.get('chapter_number')}章 {payload.get('failure_reason', '')}",
+                 level="WARNING", project_id=rec["project_id"], record_id=record_id)
+    return await db.col("publishing_records").find_one({"_id": record_id})
+
+
+async def deny_auto_publish(db: Database, record: dict) -> None:
+    await db.log("publishing_denied", "拒绝自动发布请求：无平台正式授权，仅支持人工发布后回填结果",
+                 level="WARNING", project_id=record.get("project_id"), record_id=record.get("_id"))

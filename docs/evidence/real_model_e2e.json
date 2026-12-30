@@ -1,0 +1,484 @@
+{
+  "started_at": "2026-12-30T02:40:24.404826+00:00",
+  "api": "http://127.0.0.1:8010/api",
+  "project_name": "真实模型端到端验证-20261230-024024",
+  "health": {
+    "status": "ok",
+    "db": {
+      "ok": true,
+      "name": "novel_factory"
+    },
+    "worker": {
+      "running": true,
+      "last_tick_at": "2026-12-30T02:40:25.605320Z"
+    },
+    "auto_publish_available": false,
+    "publish_mode": "manual_export",
+    "time": "2026-12-30T02:40:25.648258Z",
+    "version": "1.0.0"
+  },
+  "default_model": {
+    "id": "model_5857a6952a544c59b59ed45a675c23bc",
+    "name": "小米 MiMo 主模型（Flash）",
+    "model_name": "mimo-v2.6-flash",
+    "provider_type": "openai_compatible",
+    "has_api_key": true,
+    "api_key_mask": "sk-****39vq"
+  },
+  "probe": {
+    "supports_json_mode": true,
+    "supports_tool_calls": true,
+    "supports_streaming": true,
+    "reachable": true,
+    "latency_ms": 2215,
+    "error": null,
+    "basic_ok": true,
+    "capabilities": {
+      "checked_at": "2026-12-30T02:40:34.816065Z",
+      "reachable": true,
+      "basic_ok": true,
+      "supports_json_mode": true,
+      "supports_tool_calls": true,
+      "supports_streaming": true,
+      "latency_ms": 2215
+    }
+  },
+  "project_id": "proj_28377dcbe72e41ddb021350c89a24e20",
+  "plan_task": {
+    "id": "task_95645cf535b34b52a7832936c62daaa5",
+    "task_type": "plan_novel",
+    "status": "APPROVED",
+    "attempts": 1,
+    "rework_count": 0,
+    "error": null,
+    "checkpoint_stage": "done",
+    "logs": [
+      {
+        "from": null,
+        "to": "PENDING",
+        "reason": "创建任务 plan_novel",
+        "at": "2026-12-30T02:40:34.825000Z"
+      },
+      {
+        "from": "PENDING",
+        "to": "RUNNING",
+        "reason": "worker worker_060d7bd60bc24adab0ffe57453250758 领取任务",
+        "at": "2026-12-30T02:40:34.955000Z"
+      },
+      {
+        "from": "RUNNING",
+        "to": "APPROVED",
+        "reason": "小说策划完成（总编/世界观/人物/剧情/章节计划）",
+        "at": "2026-12-30T02:54:06.336000Z"
+      }
+    ],
+    "llm_calls": 8,
+    "runs": [
+      {
+        "agent": "chief_editor",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 315,
+        "completion_tokens": 2464,
+        "latency_ms": 104046
+      },
+      {
+        "agent": "world_builder",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 2771,
+        "completion_tokens": 2516,
+        "latency_ms": 93362
+      },
+      {
+        "agent": "character_designer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 4327,
+        "completion_tokens": 3777,
+        "latency_ms": 119301
+      },
+      {
+        "agent": "plot_planner",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 2283,
+        "completion_tokens": 396,
+        "latency_ms": 18999
+      }
+    ]
+  },
+  "project_status_after_plan": "writing",
+  "chapters": [
+    {
+      "id": "chap_b089f848c4ac4460bd082a8d4b083230",
+      "chapter_number": 1,
+      "title": "回乡",
+      "status": "FAILED",
+      "word_count": 3826,
+      "version_count": 1
+    }
+  ],
+  "chapter_1": {
+    "id": "chap_b089f848c4ac4460bd082a8d4b083230",
+    "title": "回乡",
+    "status": "FAILED",
+    "publish_status": "blocked",
+    "word_count": 3826,
+    "version_count": 1,
+    "summary": "",
+    "content_head": "客车进站是下午四点零五分。江浔拎着一只二十四寸的行李箱下车，站前的水泥地上有晒过又被雨打湿的痕迹，车轮印一道压着一道。他看了眼手机，四点二十分整，出口的铁栅栏外站着一个穿灰夹克的男人。\n\n男人先认出他，扬手喊了一声，方言的尾音拖得很长。江浔走过去，认出是何拾，镇东杂货店的，比他大十一岁。\n\n“浔伢子。”何拾接过箱子，手背上有几道淡白的痕，像被什么划过又长平了，“都长这么高了。走的时候才这么点。”\n\n何拾用手在腰侧比了一下。江浔记得自己七岁离镇，那年身高一米二一，母亲在县汽车站门口给他量过，用卷尺。他没说话。\n\n“五岁走的，我记得清。”何拾一边走一边说，路",
+    "archive_path": null,
+    "reviews": [
+      {
+        "score": 78.7,
+        "passed": false,
+        "round": 1,
+        "scores": {
+          "plot_advance": 74.0,
+          "character": 83.0,
+          "language": 86.0,
+          "scene_detail": 88.0,
+          "readability": 83.0,
+          "coherence": 58.0
+        },
+        "issue_counts": null,
+        "summary": "章节完成了返乡、统一口径冲突、拒绝签字、井鸣实测四步，冷白描与可证伪台词执行到位，结尾验证项也已留白。硬伤集中在数字链条：四本册子与‘第七本’互斥、录音只有三遍却对应十五分钟敲击、十九天缺行被当成十七、不知名册却以名册收尾，以及腊月初九去世与当夜‘人还在’的通话矛盾。人物语言指纹（沈砚秋避数字、何拾模糊词、江照野搓手改口）基本合规，何拾念名设定未用上。修复数字与结尾钩子后可过。"
+      }
+    ],
+    "originality": [
+      {
+        "passed": false,
+        "risk_level": "低",
+        "internal_max": 0.0,
+        "cross_max": 0.0,
+        "issues": 6
+      }
+    ],
+    "compliance": [
+      {
+        "passed": true,
+        "risk_level": "无",
+        "violations": 0
+      }
+    ]
+  },
+  "publish_error": "HTTP 400: {'detail': '没有可发布的已定稿章节'}",
+  "export": {
+    "dir": "D:\\NovelFactory\\data\\exports\\真实模型端到端验证-20261230-024024_proj_283_20261230_032240",
+    "zip_path": "D:\\NovelFactory\\data\\exports\\真实模型端到端验证-20261230-024024_proj_283_20261230_032240.zip",
+    "manifest": {
+      "project_id": "proj_28377dcbe72e41ddb021350c89a24e20",
+      "project_name": "真实模型端到端验证-20261230-024024",
+      "exported_at": "2026-12-30T03:22:40.143139Z",
+      "counts": {
+        "chapters": 1,
+        "chapter_versions": 1,
+        "characters": 8,
+        "character_relations": 9,
+        "plot_arcs": 6,
+        "chapter_plans": 1,
+        "story_memories": 0,
+        "foreshadows": 0,
+        "story_events": 0,
+        "reviews": 1,
+        "originality_checks": 1,
+        "compliance_checks": 1,
+        "publishing_jobs": 0,
+        "publishing_records": 0
+      },
+      "chapters": [
+        {
+          "chapter_number": 1,
+          "title": "回乡",
+          "status": "FAILED",
+          "word_count": 3826,
+          "version_count": 1,
+          "has_content": true,
+          "summary": false,
+          "archive_path": null
+        }
+      ],
+      "has_bible": true,
+      "has_outline": true,
+      "files": [
+        "chapter_versions.json",
+        "chapters.json",
+        "chapters/chapter_0001.md",
+        "compliance_checks.json",
+        "manifest.json",
+        "originality_checks.json",
+        "outline.md",
+        "performance_metrics.json",
+        "project.json",
+        "publishing.json",
+        "reviews.json",
+        "story_bible/chapter_plans.json",
+        "story_bible/character_relations.json",
+        "story_bible/characters.json",
+        "story_bible/characters.md",
+        "story_bible/foreshadows.json",
+        "story_bible/plot_arcs.json",
+        "story_bible/story_bible.json",
+        "story_bible/story_events.json",
+        "story_bible/story_memories.json",
+        "story_bible/world.md",
+        "topic_candidates.json"
+      ]
+    },
+    "files": null
+  },
+  "overview": {
+    "chapter_count": 1,
+    "total_words": 0,
+    "counts": {
+      "characters": 8,
+      "foreshadows_open": 0,
+      "memories": 0,
+      "reviews": 1,
+      "pending_publish": 0,
+      "quarantined": 0
+    },
+    "cost": {
+      "cost": 0.0,
+      "tokens": 100070,
+      "calls": 14
+    },
+    "quality": {
+      "avg_score": 78.7,
+      "review_count": 1
+    }
+  },
+  "costs": {
+    "totals": {
+      "calls": 21,
+      "success_calls": 14,
+      "failed_calls": 7,
+      "prompt_tokens": 57694,
+      "completion_tokens": 42376,
+      "total_tokens": 100070,
+      "cost": 0.0,
+      "avg_latency_ms": 108437
+    },
+    "by_model": [
+      {
+        "model_config_id": "model_5857a6952a544c59b59ed45a675c23bc",
+        "name": "小米 MiMo 主模型（Flash）",
+        "model_name": "mimo-v2.6-flash",
+        "calls": 12,
+        "prompt_tokens": 52110,
+        "completion_tokens": 33685,
+        "total_tokens": 85795,
+        "cost": 0.0
+      },
+      {
+        "model_config_id": "model_ea092226612f49bab534dc9fa8084bb0",
+        "name": "小米 MiMo 备用模型（Pro）",
+        "model_name": "mimo-v2.6-pro",
+        "calls": 2,
+        "prompt_tokens": 5584,
+        "completion_tokens": 8691,
+        "total_tokens": 14275,
+        "cost": 0.0
+      }
+    ],
+    "behaviour": "真实模型配置单价为 0（未填写官方计费单价），Token 已真实统计，金额按配置单价计算"
+  },
+  "finished_at": "2026-12-30T03:22:40.216056+00:00",
+  "result": "FAILED",
+  "chapter_task_attempt1_review_failed": {
+    "id": "task_81411ebc46644f128acc0f001612954c",
+    "task_type": "write_chapter",
+    "status": "FAILED",
+    "attempts": 1,
+    "rework_count": 0,
+    "error": "模型输出无法解析为 JSON: 未找到 JSON 内容",
+    "checkpoint_stage": "review",
+    "logs": [
+      {
+        "from": null,
+        "to": "PENDING",
+        "reason": "创建任务 write_chapter",
+        "at": "2026-12-30T02:54:08.408000Z"
+      },
+      {
+        "from": "PENDING",
+        "to": "RUNNING",
+        "reason": "worker worker_060d7bd60bc24adab0ffe57453250758 领取任务",
+        "at": "2026-12-30T02:54:08.981000Z"
+      },
+      {
+        "from": "RUNNING",
+        "to": "REVIEWING",
+        "reason": "第1轮审查开始",
+        "at": "2026-12-30T03:01:24.755000Z"
+      },
+      {
+        "from": "REVIEWING",
+        "to": "FAILED",
+        "reason": "执行异常：模型输出无法解析为 JSON: 未找到 JSON 内容",
+        "at": "2026-12-30T03:04:53.700000Z"
+      }
+    ],
+    "llm_calls": 7,
+    "runs": [
+      {
+        "agent": "writer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 3003,
+        "completion_tokens": 1145,
+        "latency_ms": 45261
+      },
+      {
+        "agent": "writer",
+        "status": "success",
+        "model": "mimo-v2.6-pro",
+        "prompt_tokens": 3574,
+        "completion_tokens": 3691,
+        "latency_ms": 68496
+      }
+    ]
+  },
+  "health_resume": {
+    "status": "ok",
+    "db": {
+      "ok": true,
+      "name": "novel_factory"
+    },
+    "worker": {
+      "running": true,
+      "last_tick_at": "2026-12-30T03:08:57.507418Z"
+    },
+    "auto_publish_available": false,
+    "publish_mode": "manual_export",
+    "time": "2026-12-30T03:08:57.927824Z",
+    "version": "1.0.0"
+  },
+  "model_timeouts": [
+    {
+      "id": "model_5857a6952a544c59b59ed45a675c23bc",
+      "name": "小米 MiMo 主模型（Flash）",
+      "model_name": "mimo-v2.6-flash",
+      "timeout_seconds": 240,
+      "max_output_tokens": 8192
+    },
+    {
+      "id": "model_ea092226612f49bab534dc9fa8084bb0",
+      "name": "小米 MiMo 备用模型（Pro）",
+      "model_name": "mimo-v2.6-pro",
+      "timeout_seconds": 240,
+      "max_output_tokens": 8192
+    }
+  ],
+  "chapter_task": {
+    "id": "task_81411ebc46644f128acc0f001612954c",
+    "task_type": "write_chapter",
+    "status": "FAILED",
+    "attempts": 1,
+    "rework_count": 0,
+    "error": "所有模型均调用失败: 小米 MiMo 主模型（Flash）: 模型返回空内容（finish_reason=length，可能达到最大输出长度） | 小米 MiMo 备用模型（Pro）: 模型返回空内容（finish_reason=length，可能达到最大输出长度）",
+    "checkpoint_stage": "revising",
+    "logs": [
+      {
+        "from": null,
+        "to": "PENDING",
+        "reason": "创建任务 write_chapter",
+        "at": "2026-12-30T02:54:08.408000Z"
+      },
+      {
+        "from": "PENDING",
+        "to": "RUNNING",
+        "reason": "worker worker_060d7bd60bc24adab0ffe57453250758 领取任务",
+        "at": "2026-12-30T02:54:08.981000Z"
+      },
+      {
+        "from": "RUNNING",
+        "to": "REVIEWING",
+        "reason": "第1轮审查开始",
+        "at": "2026-12-30T03:01:24.755000Z"
+      },
+      {
+        "from": "REVIEWING",
+        "to": "FAILED",
+        "reason": "执行异常：模型输出无法解析为 JSON: 未找到 JSON 内容",
+        "at": "2026-12-30T03:04:53.700000Z"
+      },
+      {
+        "from": "FAILED",
+        "to": "PENDING",
+        "reason": "人工重试任务（保留检查点）",
+        "at": "2026-12-30T03:08:57.946000Z"
+      },
+      {
+        "from": "PENDING",
+        "to": "RUNNING",
+        "reason": "worker worker_3feb0cbf694441cbb5685b6db3d0d7b0 领取任务（断点恢复）",
+        "at": "2026-12-30T03:08:58.117000Z"
+      },
+      {
+        "from": "RUNNING",
+        "to": "REVIEWING",
+        "reason": "第1轮审查开始",
+        "at": "2026-12-30T03:08:58.128000Z"
+      },
+      {
+        "from": "REVIEWING",
+        "to": "REVISING",
+        "reason": "第1轮审查未通过（质量分 78.7，硬性问题 True，原创性 False），进入第1轮返工",
+        "at": "2026-12-30T03:17:44.326000Z"
+      },
+      {
+        "from": "REVISING",
+        "to": "FAILED",
+        "reason": "执行异常：所有模型均调用失败: 小米 MiMo 主模型（Flash）: 模型返回空内容（finish_reason=length，可能达到最大输出长度） | 小米 MiMo 备用模型（Pro）: 模型返回空内容（finish_reason=length，可能达到最大输出长度）",
+        "at": "2026-12-30T03:22:39.745000Z"
+      }
+    ],
+    "llm_calls": 13,
+    "runs": [
+      {
+        "agent": "writer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 3003,
+        "completion_tokens": 1145,
+        "latency_ms": 45261
+      },
+      {
+        "agent": "writer",
+        "status": "success",
+        "model": "mimo-v2.6-pro",
+        "prompt_tokens": 3574,
+        "completion_tokens": 3691,
+        "latency_ms": 68496
+      },
+      {
+        "agent": "quality_reviewer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 6135,
+        "completion_tokens": 5774,
+        "latency_ms": 200170
+      },
+      {
+        "agent": "originality_reviewer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 6015,
+        "completion_tokens": 2947,
+        "latency_ms": 115384
+      },
+      {
+        "agent": "compliance_reviewer",
+        "status": "success",
+        "model": "mimo-v2.6-flash",
+        "prompt_tokens": 6018,
+        "completion_tokens": 666,
+        "latency_ms": 29611
+      }
+    ],
+    "resume_count": 0
+  },
+  "recovery_note": "第 1 次执行中质量审查模型（Flash）在 max_tokens=3000 下输出被截断/为空导致任务 FAILED；修复后：LLM 空内容直接切换备用模型、审查类 max_tokens 提升（6000/5000/4000）、解析失败时自适应提升上限并记录警告、两份真实模型 timeout_seconds 调整为 240；通过 POST /tasks/{id}/retry 保留检查点从 review 阶段继续，未重复 scene_plan/draft。"
+}

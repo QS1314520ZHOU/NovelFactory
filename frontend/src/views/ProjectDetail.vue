@@ -1,0 +1,368 @@
+<template>
+  <div v-loading="loading">
+    <PageHeader
+      :title="project ? `项目详情 · ${project.name}` : '项目详情'"
+      :description="project ? `ID ${project._id} · 题材 ${project.genre || '未设置'} · 状态 ${project.status || '未知'}` : '加载中…'"
+    >
+      <template #actions>
+        <el-button @click="loadAll">刷新</el-button>
+        <el-button @click="editVisible = true" :disabled="!project">编辑项目</el-button>
+        <el-button @click="previewVisible = true" :disabled="!project">上下文预览</el-button>
+        <el-button @click="doExport" :loading="exporting" :disabled="!project">导出数据</el-button>
+        <el-button type="primary" @click="autoPlan" :loading="planning" :disabled="!project">自动策划</el-button>
+        <el-button type="success" @click="produceVisible = true" :disabled="!project">生产章节</el-button>
+      </template>
+    </PageHeader>
+
+    <div class="notice-banner" v-if="pollOn">
+      已开启任务轮询：页面每 3 秒自动刷新一次概览（存在进行中任务时）。
+      <el-switch v-model="pollOn" active-text="自动刷新" style="margin-left: 8px" />
+    </div>
+
+    <template v-if="overview">
+      <div class="nf-metrics" style="margin-bottom: 16px">
+        <div class="nf-metric">
+          <div class="nf-metric-label">章节数</div>
+          <div class="nf-metric-value">{{ overview.chapter_count ?? 0 }}</div>
+          <div class="nf-metric-sub">总字数 {{ fmtNum(overview.total_words) }}</div>
+        </div>
+        <div class="nf-metric">
+          <div class="nf-metric-label">成本</div>
+          <div class="nf-metric-value">{{ fmtCost(overview.cost?.cost) }}</div>
+          <div class="nf-metric-sub">Tokens {{ fmtNum(overview.cost?.tokens) }} · 调用 {{ fmtNum(overview.cost?.calls) }}</div>
+        </div>
+        <div class="nf-metric">
+          <div class="nf-metric-label">质量均分</div>
+          <div class="nf-metric-value">{{ overview.quality?.avg_score ?? '暂无数据' }}</div>
+          <div class="nf-metric-sub">审查次数 {{ overview.quality?.review_count ?? 0 }}</div>
+        </div>
+        <div class="nf-metric">
+          <div class="nf-metric-label">人物 / 记忆</div>
+          <div class="nf-metric-value">{{ overview.counts?.characters ?? 0 }} / {{ overview.counts?.memories ?? 0 }}</div>
+          <div class="nf-metric-sub">未回收伏笔 {{ overview.counts?.foreshadows_open ?? 0 }}</div>
+        </div>
+        <div class="nf-metric">
+          <div class="nf-metric-label">待发布 / 隔离</div>
+          <div class="nf-metric-value">{{ overview.counts?.pending_publish ?? 0 }} / {{ overview.counts?.quarantined ?? 0 }}</div>
+          <div class="nf-metric-sub">审查记录 {{ overview.counts?.reviews ?? 0 }}</div>
+        </div>
+      </div>
+
+      <div class="nf-grid-2">
+        <div class="nf-card">
+          <div class="nf-card-title">章节状态分布</div>
+          <el-table :data="chapterStatusRows" size="small">
+            <el-table-column label="状态" width="180">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="数量" prop="count" />
+          </el-table>
+          <EmptyHint v-if="!chapterStatusRows.length" text="暂无章节" />
+        </div>
+        <div class="nf-card">
+          <div class="nf-card-title">任务状态分布</div>
+          <el-table :data="taskStatusRows" size="small">
+            <el-table-column label="状态" width="180">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="数量" prop="count" />
+          </el-table>
+          <EmptyHint v-if="!taskStatusRows.length" text="暂无任务" />
+        </div>
+      </div>
+
+      <div class="nf-grid-2">
+        <div class="nf-card">
+          <div class="nf-card-title">
+            <span>最近章节</span>
+            <el-button size="small" type="primary" text @click="$router.push('/chapters')">章节管理 →</el-button>
+          </div>
+          <el-table :data="overview.recent_chapters || []" size="small" @row-click="(r: any) => $router.push('/chapters')" style="cursor: pointer">
+            <el-table-column label="章节" min-width="170" show-overflow-tooltip>
+              <template #default="{ row }">第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="140">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="字数" width="90">
+              <template #default="{ row }">{{ fmtNum(row.word_count) }}</template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!(overview.recent_chapters || []).length" text="暂无章节" />
+        </div>
+
+        <div class="nf-card">
+          <div class="nf-card-title">
+            <span>最近任务（操作记录）</span>
+            <el-button size="small" type="primary" text @click="$router.push('/tasks')">任务中心 →</el-button>
+          </div>
+          <el-table :data="overview.recent_tasks || []" size="small" @row-click="(r: any) => $router.push('/tasks')" style="cursor: pointer">
+            <el-table-column label="任务" min-width="130" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.task_type }}<br /><span class="text-muted">{{ row._id }}</span></template>
+            </el-table-column>
+            <el-table-column label="状态" width="140">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="创建时间" width="160">
+              <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!(overview.recent_tasks || []).length" text="暂无任务" />
+        </div>
+      </div>
+    </template>
+
+    <EmptyHint v-if="!loading && !overview" text="暂无项目概览数据" />
+
+    <!-- 编辑项目 -->
+    <el-dialog v-model="editVisible" title="编辑项目" width="680px">
+      <el-form v-if="project" :model="editForm" label-width="110px">
+        <el-form-item label="项目名称"><el-input v-model="editForm.name" maxlength="60" /></el-form-item>
+        <el-form-item label="题材"><el-input v-model="editForm.genre" /></el-form-item>
+        <el-form-item label="简介"><el-input v-model="editForm.description" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item label="目标读者"><el-input v-model="editForm.target_audience" /></el-form-item>
+        <el-form-item label="风格指南"><el-input v-model="editForm.style_guide" type="textarea" :rows="2" /></el-form-item>
+        <el-form-item label="总体大纲"><el-input v-model="editForm.total_outline" type="textarea" :rows="4" /></el-form-item>
+        <el-form-item label="核心定位"><el-input v-model="editForm.core_positioning" /></el-form-item>
+        <el-form-item label="核心冲突"><el-input v-model="editForm.core_conflict" /></el-form-item>
+        <el-form-item label="开篇卖点"><el-input v-model="editForm.opening_hook" /></el-form-item>
+        <el-form-item label="目标章数"><el-input-number v-model="editForm.target_chapters" :min="1" /></el-form-item>
+        <el-form-item label="成本上限"><el-input-number v-model="editForm.cost_limit" :min="0" /><span class="text-muted" style="margin-left: 8px">0 不限制</span></el-form-item>
+        <el-form-item label="项目状态">
+          <el-select v-model="editForm.status" clearable placeholder="选择状态">
+            <el-option v-for="s in ['draft', 'planning', 'writing', 'archived', 'published']" :key="s" :label="s" :value="s" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 生产章节 -->
+    <el-dialog v-model="produceVisible" title="生产章节（创建写作任务）" width="480px">
+      <el-form label-width="110px">
+        <el-form-item label="章节编号">
+          <el-input-number v-model="produceForm.chapter_number" :min="0" :max="100000" placeholder="留空/0 表示自动顺延" />
+          <div class="text-muted">0 或留空表示从下一个未完成章节自动开始</div>
+        </el-form-item>
+        <el-form-item label="数量"><el-input-number v-model="produceForm.count" :min="1" :max="20" /></el-form-item>
+        <el-form-item label="优先级"><el-input-number v-model="produceForm.priority" :min="1" :max="10" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="produceVisible = false">取消</el-button>
+        <el-button type="primary" :loading="producing" @click="produce">提交</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 上下文预览 -->
+    <el-dialog v-model="previewVisible" title="章节上下文预览" width="820px">
+      <div class="toolbar">
+        <span>章节编号</span>
+        <el-input-number v-model="previewChapter" :min="1" />
+        <el-button type="primary" :loading="previewLoading" @click="loadPreview">预览</el-button>
+      </div>
+      <JsonBlock v-if="previewData" :value="previewData" />
+      <EmptyHint v-else text="输入章节编号后点击预览" />
+    </el-dialog>
+
+    <!-- 导出结果 -->
+    <el-dialog v-model="exportVisible" title="导出结果" width="760px">
+      <template v-if="exportRes">
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item label="导出目录">{{ exportRes.dir || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="ZIP 路径">{{ exportRes.zip_path || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="导出时间">{{ exportRes.manifest?.exported_at || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="项目名称">{{ exportRes.manifest?.project_name || '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <div class="nf-card-title mt-12">manifest counts</div>
+        <el-table :data="exportCountRows" size="small" max-height="320">
+          <el-table-column label="条目" prop="key" width="220" />
+          <el-table-column label="数量" prop="value" />
+        </el-table>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { get, post, put } from '../api'
+import { fmtCost, fmtNum, fmtTime } from '../format'
+import PageHeader from '../components/PageHeader.vue'
+import StatusTag from '../components/StatusTag.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+import JsonBlock from '../components/JsonBlock.vue'
+
+const route = useRoute()
+const projectId = computed(() => String(route.params.id || ''))
+
+const loading = ref(false)
+const project = ref<any>(null)
+const overview = ref<any>(null)
+
+const editVisible = ref(false)
+const saving = ref(false)
+const editForm = reactive<any>({})
+
+const produceVisible = ref(false)
+const producing = ref(false)
+const produceForm = reactive({ chapter_number: 0, count: 1, priority: 5 })
+
+const previewVisible = ref(false)
+const previewChapter = ref(1)
+const previewLoading = ref(false)
+const previewData = ref<any>(null)
+
+const exporting = ref(false)
+const exportVisible = ref(false)
+const exportRes = ref<any>(null)
+
+const planning = ref(false)
+const pollOn = ref(true)
+let timer: any = null
+
+const chapterStatusRows = computed(() =>
+  Object.entries(overview.value?.chapter_status || {}).map(([status, count]) => ({ status, count })),
+)
+const taskStatusRows = computed(() =>
+  Object.entries(overview.value?.task_status || {}).map(([status, count]) => ({ status, count })),
+)
+const exportCountRows = computed(() => {
+  const counts = exportRes.value?.manifest?.counts || {}
+  return Object.entries(counts).map(([key, value]) => ({ key, value }))
+})
+
+async function loadAll() {
+  loading.value = true
+  try {
+    const [p, o] = await Promise.all([
+      get(`/api/projects/${projectId.value}`),
+      get(`/api/projects/${projectId.value}/overview`),
+    ])
+    project.value = p
+    overview.value = o
+    Object.assign(editForm, {
+      name: p?.name || '',
+      genre: p?.genre || '',
+      description: p?.description || '',
+      target_audience: p?.target_audience || '',
+      style_guide: p?.style_guide || '',
+      total_outline: p?.total_outline || '',
+      core_positioning: p?.core_positioning || '',
+      core_conflict: p?.core_conflict || '',
+      opening_hook: p?.opening_hook || '',
+      target_chapters: p?.target_chapters ?? 200,
+      cost_limit: p?.cost_limit ?? 0,
+      status: p?.status || '',
+    })
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const res: any = await put(`/api/projects/${projectId.value}`, { ...editForm })
+    ElMessage.success('项目已更新')
+    editVisible.value = false
+    project.value = res
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    saving.value = false
+  }
+}
+
+async function autoPlan() {
+  planning.value = true
+  try {
+    await post(`/api/projects/${projectId.value}/auto-plan`)
+    ElMessage.success('策划任务已提交')
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    planning.value = false
+  }
+}
+
+async function produce() {
+  producing.value = true
+  try {
+    const body: any = { count: produceForm.count, priority: produceForm.priority }
+    if (produceForm.chapter_number > 0) body.chapter_number = produceForm.chapter_number
+    await post(`/api/projects/${projectId.value}/produce`, body)
+    ElMessage.success('章节生产任务已提交')
+    produceVisible.value = false
+    loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    producing.value = false
+  }
+}
+
+async function loadPreview() {
+  previewLoading.value = true
+  try {
+    previewData.value = await get(`/api/projects/${projectId.value}/context-preview`, {
+      chapter_number: previewChapter.value,
+    })
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+async function doExport() {
+  exporting.value = true
+  try {
+    exportRes.value = await get(`/api/projects/${projectId.value}/export`)
+    exportVisible.value = true
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    exporting.value = false
+  }
+}
+
+function hasActiveTasks(): boolean {
+  const ts = overview.value?.task_status || {}
+  return ['PENDING', 'RUNNING', 'REVIEWING', 'REVISING'].some((s) => Number(ts[s] || 0) > 0)
+}
+
+function startPoll() {
+  stopPoll()
+  timer = setInterval(async () => {
+    if (!pollOn.value || !hasActiveTasks()) return
+    try {
+      overview.value = await get(`/api/projects/${projectId.value}/overview`)
+    } catch (e) {
+      /* 忽略轮询错误，拦截器已提示 */
+    }
+  }, 3000)
+}
+
+function stopPoll() {
+  if (timer) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
+onMounted(() => {
+  loadAll()
+  startPoll()
+})
+
+onBeforeUnmount(stopPoll)
+</script>

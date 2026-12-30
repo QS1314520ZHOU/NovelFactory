@@ -1,0 +1,477 @@
+<template>
+  <div>
+    <PageHeader
+      title="发布管理"
+      description="发布包生成、发布前检查、待发布队列与人工发布结果回填"
+    >
+      <template #actions>
+        <el-button type="primary" :loading="preparing" @click="openPrepare">生成发布包</el-button>
+        <el-button :loading="loading" @click="loadTab">刷新</el-button>
+      </template>
+    </PageHeader>
+
+    <div class="notice-banner">
+      <b>未获得番茄小说平台正式授权：</b>系统仅生成发布包并停留在待发布（PUBLISH_PENDING），自动发布一律被拒绝，
+      需人工在官方作者后台发布后回填结果。任何“尝试自动发布”操作都会被后端拒绝。
+    </div>
+
+    <el-tabs v-model="tab" @tab-change="loadTab">
+      <el-tab-pane label="发布任务" name="jobs">
+        <div class="nf-card">
+          <div class="toolbar">
+            <el-select v-model="jobFilter.project_id" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reloadJobs">
+              <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+            </el-select>
+            <el-select v-model="jobFilter.status" placeholder="状态" clearable style="width: 180px" @change="reloadJobs">
+              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="s" :value="s" />
+            </el-select>
+            <el-button type="primary" @click="reloadJobs">查询</el-button>
+          </div>
+          <el-table :data="jobs" v-loading="loading">
+            <el-table-column label="任务" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-link type="primary" @click="openJob(row)">{{ row._id }}</el-link>
+                <div class="text-muted">{{ row.project_name || row.project_id }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="160">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="章节数" width="90">
+              <template #default="{ row }">{{ row.chapter_count ?? '—' }}</template>
+            </el-table-column>
+            <el-table-column label="创建时间" width="165">
+              <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="230" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" type="primary" text @click="openJob(row)">详情</el-button>
+                <el-button size="small" text @click="openPackage(row)">发布包</el-button>
+                <el-button size="small" text :loading="downloading === row._id" @click="download(row)">下载 ZIP</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!loading && !jobs.length" text="暂无发布任务，点击右上角生成发布包" />
+          <Pager v-model:page="jobPage" v-model:page-size="jobPageSize" :total="jobTotal" @change="loadJobs" />
+        </div>
+      </el-tab-pane>
+
+      <el-tab-pane label="发布记录" name="records">
+        <div class="nf-card">
+          <div class="toolbar">
+            <el-tag
+              v-for="(n, s) in recordStatusCounts"
+              :key="s"
+              :type="stateTag(String(s))"
+              effect="plain"
+              style="cursor: pointer; margin-right: 6px"
+              @click="toggleRecordStatus(String(s))"
+            >
+              {{ s }} ({{ n }})
+            </el-tag>
+            <el-select v-model="recordFilter.project_id" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reloadRecords">
+              <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+            </el-select>
+            <el-select v-model="recordFilter.status" placeholder="状态" clearable style="width: 180px" @change="reloadRecords">
+              <el-option v-for="s in ['PUBLISH_PENDING', 'PUBLISHED', 'FAILED']" :key="s" :label="s" :value="s" />
+            </el-select>
+            <el-button type="primary" @click="reloadRecords">查询</el-button>
+          </div>
+          <el-table :data="records" v-loading="loading">
+            <el-table-column label="章节" min-width="170" show-overflow-tooltip>
+              <template #default="{ row }">
+                第{{ row.chapter_number ?? '—' }}章
+                <div class="text-muted">{{ row.project_name || row.project_id }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="170">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="标题" min-width="170" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.title || row.chapter_title || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="发布 URL" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">
+                <a v-if="row.url" :href="row.url" target="_blank" style="color: #409eff">{{ row.url }}</a>
+                <span v-else class="text-muted">—</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="失败原因" min-width="200" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.failure_reason || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="更新时间" width="165">
+              <template #default="{ row }">{{ fmtTime(row.updated_at || row.created_at) }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="270" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" type="success" text @click="openMarkPublished(row)">回填已发布</el-button>
+                <el-button size="small" type="warning" text @click="openMarkFailed(row)">记录失败</el-button>
+                <el-button size="small" type="danger" text @click="attemptAuto(row)">尝试自动发布</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <EmptyHint v-if="!loading && !records.length" text="暂无发布记录" />
+          <Pager v-model:page="recPage" v-model:page-size="recPageSize" :total="recTotal" @change="loadRecords" />
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 准备发布包 -->
+    <el-dialog v-model="prepareVisible" title="生成发布包（prepare）" width="520px">
+      <el-form label-width="100px">
+        <el-form-item label="选择项目" required>
+          <el-select v-model="prepareProjectId" filterable>
+            <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <div class="text-muted">将对已归档章节执行发布前检查并生成发布包，记录保持 PUBLISH_PENDING 待发布状态。</div>
+      <template #footer>
+        <el-button @click="prepareVisible = false">取消</el-button>
+        <el-button type="primary" :loading="preparing" @click="doPrepare">生成</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 任务详情 -->
+    <el-dialog v-model="jobVisible" title="发布任务详情" width="860px">
+      <div v-loading="jobLoading">
+        <template v-if="jobDetail">
+          <el-descriptions :column="2" border size="small">
+            <el-descriptions-item label="任务 ID" :span="2">{{ jobDetail._id }}</el-descriptions-item>
+            <el-descriptions-item label="状态"><StatusTag :value="jobDetail.status" /></el-descriptions-item>
+            <el-descriptions-item label="章节数">{{ (jobDetail.records || []).length }}</el-descriptions-item>
+            <el-descriptions-item label="包路径" :span="2">{{ jobDetail.package_path || '尚未生成' }}</el-descriptions-item>
+            <el-descriptions-item label="创建时间">{{ fmtTime(jobDetail.created_at) }}</el-descriptions-item>
+            <el-descriptions-item label="更新时间">{{ fmtTime(jobDetail.updated_at) }}</el-descriptions-item>
+          </el-descriptions>
+          <div class="nf-card-title mt-12">章节发布记录</div>
+          <el-table :data="jobDetail.records || []" size="small" max-height="320">
+            <el-table-column label="章" width="70" prop="chapter_number" />
+            <el-table-column label="状态" width="160">
+              <template #default="{ row }"><StatusTag :value="row.status" /></template>
+            </el-table-column>
+            <el-table-column label="标题" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.title || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="URL" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.url || '—' }}</template>
+            </el-table-column>
+          </el-table>
+        </template>
+      </div>
+    </el-dialog>
+
+    <!-- 发布包 -->
+    <el-dialog v-model="pkgVisible" title="发布包内容" width="900px">
+      <div v-loading="pkgLoading">
+        <template v-if="pkg">
+          <div class="notice-banner">{{ pkg.note || '自动发布不可用，需人工在官方作者后台发布。' }}</div>
+          <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
+            <el-descriptions-item label="meta">
+              <JsonBlock :value="pkg.meta || {}" />
+            </el-descriptions-item>
+            <el-descriptions-item label="checks">
+              <JsonBlock :value="pkg.checks || {}" />
+            </el-descriptions-item>
+          </el-descriptions>
+          <div class="nf-card-title">manifest</div>
+          <JsonBlock :value="pkg.manifest || {}" />
+          <div class="nf-card-title mt-12">文件列表（{{ (pkg.files || []).length }}）</div>
+          <el-table :data="pkg.files || []" size="small" max-height="220">
+            <el-table-column label="路径" prop="path" min-width="300" />
+            <el-table-column label="大小(字节)" width="130" prop="size" />
+          </el-table>
+          <div class="nf-card-title mt-12">publish_info.md</div>
+          <div class="nf-prose">{{ pkg.publish_info || '暂无内容' }}</div>
+        </template>
+      </div>
+    </el-dialog>
+
+    <!-- 回填已发布 -->
+    <el-dialog v-model="markPubVisible" title="回填已发布结果" width="560px">
+      <el-form label-width="110px">
+        <el-form-item label="发布结果">
+          <el-input v-model="markPubForm.result" placeholder="如：已发布、部分发布" />
+        </el-form-item>
+        <el-form-item label="发布 URL">
+          <el-input v-model="markPubForm.url" placeholder="官方作品页链接（可留空）" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="markPubVisible = false">取消</el-button>
+        <el-button type="primary" :loading="marking" @click="doMarkPublished">提交</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 记录失败 -->
+    <el-dialog v-model="markFailVisible" title="记录发布失败" width="560px">
+      <el-form label-width="110px">
+        <el-form-item label="失败原因" required>
+          <el-input v-model="markFailForm.failure_reason" type="textarea" :rows="4" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="markFailVisible = false">取消</el-button>
+        <el-button type="primary" :loading="marking" @click="doMarkFailed">提交</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 自动发布被拒绝 -->
+    <el-dialog v-model="denyVisible" title="自动发布被拒绝" width="640px">
+      <div class="notice-banner" style="white-space: pre-wrap">{{ denyText }}</div>
+      <div class="text-muted">
+        系统不提供任何非官方自动发布能力：请在官方作者后台人工发布后，使用“回填已发布”记录结果。
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="denyVisible = false">我知道了</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { get, post, downloadBlob } from '../api'
+import { fmtTime, itemsOf } from '../format'
+import store from '../store'
+import PageHeader from '../components/PageHeader.vue'
+import Pager from '../components/Pager.vue'
+import StatusTag from '../components/StatusTag.vue'
+import EmptyHint from '../components/EmptyHint.vue'
+import JsonBlock from '../components/JsonBlock.vue'
+
+const loading = ref(false)
+const tab = ref('jobs')
+
+const jobs = ref<any[]>([])
+const jobPage = ref(1)
+const jobPageSize = ref(10)
+const jobTotal = ref(0)
+const jobFilter = reactive({ project_id: '', status: '' })
+
+const records = ref<any[]>([])
+const recPage = ref(1)
+const recPageSize = ref(15)
+const recTotal = ref(0)
+const recordStatusCounts = ref<Record<string, number>>({})
+const recordFilter = reactive({ project_id: '', status: '' })
+
+const preparing = ref(false)
+const prepareVisible = ref(false)
+const prepareProjectId = ref('')
+
+const jobVisible = ref(false)
+const jobLoading = ref(false)
+const jobDetail = ref<any>(null)
+
+const pkgVisible = ref(false)
+const pkgLoading = ref(false)
+const pkg = ref<any>(null)
+
+const downloading = ref('')
+
+const markPubVisible = ref(false)
+const markFailVisible = ref(false)
+const marking = ref(false)
+const markTarget = ref<any>(null)
+const markPubForm = reactive({ result: '', url: '' })
+const markFailForm = reactive({ failure_reason: '' })
+
+const denyVisible = ref(false)
+const denyText = ref('')
+
+function stateTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
+  return ({ PUBLISH_PENDING: 'warning', PUBLISHED: 'success', FAILED: 'danger' } as any)[s] || 'info'
+}
+
+function reloadJobs() {
+  jobPage.value = 1
+  loadJobs()
+}
+
+function reloadRecords() {
+  recPage.value = 1
+  loadRecords()
+}
+
+function toggleRecordStatus(s: string) {
+  recordFilter.status = recordFilter.status === s ? '' : s
+  reloadRecords()
+}
+
+function loadTab() {
+  if (tab.value === 'jobs') loadJobs()
+  else loadRecords()
+}
+
+async function loadJobs() {
+  loading.value = true
+  try {
+    const data: any = await get('/api/publishing/jobs', {
+      page: jobPage.value,
+      page_size: jobPageSize.value,
+      project_id: jobFilter.project_id,
+      status: jobFilter.status,
+    })
+    jobs.value = itemsOf(data)
+    jobTotal.value = data?.total ?? jobs.value.length
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadRecords() {
+  loading.value = true
+  try {
+    const data: any = await get('/api/publishing/records', {
+      page: recPage.value,
+      page_size: recPageSize.value,
+      project_id: recordFilter.project_id,
+      status: recordFilter.status,
+    })
+    records.value = itemsOf(data)
+    recTotal.value = data?.total ?? records.value.length
+    recordStatusCounts.value = data?.status_counts || {}
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    loading.value = false
+  }
+}
+
+function openPrepare() {
+  prepareProjectId.value = store.currentProjectId
+  prepareVisible.value = true
+}
+
+async function doPrepare() {
+  if (!prepareProjectId.value) {
+    ElMessage.warning('请选择项目')
+    return
+  }
+  preparing.value = true
+  try {
+    await post('/api/publishing/prepare', { project_id: prepareProjectId.value })
+    ElMessage.success('发布包已生成，记录保持待发布状态')
+    prepareVisible.value = false
+    tab.value = 'jobs'
+    loadJobs()
+    loadRecords()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    preparing.value = false
+  }
+}
+
+async function openJob(row: any) {
+  jobVisible.value = true
+  jobDetail.value = null
+  jobLoading.value = true
+  try {
+    jobDetail.value = await get(`/api/publishing/jobs/${row._id}`)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    jobLoading.value = false
+  }
+}
+
+async function openPackage(row: any) {
+  pkgVisible.value = true
+  pkg.value = null
+  pkgLoading.value = true
+  try {
+    pkg.value = await get(`/api/publishing/jobs/${row._id}/package`)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    pkgLoading.value = false
+  }
+}
+
+async function download(row: any) {
+  downloading.value = row._id
+  try {
+    const ok = await downloadBlob(`/api/publishing/jobs/${row._id}/download`, undefined, `publish_${row._id}.zip`)
+    if (ok) ElMessage.success('下载已开始')
+  } finally {
+    downloading.value = ''
+  }
+}
+
+function openMarkPublished(row: any) {
+  markTarget.value = row
+  markPubForm.result = ''
+  markPubForm.url = ''
+  markPubVisible.value = true
+}
+
+async function doMarkPublished() {
+  marking.value = true
+  try {
+    await post(`/api/publishing/records/${markTarget.value._id}/mark-published`, {
+      result: markPubForm.result || null,
+      url: markPubForm.url || null,
+    })
+    ElMessage.success('已回填发布结果')
+    markPubVisible.value = false
+    loadRecords()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    marking.value = false
+  }
+}
+
+function openMarkFailed(row: any) {
+  markTarget.value = row
+  markFailForm.failure_reason = ''
+  markFailVisible.value = true
+}
+
+async function doMarkFailed() {
+  if (!markFailForm.failure_reason.trim()) {
+    ElMessage.warning('请填写失败原因')
+    return
+  }
+  marking.value = true
+  try {
+    await post(`/api/publishing/records/${markTarget.value._id}/mark-failed`, {
+      failure_reason: markFailForm.failure_reason,
+    })
+    ElMessage.success('已记录发布失败原因')
+    markFailVisible.value = false
+    loadRecords()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    marking.value = false
+  }
+}
+
+async function attemptAuto(row: any) {
+  try {
+    await post(`/api/publishing/records/${row._id}/attempt-auto`)
+  } catch (e: any) {
+    // 后端必定返回 409；拦截器已弹出错误，这里再用对话框完整展示 detail
+    const detail = e?.response?.data?.detail
+    denyText.value =
+      typeof detail === 'string'
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((d: any) => d.msg || JSON.stringify(d)).join('\n')
+          : '自动发布不可用：未获得平台正式授权。'
+    denyVisible.value = true
+  }
+}
+
+onMounted(() => {
+  store.loadProjects()
+  loadJobs()
+  loadRecords()
+})
+</script>

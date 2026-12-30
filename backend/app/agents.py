@@ -1,0 +1,542 @@
+"""专业 Agent 实现：每个 Agent 都有独立提示词、结构化输出与落库逻辑。"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from . import checks
+from .context import build_chapter_context, context_as_prompt
+from .db import Database
+from .llm import LLMJsonError, call_json
+from .utils import count_cjk_words, iso, new_id, now, safe_json_dumps
+
+COMMON_RULES = (
+    "你是中文网络小说生产系统 Novel Factory 的专业 Agent。必须只输出合法 JSON（不要 Markdown 代码围栏、不要额外解释）。"
+    "所有内容必须原创，禁止照搬任何已有作品的人物、情节、世界观和表达。"
+)
+
+
+def S(task: str, role: str, schema: str, extra: str = "") -> str:
+    return f"【任务:{task}】{COMMON_RULES}\n你的角色：{role}。\n{extra}\n输出 JSON 结构：\n{schema}"
+
+
+async def log_agent_run(db: Database, *, project_id: str | None, task_id: str | None, agent: str,
+                        status: str, input_summary: str, output: Any = None, llm: dict | None = None,
+                        error: str | None = None, extra: dict | None = None) -> str:
+    rid = new_id("run_")
+    doc = {
+        "_id": rid, "project_id": project_id, "task_id": task_id, "agent": agent, "status": status,
+        "input_summary": input_summary[:500], "output": output, "error": error,
+        "model_config_id": (llm or {}).get("model_config_id"), "model_name": (llm or {}).get("model_name"),
+        "call_id": (llm or {}).get("call_id"), "prompt_tokens": ((llm or {}).get("usage") or {}).get("prompt_tokens", 0),
+        "completion_tokens": ((llm or {}).get("usage") or {}).get("completion_tokens", 0),
+        "cost": (llm or {}).get("cost", 0.0), "fallback_from": (llm or {}).get("fallback_from"),
+        "latency_ms": (llm or {}).get("latency_ms"), "created_at": now(),
+    }
+    if extra:
+        doc.update(extra)
+    await db.col("agent_runs").insert_one(doc)
+    return rid
+
+
+# ============ 市场研究 ============
+async def market_report_agent(db: Database, *, entries: list[dict], task_id: str | None = None,
+                              project_id: str | None = None) -> dict:
+    system = S("market_report", "市场研究 Agent，负责分析合法采集的番茄小说公开市场数据",
+        '{"title":str,"period":str,"summary":str,'
+        '"hot_genres":[{"genre":str,"heat":0-100,"trend":"上升|平稳|下降","evidence":str}],'
+        '"reader_preferences":[{"preference":str,"evidence":str}],'
+        '"competition_analysis":{"overview":str,"saturated_genres":[str],"opportunities":[str]},'
+        '"homogenization_risks":[str],'
+        '"topic_suggestions":[{"genre":str,"direction":str,"reason":str}],'
+        '"confidence":0-1}',
+        "只能依据输入数据下结论，数据不足时明确说明置信度低，不得编造数据。")
+    user = "以下为市场数据条目（JSON）：\n" + safe_json_dumps(entries[:80], ensure_ascii=False)[:9000]
+    res = await call_json(db, task_type="market_report", agent="market_researcher", system=system,
+                          user=user, project_id=project_id, task_id=task_id, temperature=0.4, max_tokens=3000)
+    await log_agent_run(db, project_id=project_id, task_id=task_id, agent="market_researcher", status="success",
+                        input_summary=f"基于{len(entries)}条市场数据生成报告", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+# ============ 选题 ============
+TOPIC_SCHEMA = ('{"candidates":[{"title":str,"genre":str,"premise":str,"core_conflict":str,"protagonist":str,'
+                '"hook":str,"originality_notes":str,"target_audience":str,'
+                '"scores":{"market_heat":0-100,"competition":0-100,"expandability":0-100,'
+                '"opening_appeal":0-100,"originality":0-100,"compliance_safety":0-100},'
+                '"rationale":str}]}')
+
+TOPIC_WEIGHTS = {"market_heat": 0.20, "competition": 0.15, "expandability": 0.20,
+                 "opening_appeal": 0.20, "originality": 0.15, "compliance_safety": 0.10}
+
+
+def score_topic(scores: dict) -> float:
+    total = 0.0
+    for k, w in TOPIC_WEIGHTS.items():
+        try:
+            v = float(scores.get(k, 0))
+        except Exception:
+            v = 0.0
+        total += max(0.0, min(100.0, v)) * w
+    return round(total, 1)
+
+
+async def topic_agent(db: Database, *, project_id: str | None, market_report: dict | None,
+                      task_id: str | None, round_no: int = 1, avoid_titles: list[str] | None = None) -> dict:
+    system = S("topic_candidates", "选题 Agent，根据市场报告提出原创长篇小说方向并量化评分",
+        TOPIC_SCHEMA,
+        "要求：每轮必须给出恰好 10 个候选方向；评分维度中 competition 越高表示竞争越小、越有蓝海空间；"
+        "compliance_safety 越高表示越安全。避免与已有热门作品雷同，禁止复制具体人物、情节、世界观和表达。")
+    mr_text = safe_json_dumps(market_report or {}, ensure_ascii=False)[:5000] if market_report else "暂无市场报告，请基于公开常识给出差异化原创方向，并降低市场热度评分的确定性。"
+    avoid = "；".join((avoid_titles or [])[:20])
+    user = f"市场研究报告：\n{mr_text}\n\n历史已提出过的方向（请避免重复）：{avoid or '无'}\n请给出第 {round_no} 轮的 10 个候选题材方向。"
+    res = await call_json(db, task_type="topic_selection", agent="topic_selector", system=system, user=user,
+                          project_id=project_id, task_id=task_id, temperature=0.9, max_tokens=5000)
+    parsed = res["parsed"]
+    cands = parsed.get("candidates") if isinstance(parsed, dict) else parsed
+    if not isinstance(cands, list):
+        raise LLMJsonError("选题 Agent 未返回 candidates 列表")
+    batch_id = new_id("batch_")
+    scored = []
+    for c in cands[:10]:
+        scores = c.get("scores") or {}
+        item = {
+            "_id": new_id("topic_"), "batch_id": batch_id, "project_id": project_id, "round": round_no,
+            "title": str(c.get("title", "未命名方向"))[:60], "genre": c.get("genre", ""),
+            "premise": c.get("premise", ""), "core_conflict": c.get("core_conflict", ""),
+            "protagonist": c.get("protagonist", ""), "hook": c.get("hook", ""),
+            "originality_notes": c.get("originality_notes", ""), "target_audience": c.get("target_audience", ""),
+            "scores": {k: float(scores.get(k, 0) or 0) for k in TOPIC_WEIGHTS},
+            "total_score": score_topic(scores), "rationale": c.get("rationale", ""),
+            "status": "candidate", "created_at": now(), "updated_at": now(),
+        }
+        scored.append(item)
+    scored.sort(key=lambda x: x["total_score"], reverse=True)
+    for rank, item in enumerate(scored, start=1):
+        item["ranking"] = rank
+        item["status"] = "shortlisted" if rank <= 3 else "rejected"
+    if not scored:
+        raise LLMJsonError("选题 Agent 返回了空的候选列表")
+    await db.col("topic_candidates").insert_many(scored)
+    await log_agent_run(db, project_id=project_id, task_id=task_id, agent="topic_selector", status="success",
+                        input_summary=f"第{round_no}轮生成{len(scored)}个候选题材", output={"batch_id": batch_id,
+                        "top3": [s["title"] for s in scored[:3]]}, llm=res)
+    return {"batch_id": batch_id, "candidates": scored, "shortlisted": scored[:3]}
+
+
+async def adopt_topic(db: Database, candidate_id: str, project_id: str | None = None) -> dict:
+    cand = await db.col("topic_candidates").find_one({"_id": candidate_id})
+    if not cand:
+        raise ValueError("候选题材不存在")
+    if project_id is None:
+        if cand.get("project_id"):
+            project_id = cand["project_id"]
+        else:
+            project_id = new_id("proj_")
+            await db.col("projects").insert_one({
+                "_id": project_id, "name": f"未命名作品-{new_id()[:6]}", "genre": cand.get("genre", ""),
+                "description": cand.get("premise", ""), "target_audience": cand.get("target_audience", ""),
+                "status": "planning", "total_outline": "", "style_guide": "", "target_chapters": 200,
+                "cost_limit": 0.0, "model_overrides": {}, "created_at": now(), "updated_at": now(),
+            })
+    proj = await db.col("projects").find_one({"_id": project_id})
+    if not proj:
+        raise ValueError("项目不存在")
+    name = (cand.get("title") or proj.get("name") or "未命名作品")[:40]
+    desc = cand.get("premise", "")
+    await db.col("projects").update_one({"_id": project_id}, {"$set": {
+        "name": name, "genre": cand.get("genre", ""), "description": desc,
+        "target_audience": cand.get("target_audience", ""),
+        "topic": {"candidate_id": candidate_id, "title": name, "core_conflict": cand.get("core_conflict", ""),
+                  "hook": cand.get("hook", ""), "protagonist": cand.get("protagonist", ""),
+                  "originality_notes": cand.get("originality_notes", "")},
+        "status": "planning", "updated_at": now()}})
+    await db.col("topic_candidates").update_one({"_id": candidate_id}, {"$set": {
+        "status": "adopted", "project_id": project_id, "updated_at": now()}})
+    # 同批次其余候选题标记为未入选，避免重复采用
+    await db.col("topic_candidates").update_many(
+        {"batch_id": cand.get("batch_id"), "_id": {"$ne": candidate_id}, "status": "shortlisted"},
+        {"$set": {"status": "rejected", "updated_at": now()}})
+    await db.log("topic", f"采用候选题材《{name}》", project_id=project_id, candidate_id=candidate_id)
+    return await db.col("projects").find_one({"_id": project_id})
+
+
+# ============ 总编 / 世界观 / 人物 / 剧情 ============
+async def chief_editor_agent(db: Database, project: dict, task_id: str | None = None) -> dict:
+    system = S("novel_plan", "总编 Agent，负责整本小说的核心定位、核心冲突、开篇卖点、节奏与总体大纲",
+        '{"core_positioning":str,"core_conflict":str,"story_direction":str,"opening_hook":str,'
+        '"pacing_strategy":str,"style_guide":str,"total_outline":str,"target_chapters":int,'
+        '"main_arc":{"title":str,"description":str,"stages":[{"name":str,"chapters":str,"summary":str}]},'
+        '"sub_arcs":[{"title":str,"description":str,"chapters":str}],'
+        '"volume_plan":[{"volume":int,"title":str,"chapters":str,"summary":str}]}',
+        "大纲要能支撑长篇小说连载，阶段清晰、冲突递进、开篇三章必须有强钩子。")
+    user = (f"作品名：{project.get('name')}\n题材：{project.get('genre')}\n简介：{project.get('description')}\n"
+            f"目标读者：{project.get('target_audience')}\n选题信息：{safe_json_dumps(project.get('topic') or {}, ensure_ascii=False)}")
+    res = await call_json(db, task_type="plan_novel", agent="chief_editor", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.8, max_tokens=4000)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="chief_editor", status="success",
+                        input_summary=f"为《{project.get('name')}》设计总体方案", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+async def world_builder_agent(db: Database, project: dict, plan: dict, task_id: str | None = None) -> dict:
+    system = S("world_bible", "世界观 Agent，负责世界背景、规则体系、地点、组织、历史与未解决冲突",
+        '{"world_background":str,"power_system":str,'
+        '"rules":[{"name":str,"description":str,"limits":str}],'
+        '"locations":[{"name":str,"description":str,"significance":str}],'
+        '"organizations":[{"name":str,"description":str,"stance":str}],'
+        '"history":[{"time":str,"event":str,"impact":str}],'
+        '"society":str,"style_guide":str,"unresolved_conflicts":[str]}',
+        "规则必须有明确限制，避免万能设定；世界观需服务于核心冲突。")
+    user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n简介：{project.get('description')}\n"
+            f"总编方案：{safe_json_dumps(plan, ensure_ascii=False)[:5000]}")
+    res = await call_json(db, task_type="world_building", agent="world_builder", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.8, max_tokens=3500)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="world_builder", status="success",
+                        input_summary="构建世界观与规则体系", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+async def character_agent(db: Database, project: dict, plan: dict, bible: dict, task_id: str | None = None) -> dict:
+    system = S("characters", "人物 Agent，负责创建人物档案、性格、动机、语言风格、成长线与人物关系",
+        '{"characters":[{"name":str,"role":"主角|配角|反派|导师|其他","gender":str,"age":str,"identity":str,'
+        '"appearance":str,"personality":str,"motivation":str,"speech_style":str,"abilities":str,"flaws":str,'
+        '"growth_arc":str,"importance":1-10,"initial_state":{"location":str,"condition":str,"goal":str}}],'
+        '"relations":[{"from":str,"to":str,"relation":str,"description":str}]}',
+        "人物 5-7 名，必须包含主角、关键配角与主要对手；每个人物语言风格必须不同。人物姓名必须原创。")
+    user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n总编方案：{safe_json_dumps(plan, ensure_ascii=False)[:3500]}\n"
+            f"世界观：{safe_json_dumps(bible, ensure_ascii=False)[:2500]}")
+    res = await call_json(db, task_type="characters", agent="character_designer", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.85, max_tokens=4000)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="character_designer", status="success",
+                        input_summary="创建人物档案与人物关系", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+async def plot_agent(db: Database, project: dict, plan: dict, bible: dict, characters: list[dict],
+                     arcs: list[dict], existing_plans: list[dict], *, start_chapter: int, count: int,
+                     task_id: str | None = None) -> dict:
+    system = S("chapter_plan", "剧情 Agent，负责设计主线支线推进节奏、章节剧情计划、冲突与伏笔",
+        '{"plans":[{"chapter_number":int,"title":str,"goal":str,"summary":str,'
+        '"scenes":[{"index":int,"location":str,"characters":[str],"purpose":str,"conflict":str,"outcome":str}],'
+        '"key_events":[str],"character_focus":[str],'
+        '"foreshadow_actions":[{"action":"plant|advance|payoff","title":str,"description":str}],'
+        '"ending_hook":str}]}',
+        "每章计划必须推动主线，场景必须有冲突与结果，禁止与前文已发生事件重复。")
+    char_brief = [{"name": c.get("name"), "role": c.get("role"), "personality": c.get("personality")} for c in characters]
+    user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n总体大纲：{(plan.get('total_outline') or project.get('total_outline') or '')[:2000]}\n"
+            f"主线：{safe_json_dumps(plan.get('main_arc'), ensure_ascii=False)[:1000]}\n支线：{safe_json_dumps(plan.get('sub_arcs'), ensure_ascii=False)[:800]}\n"
+            f"人物：{safe_json_dumps(char_brief, ensure_ascii=False)[:1200]}\n"
+            f"未解决冲突：{safe_json_dumps(bible.get('unresolved_conflicts', []), ensure_ascii=False)[:600]}\n"
+            f"已有剧情弧：{safe_json_dumps([{'title': a.get('title'), 'progress': a.get('progress')} for a in arcs], ensure_ascii=False)[:600]}\n"
+            f"已有章节计划摘要：{safe_json_dumps([{'n': p.get('chapter_number'), 'summary': p.get('summary')} for p in existing_plans[-8:]], ensure_ascii=False)[:1500]}\n"
+            f"请从第 {start_chapter} 章开始，连续生成 {count} 章的章节计划（章节号 {start_chapter} 到 {start_chapter + count - 1}）。")
+    res = await call_json(db, task_type="plot_plan", agent="plot_planner", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.85, max_tokens=5000)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="plot_planner", status="success",
+                        input_summary=f"生成第{start_chapter}章起的{count}章计划", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+async def plan_novel(db: Database, project_id: str, *, task_id: str | None = None,
+                     plan_chapters: int | None = None) -> dict:
+    """总编 -> 世界观 -> 人物 -> 主线/支线 -> 前 N 章计划。幂等：已存在则跳过对应步骤。"""
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    settings = await db.get_settings()
+    n_plan = int(plan_chapters or settings.get("initial_plan_chapters", 6))
+    bible = await db.col("story_bibles").find_one({"project_id": project_id})
+    plan = (bible or {}).get("plan") or {}
+    if not plan:
+        plan = await chief_editor_agent(db, project, task_id)
+        await db.col("projects").update_one({"_id": project_id}, {"$set": {
+            "total_outline": plan.get("total_outline", ""), "style_guide": plan.get("style_guide", ""),
+            "core_conflict": plan.get("core_conflict", ""), "core_positioning": plan.get("core_positioning", ""),
+            "opening_hook": plan.get("opening_hook", ""),
+            "target_chapters": int(plan.get("target_chapters") or project.get("target_chapters") or 200),
+            "updated_at": now()}})
+        if bible:
+            await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {"plan": plan, "updated_at": now()}})
+        else:
+            await db.col("story_bibles").insert_one({
+                "_id": new_id("bible_"), "project_id": project_id, "plan": plan, "world_background": "",
+                "power_system": "", "rules": [], "locations": [], "organizations": [], "history": [],
+                "style_guide": plan.get("style_guide", ""), "unresolved_conflicts": [], "facts": [],
+                "version": 1, "created_at": now(), "updated_at": now()})
+            bible = await db.col("story_bibles").find_one({"project_id": project_id})
+    if not bible.get("world_background") and not bible.get("rules"):
+        wb = await world_builder_agent(db, project, plan, task_id)
+        await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {
+            **{k: wb.get(k) for k in ("world_background", "power_system", "rules", "locations", "organizations",
+                                      "history", "style_guide", "unresolved_conflicts")},
+            "society": wb.get("society", ""), "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
+        bible = await db.col("story_bibles").find_one({"project_id": project_id})
+    chars = [c async for c in db.col("characters").find({"project_id": project_id})]
+    if not chars:
+        cd = await character_agent(db, project, plan, bible, task_id)
+        for i, c in enumerate(cd.get("characters", [])[:8]):
+            st = c.get("initial_state") or {}
+            await db.col("characters").insert_one({
+                "_id": new_id("char_"), "project_id": project_id, "name": str(c.get("name", f"人物{i+1}"))[:30],
+                "role": c.get("role", "配角"), "gender": c.get("gender", ""), "age": str(c.get("age", "")),
+                "identity": c.get("identity", ""), "appearance": c.get("appearance", ""),
+                "personality": c.get("personality", ""), "motivation": c.get("motivation", ""),
+                "speech_style": c.get("speech_style", ""), "abilities": c.get("abilities", ""),
+                "flaws": c.get("flaws", ""), "growth_arc": c.get("growth_arc", ""),
+                "importance": int(c.get("importance", 5) or 5),
+                "current_state": {"location": st.get("location", ""), "condition": st.get("condition", "正常"),
+                                  "goal": st.get("goal", c.get("motivation", "")), "knowledge": [], "summary": ""},
+                "first_chapter": 1, "last_updated_chapter": 0, "version": 1,
+                "created_at": now(), "updated_at": now()})
+        names = {c.get("name") for c in cd.get("characters", [])}
+        for r in cd.get("relations", []):
+            if r.get("from") in names and r.get("to") in names and r.get("from") != r.get("to"):
+                await db.col("character_relations").update_one(
+                    {"project_id": project_id, "from_name": r["from"], "to_name": r["to"]},
+                    {"$set": {"relation": r.get("relation", ""), "description": r.get("description", ""),
+                              "since_chapter": 0, "updated_at": now()},
+                     "$setOnInsert": {"_id": new_id("rel_"), "project_id": project_id,
+                                      "from_name": r["from"], "to_name": r["to"], "created_at": now()}},
+                    upsert=True)
+        chars = [c async for c in db.col("characters").find({"project_id": project_id})]
+    arcs = [a async for a in db.col("plot_arcs").find({"project_id": project_id})]
+    if not arcs:
+        main = plan.get("main_arc") or {}
+        if main.get("title"):
+            await db.col("plot_arcs").insert_one({
+                "_id": new_id("arc_"), "project_id": project_id, "arc_type": "main", "title": main.get("title"),
+                "description": main.get("description", ""), "status": "active", "progress": 0, "priority": 1,
+                "stages": main.get("stages", []), "start_chapter": 1, "created_at": now(), "updated_at": now()})
+        for sa in plan.get("sub_arcs", []) or []:
+            await db.col("plot_arcs").insert_one({
+                "_id": new_id("arc_"), "project_id": project_id, "arc_type": "sub", "title": sa.get("title", "支线"),
+                "description": sa.get("description", ""), "status": "active", "progress": 0, "priority": 5,
+                "chapters": sa.get("chapters", ""), "start_chapter": 1, "created_at": now(), "updated_at": now()})
+        arcs = [a async for a in db.col("plot_arcs").find({"project_id": project_id})]
+    existing = [p async for p in db.col("chapter_plans").find({"project_id": project_id}).sort("chapter_number", 1)]
+    have = {p["chapter_number"] for p in existing}
+    next_no = 1
+    while next_no in have:
+        next_no += 1
+    need = [n for n in range(next_no, next_no + n_plan) if n not in have]
+    if need:
+        pp = await plot_agent(db, project, plan, bible, chars, arcs, existing, start_chapter=need[0], count=len(need),
+                              task_id=task_id)
+        saved = 0
+        for p in (pp.get("plans") or [])[:len(need)]:
+            try:
+                cn = int(p.get("chapter_number"))
+            except Exception:
+                continue
+            if cn not in need:
+                continue
+            await db.col("chapter_plans").update_one(
+                {"project_id": project_id, "chapter_number": cn},
+                {"$set": {"title": p.get("title", f"第{cn}章"), "goal": p.get("goal", ""),
+                          "summary": p.get("summary", ""), "scenes": p.get("scenes", []),
+                          "key_events": p.get("key_events", []), "character_focus": p.get("character_focus", []),
+                          "foreshadow_actions": p.get("foreshadow_actions", []), "ending_hook": p.get("ending_hook", ""),
+                          "updated_at": now()},
+                 "$setOnInsert": {"_id": new_id("plan_"), "project_id": project_id, "chapter_number": cn,
+                                  "status": "planned", "created_at": now()}}, upsert=True)
+            saved += 1
+        if saved == 0:
+            raise LLMJsonError("剧情 Agent 未返回有效的章节计划")
+    await db.col("projects").update_one({"_id": project_id}, {"$set": {"status": "writing", "updated_at": now()}})
+    return {"project_id": project_id, "characters": len(chars), "arcs": len(arcs),
+            "planned_chapters": [n for n in range(1, next_no + len(need)) if n in have or n in need]}
+
+
+# ============ 场景计划 / 主笔 / 返工 ============
+async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict:
+    system = S("scene_plan", "主笔 Agent 的场景规划阶段，为本章设计 3-5 个有叙事作用的场景",
+        '{"scenes":[{"index":int,"title":str,"location":str,"time":str,"characters":[str],"pov":str,'
+        '"purpose":str,"conflict":str,"turning_point":str,"outcome":str}]}',
+        "每个场景必须推进剧情、人物或信息；禁止无作用场景。")
+    user = context_as_prompt(ctx) + "\n请为本章设计场景计划。"
+    res = await call_json(db, task_type="scene_plan", agent="writer", system=system, user=user,
+                          project_id=ctx["project_id"], task_id=task_id, temperature=0.7, max_tokens=2000)
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
+                        input_summary=f"第{ctx['chapter_number']}章场景计划", output=res["parsed"], llm=res,
+                        extra={"stage": "scene_plan"})
+    return res["parsed"]
+
+
+WRITER_RULES = (
+    "写作要求：1) 必须写成完整的小说正文（场景、动作、对话、细节），禁止写成剧情梗概或大纲式叙述；"
+    "2) 不得用空洞抒情、反复总结情绪、滥用心理独白凑字数；3) 不同人物说话方式必须符合其身份与语言风格；"
+    "4) 不得重复上一章已经表达的信息，不得机械使用相同开头结尾；5) 不得修改既定世界观规则与人物当前状态"
+    "（人物状态以上下文“人物当前状态”为准，例如重伤/昏迷/死亡的人物不能无解释地正常行动）；"
+    "6) 每个场景必须有冲突或信息变化；7) 与本章计划一致并自然衔接上一章结尾；"
+    "8) 正文 2500-4000 字，使用中文全角标点，段落之间用 \\n\\n 分隔。"
+)
+
+
+async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str | None) -> dict:
+    system = S("chapter_draft", "主笔 Agent，负责根据故事圣经与场景计划创作章节正文", '{"title":str,"content":str}', WRITER_RULES)
+    user = (context_as_prompt(ctx) + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
+            + f"\n请创作第 {ctx['chapter_number']} 章完整正文。")
+    res = await call_json(db, task_type="chapter_draft", agent="writer", system=system, user=user,
+                          project_id=ctx["project_id"], task_id=task_id, temperature=0.9, max_tokens=8192)
+    parsed = res["parsed"]
+    content = str(parsed.get("content", "")).strip()
+    if not content:
+        raise LLMJsonError("主笔 Agent 返回了空正文")
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
+                        input_summary=f"第{ctx['chapter_number']}章正文草稿", output={"title": parsed.get("title"),
+                        "word_count": count_cjk_words(content)}, llm=res, extra={"stage": "draft"})
+    return {"title": str(parsed.get("title") or f"第{ctx['chapter_number']}章")[:60], "content": content,
+            "llm": res}
+
+
+async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict], round_no: int,
+                        task_id: str | None) -> dict:
+    system = S("revise_chapter", "主笔 Agent 的返工阶段，根据审稿意见逐条修复问题并输出完整修订正文",
+        '{"title":str,"content":str,"changes":[{"issue":str,"fix":str}]}',
+        WRITER_RULES + " 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点。")
+    user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft[-6000:]}\n【审稿意见（第{round_no}轮返工）】\n"
+            + safe_json_dumps(issues, ensure_ascii=False)[:4000] + "\n请输出修订后的完整正文（不要只给修改片段）。")
+    res = await call_json(db, task_type="chapter_revise", agent="writer", system=system, user=user,
+                          project_id=ctx["project_id"], task_id=task_id, temperature=0.85, max_tokens=8192)
+    parsed = res["parsed"]
+    content = str(parsed.get("content", "")).strip()
+    if not content:
+        raise LLMJsonError("返工 Agent 返回了空正文")
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
+                        input_summary=f"第{ctx['chapter_number']}章第{round_no}轮返工", output={
+                            "title": parsed.get("title"), "word_count": count_cjk_words(content),
+                            "changes": parsed.get("changes", [])}, llm=res, extra={"stage": "revision", "round": round_no})
+    return {"title": str(parsed.get("title") or ctx.get("chapter_plan", {}).get("title") or f"第{ctx['chapter_number']}章")[:60],
+            "content": content, "changes": parsed.get("changes", []), "llm": res}
+
+
+# ============ 质量审查 ============
+QUALITY_DIMS = [("plot_advance", "情节推进"), ("character", "人物表现"), ("language", "语言自然度"),
+                ("scene_detail", "场景细节"), ("readability", "阅读吸引力"), ("coherence", "前后连贯性")]
+
+
+async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None,
+                               round_no: int, version_number: int) -> dict:
+    system = S("quality_review", "质量审查 Agent，独立审稿人，六维度评分并给出原文证据",
+        '{"scores":{"plot_advance":0-100,"character":0-100,"language":0-100,"scene_detail":0-100,'
+        '"readability":0-100,"coherence":0-100},'
+        '"issues":[{"type":"剧情逻辑|人物一致性|语言质量|重复表达|章节结构|内容完整性|设定矛盾|时间线矛盾",'
+        '"severity":"critical|major|minor","evidence":"必须引用原文句子","location":"段落/位置","suggestion":"具体修改建议"}],'
+        '"summary":str}',
+        "必须逐条对照上下文中的人物当前状态、时间线、已发生事实、本章计划进行检查，发现矛盾必须指出并引用原文证据；"
+        "不得只给笼统评分。没有问题时 issues 为空数组。")
+    user = (context_as_prompt(ctx) + f"\n【待审章节】《{title}》\n{text[:9000]}\n"
+            f"请审查以上章节（第 {round_no} 轮审稿），严格输出 JSON。")
+    res = await call_json(db, task_type="quality_review", agent="quality_reviewer", system=system, user=user,
+                          project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=6000)
+    parsed = res["parsed"]
+    raw_scores = parsed.get("scores") or {}
+    scores = {}
+    for key, _label in QUALITY_DIMS:
+        try:
+            scores[key] = max(0.0, min(100.0, float(raw_scores.get(key, 0))))
+        except Exception:
+            scores[key] = 0.0
+    total = round(sum(scores.values()) / len(QUALITY_DIMS), 1)
+    issues = [i for i in (parsed.get("issues") or []) if isinstance(i, dict)]
+    for it in issues:
+        it.setdefault("type", "其他")
+        it.setdefault("severity", "minor")
+        it.setdefault("evidence", "")
+        it.setdefault("location", "")
+        it.setdefault("suggestion", "")
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="quality_reviewer", status="success",
+                        input_summary=f"第{ctx['chapter_number']}章 v{version_number} 第{round_no}轮质量审查",
+                        output={"scores": scores, "total": total, "issues": issues}, llm=res)
+    return {"scores": scores, "llm_total": total, "issues": issues, "summary": parsed.get("summary", ""), "llm": res}
+
+
+async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
+                                   round_no: int, version_number: int, compare_docs: list[dict],
+                                   sources: list[dict] | None = None) -> dict:
+    system = S("originality_review", "原创性审查 Agent，检查项目内章节重复、跨项目相似、引用来源与过度借鉴",
+        '{"risk_level":"低|中|高","similarities":[{"source":str,"evidence":str,"similarity":str}],'
+        '"issues":[{"type":str,"severity":"critical|major|minor","evidence":str,"suggestion":str}],"summary":str}',
+        "检测结果不是绝对原创证明，不得声称绝对原创；不得以规避平台 AI 检测为目标。")
+    user = (context_as_prompt(ctx) + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
+            f"【系统相似度初筛（8-gram 片段重合）】{safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]}\n"
+            f"【已知来源引用记录】{safe_json_dumps((sources or [])[:10], ensure_ascii=False)[:800]}\n请输出原创性审查 JSON。")
+    res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
+                          user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
+    parsed = res["parsed"]
+    issues = [i for i in (parsed.get("issues") or []) if isinstance(i, dict)]
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="originality_reviewer",
+                        status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 原创性审查",
+                        output={"risk_level": parsed.get("risk_level"), "issues": issues}, llm=res)
+    return {"risk_level": parsed.get("risk_level", "低"), "similarities": parsed.get("similarities", []),
+            "issues": issues, "summary": parsed.get("summary", ""), "llm": res}
+
+
+async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
+                                  round_no: int, version_number: int) -> dict:
+    system = S("compliance_review", "合规审查 Agent，独立执行且一票否决：法律法规、平台内容要求、未成年人保护、版权与人物侵权",
+        '{"passed":bool,"risk_level":"无|低|中|高",'
+        '"violations":[{"category":"法律法规|平台内容要求|未成年人保护|版权侵权|人物侵权|其他",'
+        '"severity":"critical|major|minor","evidence":"引用原文","reason":str,"suggestion":str}],"summary":str}',
+        "存在任何 critical 或 major 违规时必须 passed=false。依据中国法律法规与番茄小说平台通用内容规范审查；"
+        "对无法确定的问题标注为 minor 并建议人工复核。")
+    user = (context_as_prompt(ctx) + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n请输出合规审查 JSON。")
+    res = await call_json(db, task_type="compliance_review", agent="compliance_reviewer", system=system,
+                          user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000)
+    parsed = res["parsed"]
+    violations = [v for v in (parsed.get("violations") or []) if isinstance(v, dict)]
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="compliance_reviewer",
+                        status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 合规审查",
+                        output={"passed": parsed.get("passed"), "violations": violations}, llm=res)
+    return {"passed": bool(parsed.get("passed", False)), "risk_level": parsed.get("risk_level", "低"),
+            "violations": violations, "summary": parsed.get("summary", ""), "llm": res}
+
+
+# ============ 记忆管理 ============
+async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None) -> dict:
+    system = S("memory_extract", "记忆管理 Agent，从已通过审查的章节中提取结构化事实并更新长期记忆",
+        '{"summary":str,"characters_appearing":[str],'
+        '"events":[{"event":str,"event_type":"主线|支线|人物|伏笔|其他","characters":[str]}],'
+        '"character_changes":[{"character":str,"field":"location|condition|goal|knowledge|relation","from":str,"to":str,"reason":str}],'
+        '"timeline":[{"time_marker":str,"event":str}],'
+        '"foreshadow_changes":[{"title":str,"action":"plant|advance|resolve","description":str}],'
+        '"facts":[str],"unresolved_conflicts":[str]}',
+        "只提取正文中明确发生的事实；character_changes 必须如实反映本章结束时人物状态变化（例如受伤、失去物品、得知秘密、位置变化）。")
+    user = (context_as_prompt(ctx) + f"\n【已定稿章节】《{title}》\n{text[:9000]}\n"
+            f"请提取第 {ctx['chapter_number']} 章的记忆更新 JSON。")
+    res = await call_json(db, task_type="memory_extract", agent="memory_manager", system=system, user=user,
+                          project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=4000)
+    await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="memory_manager", status="success",
+                        input_summary=f"第{ctx['chapter_number']}章记忆提取", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+# ============ 发布管理 ============
+async def publishing_meta_agent(db: Database, project: dict, chapters: list[dict], task_id: str | None = None) -> dict:
+    system = S("publishing_meta", "发布管理 Agent，生成番茄小说平台发布用的书名、简介与标签，并检查合规与吸引力",
+        '{"title":str,"description":str,"tags":[str],"checklist":{"title_ok":bool,"description_ok":bool,"tags_ok":bool},"notes":str}',
+        "书名 6-15 字，简介 100-200 字，标签 3-5 个；不得夸大或使用违规词。")
+    user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n简介：{project.get('description')}\n"
+            f"章节摘要：{safe_json_dumps([{'n': c.get('chapter_number'), 'title': c.get('title'), 'summary': c.get('summary')} for c in chapters], ensure_ascii=False)[:2500]}")
+    res = await call_json(db, task_type="publishing_meta", agent="publishing_manager", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.6, max_tokens=1500)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="publishing_manager", status="success",
+                        input_summary="生成发布元数据", output=res["parsed"], llm=res)
+    return res["parsed"]
+
+
+# ============ 运营分析 ============
+async def ops_analyst_agent(db: Database, project: dict, metrics: list[dict], cost_summary: dict,
+                            task_id: str | None = None) -> dict:
+    system = S("ops_advice", "运营分析 Agent，只依据真实导入的数据给出创作调整建议，数据不足时明确说明未知",
+        '{"summary":str,"findings":[{"metric":str,"observation":str,"evidence":str}],'
+        '"suggestions":[{"area":"题材|节奏|人物|更新|成本","advice":str,"reason":str,"priority":"高|中|低"}]}',
+        "禁止编造阅读量、留存或收益；没有数据就回答“数据未知，无法判断”。")
+    user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n实际运营数据：{safe_json_dumps(metrics, ensure_ascii=False)[:4000]}\n"
+            f"成本汇总：{safe_json_dumps(cost_summary, ensure_ascii=False)[:1000]}")
+    res = await call_json(db, task_type="ops_analysis", agent="ops_analyst", system=system, user=user,
+                          project_id=project["_id"], task_id=task_id, temperature=0.3, max_tokens=2500)
+    await log_agent_run(db, project_id=project["_id"], task_id=task_id, agent="ops_analyst", status="success",
+                        input_summary="基于真实数据分析并给出建议", output=res["parsed"], llm=res)
+    return res["parsed"]
