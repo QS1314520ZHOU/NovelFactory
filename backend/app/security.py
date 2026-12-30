@@ -63,7 +63,7 @@ def mask_key(api_key: str | None = None, token: str | None = None) -> str:
 
 def redact(text: str, secrets: list[str] | None = None) -> str:
     """日志脱敏：替换任何疑似 key 与显式传入的密钥串。"""
-    if not text:
+    if not text or not isinstance(text, str):
         return text
     out = text
     for s in secrets or []:
@@ -72,5 +72,32 @@ def redact(text: str, secrets: list[str] | None = None) -> str:
     import re
     out = re.sub(r"sk-[A-Za-z0-9_\-]{6,}", "sk-***REDACTED***", out)
     out = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+", r"\1***REDACTED***", out)
-    out = re.sub(r"(?i)(api[_-]?key\s*[:=]\s*)[^\s,;\"']+", r"\1***REDACTED***", out)
+    out = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1***REDACTED***", out)
+    out = re.sub(
+        r"(?i)((?:api[_-]?key|x-api-key|token|secret|password|passwd|authorization)"
+        r"\s*[:=]\s*)[^\s,;\"']+", r"\1***REDACTED***", out)
+    out = re.sub(
+        r"(?i)(\"?(?:api[_-]?key|x-api-key|token|secret|password)\"?\s*:\s*\")"
+        r"[^\"]+(\")", r"\1***REDACTED***\2", out)
     return out
+
+
+_SENSITIVE_KEY = None
+
+
+def redact_value(value, key: str = ""):
+    """递归脱敏：dict/list 嵌套值、敏感键名整值遮蔽、字符串内 key 模式脱敏。"""
+    global _SENSITIVE_KEY
+    if _SENSITIVE_KEY is None:
+        import re
+        _SENSITIVE_KEY = re.compile(
+            r"(?i)api[_-]?key|x-api-key|token|secret|password|passwd|authorization|credential")
+    if key and _SENSITIVE_KEY.search(key):
+        return "***REDACTED***"
+    if isinstance(value, dict):
+        return {k: redact_value(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v) for v in value]
+    if isinstance(value, str):
+        return redact(value)
+    return value

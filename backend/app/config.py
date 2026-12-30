@@ -72,6 +72,14 @@ DEFAULT_SETTINGS: dict = {
     "default_temperature": 0.8,
 }
 
+# 可分配模型的任务类型键（model_assignments / model_overrides 校验用）
+MODEL_TASK_TYPES = (
+    "market_report", "topic_selection", "plan_novel", "world_building",
+    "characters", "plot_plan", "scene_plan", "chapter_draft", "chapter_revise",
+    "quality_review", "originality_review", "compliance_review",
+    "memory_extract", "publishing_meta", "ops_analysis",
+)
+
 # 每个 Agent 对应的任务类型（用于按任务分配模型）
 AGENT_ROLES: dict[str, dict] = {
     "orchestrator": {"name": "项目总控", "description": "管理项目、分配任务、控制优先级、处理失败与成本统计"},

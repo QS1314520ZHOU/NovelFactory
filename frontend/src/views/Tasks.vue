@@ -280,7 +280,7 @@ function reset() {
   reload()
 }
 
-async function load() {
+async function load(silent = false) {
   loading.value = true
   try {
     const data: any = await get('/api/tasks', {
@@ -290,7 +290,7 @@ async function load() {
       project_id: projectId.value,
       task_type: taskType.value,
       status: status.value,
-    })
+    }, { silent })
     items.value = itemsOf(data)
     total.value = data?.total ?? items.value.length
     statusCounts.value = data?.status_counts || {}
@@ -319,7 +319,7 @@ async function openDetail(row: any) {
 async function act(row: any, action: 'pause' | 'resume' | 'retry' | 'cancel') {
   try {
     await post(`/api/tasks/${row._id}/${action}`)
-    ElMessage.success(`已执行：${action}`)
+    ElMessage.success(`已执行：${{ pause: '暂停', resume: '恢复', retry: '重试', cancel: '取消' }[action]}`)
     load()
     if (detailVisible.value && current.value?._id === row._id) openDetail(row)
   } catch (e) {
@@ -368,7 +368,7 @@ async function create() {
 function startPoll() {
   stopPoll()
   timer = setInterval(() => {
-    if (autoRefresh.value && !detailVisible.value) load()
+    if (autoRefresh.value && !detailVisible.value) load(true)
   }, 3000)
 }
 

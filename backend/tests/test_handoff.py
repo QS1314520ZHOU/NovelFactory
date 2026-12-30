@@ -65,6 +65,35 @@ async def test_thinking_400_retry_without_param(api):
 
 
 @pytest.mark.anyio
+async def test_reasoning_effort_sent_and_400_retry_without_param(api):
+    db = api["db"]
+    # reasoning_effort=none 应下发；网关拒绝该可选参数时去参同模型重试，不切备用
+    await db.col("model_configs").update_one(
+        {"_id": db.primary_id}, {"$set": {"reasoning_effort": "none"}})
+    STATE.reject_reasoning_effort_models = {"mock-primary"}
+    res = await call_llm(db, task_type="chapter_draft", agent="writer",
+                         messages=[{"role": "user", "content": "请只回复：OK"}])
+    assert res["content"] == "OK"
+    assert res["model_name"] == "mock-primary" and res["fallback_from"] is None
+    bodies = [b for b in STATE.bodies if b.get("model") == "mock-primary"]
+    assert len(bodies) == 2
+    assert bodies[0].get("reasoning_effort") == "none"
+    assert "reasoning_effort" not in bodies[1] and "thinking" not in bodies[1]
+    # API 校验：非法枚举 422，合法值可存取
+    client, base = api["client"], api["api"]
+    r = await client.post(base + "/models", json={
+        "name": "推理强度测试模型", "base_url": api["mock_server"]["base_url"],
+        "model_name": "mock-primary", "api_key": "sk-test-123456",
+        "reasoning_effort": "bogus"})
+    assert r.status_code == 422
+    m = data(await client.post(base + "/models", json={
+        "name": "推理强度测试模型", "base_url": api["mock_server"]["base_url"],
+        "model_name": "mock-primary", "api_key": "sk-test-123456",
+        "reasoning_effort": "none"}))
+    assert m["reasoning_effort"] == "none"
+
+
+@pytest.mark.anyio
 async def test_anthropic_never_sends_thinking(api, monkeypatch):
     import app.llm as llm
     captured = {}
@@ -93,6 +122,26 @@ async def test_anthropic_never_sends_thinking(api, monkeypatch):
             captured["url"] = url
             captured["body"] = json
             return FakeResp()
+
+        def stream(self, method, url, json=None, headers=None):
+            captured["url"] = url
+            captured["body"] = json
+            outer = self
+
+            class _Stream:
+                status_code = 200
+                headers = {}
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def aiter_bytes(self):
+                    yield b'{"content": [{"type": "text", "text": "OK"}], "usage": {"input_tokens": 3, "output_tokens": 2}, "stop_reason": "end_turn"}'
+
+            return _Stream()
 
     monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
     cfg = {"provider_type": "anthropic", "base_url": "https://api.example.com",

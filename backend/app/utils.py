@@ -4,9 +4,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -92,7 +93,9 @@ def serialize(doc: Any) -> Any:
             key = "id" if k == "_id" else k
             out[key] = serialize(v)
         return out
-    if isinstance(doc, (str, int, float, bool)):
+    if isinstance(doc, float):
+        return doc if math.isfinite(doc) else None
+    if isinstance(doc, (str, int, bool)):
         return doc
     return str(doc)
 
@@ -104,8 +107,39 @@ def page_args(page: int, page_size: int) -> tuple[int, int]:
 
 
 def paged(items: list, total: int, page: int, page_size: int) -> dict:
+    # 元数据回显钳制后的值，与 page_args 实际取数口径一致
+    page = max(1, int(page or 1))
+    page_size = min(100, max(1, int(page_size or 1)))
     return {"items": items, "total": total, "page": page, "page_size": page_size,
             "pages": (total + page_size - 1) // page_size if page_size else 0}
+
+
+def cost_match(extra: dict | None = None) -> dict:
+    """费用统计统一口径：成功调用 + 失败但已估算落账（estimated）的调用。"""
+    q = dict(extra or {})
+    q["$or"] = [{"success": True}, {"estimated": True}]
+    return q
+
+
+def local_tz_offset() -> str:
+    """本机时区 UTC 偏移字符串（Mongo $dateToString timezone 参数用）。"""
+    off = datetime.now().astimezone().utcoffset() or timedelta(0)
+    total = int(off.total_seconds() // 60)
+    sign = "+" if total >= 0 else "-"
+    total = abs(total)
+    return f"{sign}{total // 60:02d}:{total % 60:02d}"
+
+
+def local_day_start_utc(days_ago: int = 0) -> datetime:
+    """本机时区某日零点对应的 UTC 时刻（成本按本地日切分）。"""
+    local_now = datetime.now().astimezone()
+    start = (local_now - timedelta(days=days_ago)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc)
+
+
+def local_date_str(days_ago: int = 0) -> str:
+    return (datetime.now().astimezone() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
 
 
 def parse_json_loose(text: str) -> Any:
@@ -206,15 +240,9 @@ def split_paragraphs(text: str) -> list[str]:
     return parts
 
 
-def normalize_quotes(text: str) -> str:
-    """直引号转中文引号：成对的 " 转 “”、成对的 ' 转 ‘’，不成对不乱转。
-
-    模型常输出直双引号对白，发布到平台显得不规范。只在成对出现时按
-    开/闭顺序转换（嵌套对白的单引号在双引号内独立配对）；英文单词内
-    的撇号（如 don't）不参与配对。只动标点不动内容。
-    """
-    t = text or ""
-    # 双引号：总数为偶数才成对转换，奇数说明有残缺，整段不动
+def _normalize_quotes_segment(t: str) -> str:
+    # 双引号：本段内成对才转换，奇数说明本段残缺、整段不动（不跨段配对，
+    # 否则一段缺引号会把后面所有段落的开/闭全部翻转）
     if t.count('"') and t.count('"') % 2 == 0:
         out, opening = [], True
         for ch in t:
@@ -244,6 +272,17 @@ def normalize_quotes(text: str) -> str:
     return t
 
 
+def normalize_quotes(text: str) -> str:
+    """直引号转中文引号：按段配对（段内成对才转），不成对的段不乱转。
+
+    模型常输出直双引号对白，发布到平台显得不规范。嵌套对白的单引号
+    在段内独立配对；英文单词内的撇号（如 don't）不参与配对。
+    只动标点不动内容。
+    """
+    return "\n".join(_normalize_quotes_segment(seg)
+                      for seg in (text or "").split("\n"))
+
+
 def normalize_paragraphs(text: str) -> str:
     """发布格式规范化：段间空行 + 直引号转中文引号，只动空白/标点不动内容。
 
@@ -254,11 +293,19 @@ def normalize_paragraphs(text: str) -> str:
     return normalize_quotes(body)
 
 
+def chapter_heading(chapter_number, title: str) -> str:
+    """「第N章 标题」；标题本身已带第N章前缀时不重复添加。"""
+    head = (title or "").strip()
+    if chapter_number is None:
+        return head
+    if re.match(rf"^第\s*{int(chapter_number)}\s*章", head):
+        return head
+    return f"第{chapter_number}章 {head}".strip()
+
+
 def format_publish_text(title: str, content: str, chapter_number=None) -> str:
     """可直接粘贴到平台后台的纯文本：标题单独一行 + 空行 + 规范化正文。"""
-    head = (title or "").strip()
-    if chapter_number is not None:
-        head = f"第{chapter_number}章 {head}".strip()
+    head = chapter_heading(chapter_number, title)
     body = normalize_paragraphs(content)
     return f"{head}\n\n{body}\n" if head else f"{body}\n"
 
@@ -278,7 +325,7 @@ def duplicate_paragraphs(text: str, min_len: int = 20) -> list[dict]:
             if not psh:
                 continue
             same = norm == _normalize(prev)
-            sim = containment(sh, psh)
+            sim = max(containment(sh, psh), containment(psh, sh))
             if same or sim >= 0.8:
                 found.append({"first_paragraph": j + 1, "duplicate_paragraph": idx + 1,
                               "similarity": round(1.0 if same else sim, 3),
@@ -308,7 +355,10 @@ def repeated_sentences(text: str, min_len: int = 12, max_items: int = 10) -> lis
 
 def extract_quotes(text: str, max_quotes: int = 200) -> list[str]:
     """抽取对话句，用于人物语言风格与重复检查。"""
-    quotes = re.findall(r"[“\"]([^”\"]{2,80})[”\"]", text or "")
+    quotes = re.findall(
+        r"“([^”]{2,500})”|「([^」]{2,500})」|『([^』]{2,500})』|\"([^\"]{2,500})\"",
+        text or "")
+    quotes = [next(g for g in m if g) for m in quotes]
     return quotes[:max_quotes]
 
 
@@ -326,13 +376,20 @@ def language_profile(text: str) -> dict:
 
 # ---------------- CSV ----------------
 def parse_csv_text(csv_text: str) -> list[dict]:
+    """解析 CSV；格式损坏（NUL 字节/引号未闭合等）抛 ValueError 供接口转 400。"""
     csv_text = (csv_text or "").lstrip("\ufeff")
-    reader = csv.DictReader(io.StringIO(csv_text))
-    rows = []
-    for row in reader:
-        clean = {(k or "").strip(): (v or "").strip() for k, v in row.items() if k is not None}
-        if any(clean.values()):
-            rows.append(clean)
+    if "\x00" in csv_text:
+        raise ValueError("CSV 包含非法空字节")
+    try:
+        reader = csv.DictReader(io.StringIO(csv_text), strict=True)
+        rows = []
+        for row in reader:
+            clean = {(k or "").strip(): (v or "").strip()
+                     for k, v in row.items() if k is not None}
+            if any(clean.values()):
+                rows.append(clean)
+    except csv.Error as e:
+        raise ValueError(f"CSV 格式无效：{e}") from e
     return rows
 
 
@@ -345,6 +402,13 @@ def to_csv_text(rows: list[dict], columns: list[str]) -> str:
         for c in columns:
             v = r.get(c, "")
             flat[c] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+            # CSV 公式注入防护：以 = + - @ 或制表/回车开头的文本单元格加单引号前缀，
+            # 避免在 Excel/WPS 中被当作公式执行（纯数字负数不处理）
+            if isinstance(flat[c], str) and flat[c][:1] in ("=", "+", "-", "@", "\t", "\r"):
+                try:
+                    float(flat[c])
+                except ValueError:
+                    flat[c] = "'" + flat[c]
         w.writerow(flat)
     return buf.getvalue()
 

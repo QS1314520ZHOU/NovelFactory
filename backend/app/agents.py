@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
-from .checks import normalize_issues
+from pymongo.errors import DuplicateKeyError
+
+from .checks import merge_issues, normalize_bool, normalize_issues, normalize_risk
 from .context import context_as_prompt
 from .db import Database
 from .llm import LLMJsonError, call_json, call_llm
@@ -76,6 +79,8 @@ def score_topic(scores: dict) -> float:
     for k, w in TOPIC_WEIGHTS.items():
         try:
             v = float(scores.get(k, 0))
+            if isinstance(scores.get(k), bool) or not math.isfinite(v):
+                v = 0.0
         except Exception:
             v = 0.0
         total += max(0.0, min(100.0, v)) * w
@@ -107,7 +112,9 @@ async def topic_agent(db: Database, *, project_id: str | None, market_report: di
             "premise": c.get("premise", ""), "core_conflict": c.get("core_conflict", ""),
             "protagonist": c.get("protagonist", ""), "hook": c.get("hook", ""),
             "originality_notes": c.get("originality_notes", ""), "target_audience": c.get("target_audience", ""),
-            "scores": {k: float(scores.get(k, 0) or 0) for k in TOPIC_WEIGHTS},
+            "scores": {k: (lambda v: max(0.0, min(100.0, v)) if math.isfinite(v) else 0.0)(
+                float(scores.get(k, 0) or 0) if not isinstance(scores.get(k), bool) else 0.0)
+                for k in TOPIC_WEIGHTS},
             "total_score": score_topic(scores), "rationale": c.get("rationale", ""),
             "status": "candidate", "created_at": now(), "updated_at": now(),
         }
@@ -276,24 +283,49 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
             "society": wb.get("society", ""), "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
         bible = await db.col("story_bibles").find_one({"project_id": project_id})
     chars = [c async for c in db.col("characters").find({"project_id": project_id})]
-    if not chars:
-        cd = await character_agent(db, project, plan, bible, task_id)
-        for i, c in enumerate(cd.get("characters", [])[:8]):
+    # 人物规划先落 bible.planned_characters 再逐个插入：重名去重、单条冲突跳过；
+    # 中途失败重试时按规划补齐缺失人物，不重复调用模型、不覆盖已有/手工人物。
+    planned = (bible or {}).get("planned_characters") or None
+    if planned is None and not chars:
+        planned = await character_agent(db, project, plan, bible, task_id)
+        await db.col("story_bibles").update_one(
+            {"project_id": project_id},
+            {"$set": {"planned_characters": planned, "updated_at": now()}})
+    if planned:
+        existing_names = {c.get("name") for c in chars}
+        seen_names: set[str] = set()
+        for i, c in enumerate((planned.get("characters") or [])[:8]):
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or f"人物{i+1}").strip()[:30]
+            if not name or name in seen_names or name in existing_names:
+                continue
+            seen_names.add(name)
             st = c.get("initial_state") or {}
-            await db.col("characters").insert_one({
-                "_id": new_id("char_"), "project_id": project_id, "name": str(c.get("name", f"人物{i+1}"))[:30],
-                "role": c.get("role", "配角"), "gender": c.get("gender", ""), "age": str(c.get("age", "")),
-                "identity": c.get("identity", ""), "appearance": c.get("appearance", ""),
-                "personality": c.get("personality", ""), "motivation": c.get("motivation", ""),
-                "speech_style": c.get("speech_style", ""), "abilities": c.get("abilities", ""),
-                "flaws": c.get("flaws", ""), "growth_arc": c.get("growth_arc", ""),
-                "importance": int(c.get("importance", 5) or 5),
-                "current_state": {"location": st.get("location", ""), "condition": st.get("condition", "正常"),
-                                  "goal": st.get("goal", c.get("motivation", "")), "knowledge": [], "summary": ""},
-                "first_chapter": 1, "last_updated_chapter": 0, "version": 1,
-                "created_at": now(), "updated_at": now()})
-        names = {c.get("name") for c in cd.get("characters", [])}
-        for r in cd.get("relations", []):
+            try:
+                importance = int(c.get("importance", 5) or 5)
+            except (TypeError, ValueError):
+                importance = 5
+            try:
+                await db.col("characters").insert_one({
+                    "_id": new_id("char_"), "project_id": project_id, "name": name,
+                    "role": c.get("role", "配角"), "gender": c.get("gender", ""), "age": str(c.get("age", "")),
+                    "identity": c.get("identity", ""), "appearance": c.get("appearance", ""),
+                    "personality": c.get("personality", ""), "motivation": c.get("motivation", ""),
+                    "speech_style": c.get("speech_style", ""), "abilities": c.get("abilities", ""),
+                    "flaws": c.get("flaws", ""), "growth_arc": c.get("growth_arc", ""),
+                    "importance": max(1, min(10, importance)),
+                    "current_state": {"location": st.get("location", ""), "condition": st.get("condition", "正常"),
+                                      "goal": st.get("goal", c.get("motivation", "")), "knowledge": [], "summary": ""},
+                    "first_chapter": 1, "last_updated_chapter": 0, "version": 1,
+                    "created_at": now(), "updated_at": now()})
+                existing_names.add(name)
+            except DuplicateKeyError:
+                continue  # 并发/重试已插入同名人物，跳过单条不整批失败
+        names = existing_names
+        for r in planned.get("relations", []) or []:
+            if not isinstance(r, dict):
+                continue
             if r.get("from") in names and r.get("to") in names and r.get("from") != r.get("to"):
                 await db.col("character_relations").update_one(
                     {"project_id": project_id, "from_name": r["from"], "to_name": r["to"]},
@@ -413,6 +445,13 @@ def parse_plain_chapter(raw: str, fallback_title: str,
         raise ValueError("模型输出 JSON 但无有效 content，拒绝当正文")
     lines = text.splitlines()
     title = fallback_title
+    if not allow_title and lines:
+        # 续写段不该带标题：模型仍输出「标题：」/「第N章 xxx」首行时剥离，
+        # 避免标题行混进正文中间
+        first = lines[0].strip().lstrip("#").strip()
+        if re.match(r"^(?:标题|题目)\s*[:：]", first) or \
+                re.match(r"^第[一二三四五六七八九十百\d]+章(?:\s|$|[:：])", first):
+            lines = lines[1:]
     if allow_title and lines:
         # 标题只认明确「标题：/题目：」强信号（可带 Markdown # 前缀）；
         # 弱启发式（短首行猜标题）会吞正文首行/首句，一律不用。
@@ -552,9 +591,54 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
     return {"title": title, "content": content, "changes": [], "llm": res}
 
 
-# ============ 质量审查 ============
 QUALITY_DIMS = [("plot_advance", "情节推进"), ("character", "人物表现"), ("language", "语言自然度"),
                 ("scene_detail", "场景细节"), ("readability", "阅读吸引力"), ("coherence", "前后连贯性")]
+
+
+# ============ 分片审查/记忆（长章尾部不静默截断） ============
+def _text_chunks(text: str, size: int) -> list[str]:
+    """按段落边界分片，单段超长时硬切；保证全文覆盖、无静默截断。"""
+    body = text or ""
+    if len(body) <= size:
+        return [body]
+    chunks: list[str] = []
+    cur = ""
+    for para in re.split(r"(\n+)", body):
+        if len(para) > size:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            for i in range(0, len(para), size):
+                chunks.append(para[i:i + size])
+            continue
+        if cur and len(cur) + len(para) > size:
+            chunks.append(cur)
+            cur = para
+        else:
+            cur += para
+    if cur:
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()] or [body]
+
+
+def _coverage(text: str, chunks: list[str], window: int) -> dict:
+    return {"total_chars": len(text or ""), "reviewed_chars": sum(len(c) for c in chunks),
+            "chunks": len(chunks), "window": window, "truncated": False}
+
+
+def _chunk_note(idx: int, total: int) -> str:
+    if total <= 1:
+        return ""
+    return (f"\n【分片审查】本章较长，已按段落分 {total} 片逐片审查；"
+            f"以下为第 {idx + 1}/{total} 片，只审查/提取本片内容，"
+            "不要因为看不到其他片而报内容缺失。\n")
+
+
+_RISK_ORDER = {"无": 0, "低": 1, "未知": 2, "中": 3, "高": 4}
+
+
+def _max_risk(risks: list[str]) -> str:
+    return max(risks, key=lambda r: _RISK_ORDER.get(r, 2)) if risks else "未知"
 
 
 async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None,
@@ -579,29 +663,60 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         "严重程度校准：只有导致剧情无法成立、核心设定/人物状态被推翻的致命硬伤才标 critical；"
         "数值细节、表述瑕疵、节奏或伏笔优化建议标 major 或 minor，不要标 critical。"
         "总分>=85 且无致命硬伤即视为达到可发布标准，轻微可优化问题不应影响是否通过。")
-    user = (context_as_prompt(ctx) + f"\n【待审章节】《{title}》\n{text[:9000]}\n"
-            f"请审查以上章节（第 {round_no} 轮审稿），严格输出 JSON。")
-    res = await call_json(db, task_type="quality_review", agent="quality_reviewer", system=system, user=user,
-                          project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=6000)
-    parsed = res["parsed"]
-    raw_scores = parsed.get("scores") or {}
-    scores = {}
-    for key, _label in QUALITY_DIMS:
-        try:
-            scores[key] = max(0.0, min(100.0, float(raw_scores.get(key, 0))))
-        except Exception:
-            scores[key] = 0.0
+    chunks = _text_chunks(text, 9000)
+    weighted = {key: 0.0 for key, _ in QUALITY_DIMS}
+    total_weight = 0
+    all_issues: list[dict] = []
+    summaries: list[str] = []
+    last_res: dict = {}
+    for idx, chunk in enumerate(chunks):
+        user = (context_as_prompt(ctx) + _chunk_note(idx, len(chunks))
+                + f"\n【待审章节】《{title}》\n{chunk}\n"
+                f"请审查以上章节（第 {round_no} 轮审稿），严格输出 JSON。")
+        parsed = None
+        for attempt in range(2):
+            res = await call_json(db, task_type="quality_review", agent="quality_reviewer",
+                                  system=system, user=user, project_id=ctx["project_id"],
+                                  task_id=task_id, temperature=0.2, max_tokens=6000)
+            last_res = res
+            candidate = res["parsed"]
+            raw_scores = candidate.get("scores") if isinstance(candidate, dict) else None
+            # 分数校验：非 dict/缺维度/非数值/NaN/Infinity 一律视为解析失败重试，
+            # 不得按 0 分误杀（缺维度不当 0 分）
+            valid = isinstance(raw_scores, dict) and all(
+                key in raw_scores and not isinstance(raw_scores[key], bool)
+                and isinstance(raw_scores[key], (int, float))
+                and math.isfinite(float(raw_scores[key]))
+                for key, _ in QUALITY_DIMS)
+            if valid:
+                parsed = candidate
+                break
+            user = user + ("\n上一次输出 scores 缺失或包含非数值/非有限值。"
+                           "请重新输出完整 JSON，scores 六个维度都必须是 0-100 的数字。")
+        if parsed is None:
+            raise LLMJsonError("质量审查 scores 无效（缺维度或非有限数值），拒绝按 0 分判定")
+        weight = max(1, len(chunk))
+        total_weight += weight
+        for key, _label in QUALITY_DIMS:
+            weighted[key] += max(0.0, min(100.0, float(parsed["scores"][key]))) * weight
+        all_issues.extend(normalize_issues(parsed.get("issues")))
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    scores = {key: round(weighted[key] / total_weight, 1) for key, _ in QUALITY_DIMS}
     total = round(sum(scores.values()) / len(QUALITY_DIMS), 1)
-    issues = normalize_issues(parsed.get("issues"))
+    issues = merge_issues(all_issues)
     for it in issues:
         it.setdefault("type", "其他")
         it.setdefault("evidence", "")
         it.setdefault("location", "")
         it.setdefault("suggestion", "")
+    coverage = _coverage(text, chunks, 9000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="quality_reviewer", status="success",
                         input_summary=f"第{ctx['chapter_number']}章 v{version_number} 第{round_no}轮质量审查",
-                        output={"scores": scores, "total": total, "issues": issues}, llm=res)
-    return {"scores": scores, "llm_total": total, "issues": issues, "summary": parsed.get("summary", ""), "llm": res}
+                        output={"scores": scores, "total": total, "issues": issues, "coverage": coverage},
+                        llm=last_res)
+    return {"scores": scores, "llm_total": total, "issues": issues,
+            "summary": "；".join(summaries), "coverage": coverage, "llm": last_res}
 
 
 async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
@@ -611,18 +726,35 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
         '{"risk_level":"低|中|高","similarities":[{"source":str,"evidence":str,"similarity":str}],'
         '"issues":[{"type":str,"severity":"critical|major|minor","evidence":str,"suggestion":str}],"summary":str}',
         "检测结果不是绝对原创证明，不得声称绝对原创；不得以规避平台 AI 检测为目标。")
-    user = (context_as_prompt(ctx, profile="slim") + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
-            f"【系统相似度初筛（8-gram 片段重合）】{safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]}\n"
-            f"【已知来源引用记录】{safe_json_dumps((sources or [])[:10], ensure_ascii=False)[:800]}\n请输出原创性审查 JSON。")
-    res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
-                          user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
-    parsed = res["parsed"]
-    issues = normalize_issues(parsed.get("issues"))
+    chunks = _text_chunks(text, 8000)
+    risks: list[str] = []
+    similarities: list = []
+    all_issues: list[dict] = []
+    summaries: list[str] = []
+    last_res: dict = {}
+    for idx, chunk in enumerate(chunks):
+        user = (context_as_prompt(ctx, profile="slim") + _chunk_note(idx, len(chunks))
+                + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{chunk}\n"
+                f"【系统相似度初筛（8-gram 片段重合）】{safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]}\n"
+                f"【已知来源引用记录】{safe_json_dumps((sources or [])[:10], ensure_ascii=False)[:800]}\n请输出原创性审查 JSON。")
+        res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
+                              user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
+        last_res = res
+        parsed = res["parsed"] if isinstance(res["parsed"], dict) else {}
+        risks.append(normalize_risk(parsed.get("risk_level")))
+        if isinstance(parsed.get("similarities"), list):
+            similarities.extend(parsed["similarities"])
+        all_issues.extend(normalize_issues(parsed.get("issues")))
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    risk = _max_risk(risks)
+    issues = merge_issues(all_issues)
+    coverage = _coverage(text, chunks, 8000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="originality_reviewer",
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 原创性审查",
-                        output={"risk_level": parsed.get("risk_level"), "issues": issues}, llm=res)
-    return {"risk_level": parsed.get("risk_level", "低"), "similarities": parsed.get("similarities", []),
-            "issues": issues, "summary": parsed.get("summary", ""), "llm": res}
+                        output={"risk_level": risk, "issues": issues, "coverage": coverage}, llm=last_res)
+    return {"risk_level": risk, "similarities": similarities,
+            "issues": issues, "summary": "；".join(summaries), "coverage": coverage, "llm": last_res}
 
 
 async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
@@ -634,22 +766,140 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
         '"severity":"critical|major|minor","evidence":"引用原文","reason":str,"suggestion":str}],"summary":str}',
         "存在任何 critical 或 major 违规时必须 passed=false。依据中国法律法规与番茄小说平台通用内容规范审查；"
         "对无法确定的问题标注为 minor 并建议人工复核。")
-    user = (context_as_prompt(ctx, profile="slim") + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
-            + (f"【系统初筛命中（须逐条核实并表态，命中不等于违规）】"
-               f"{safe_json_dumps(prefilter_hits, ensure_ascii=False)[:1500]}\n" if prefilter_hits else "")
-            + "请输出合规审查 JSON。")
-    res = await call_json(db, task_type="compliance_review", agent="compliance_reviewer", system=system,
-                          user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000)
-    parsed = res["parsed"]
-    violations = normalize_issues(parsed.get("violations"))
+    chunks = _text_chunks(text, 8000)
+    risks: list[str] = []
+    all_violations: list[dict] = []
+    summaries: list[str] = []
+    all_passed = True
+    last_res: dict = {}
+    for idx, chunk in enumerate(chunks):
+        user = (context_as_prompt(ctx, profile="slim") + _chunk_note(idx, len(chunks))
+                + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{chunk}\n"
+                + (f"【系统初筛命中（须逐条核实并表态，命中不等于违规）】"
+                   f"{safe_json_dumps(prefilter_hits, ensure_ascii=False)[:1500]}\n" if prefilter_hits else "")
+                + "请输出合规审查 JSON。")
+        parsed = None
+        passed = None
+        for attempt in range(2):
+            res = await call_json(db, task_type="compliance_review", agent="compliance_reviewer", system=system,
+                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000)
+            last_res = res
+            candidate = res["parsed"] if isinstance(res["parsed"], dict) else {}
+            # passed 归一化：字符串 "false" 不得被 bool() 判为 True；无法判定重试
+            passed = normalize_bool(candidate.get("passed"))
+            if passed is not None:
+                parsed = candidate
+                break
+            user = user + "\n上一次输出 passed 不是布尔值。请重新输出，passed 必须是 true 或 false。"
+        if parsed is None:
+            raise LLMJsonError("合规审查 passed 无法判定（非布尔值），拒绝猜测通过与否")
+        risk = normalize_risk(parsed.get("risk_level"))
+        risks.append(risk)
+        violations = normalize_issues(parsed.get("violations"))
+        all_violations.extend(violations)
+        # 风险高或存在 critical/major 违规时强制不通过，不信模型自报 passed
+        if risk == "高" or any(v.get("severity") in ("critical", "major") for v in violations):
+            passed = False
+        all_passed = all_passed and bool(passed)
+        if parsed.get("summary"):
+            summaries.append(str(parsed["summary"]))
+    risk = _max_risk(risks)
+    violations = merge_issues(all_violations)
+    coverage = _coverage(text, chunks, 8000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="compliance_reviewer",
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 合规审查",
-                        output={"passed": parsed.get("passed"), "violations": violations}, llm=res)
-    return {"passed": bool(parsed.get("passed", False)), "risk_level": parsed.get("risk_level", "低"),
-            "violations": violations, "summary": parsed.get("summary", ""), "llm": res}
+                        output={"passed": all_passed, "risk_level": risk, "violations": violations,
+                                "coverage": coverage}, llm=last_res)
+    return {"passed": all_passed, "risk_level": risk,
+            "violations": violations, "summary": "；".join(summaries),
+            "coverage": coverage, "llm": last_res}
 
 
 # ============ 记忆管理 ============
+_MEMORY_FIELDS = ("characters_appearing", "events", "character_changes", "timeline",
+                  "foreshadow_changes", "facts", "unresolved_conflicts")
+_CHANGE_FIELDS = {"location", "condition", "goal", "knowledge", "relation"}
+_FORESHADOW_ACTIONS = {"plant", "advance", "resolve", "payoff"}
+
+
+def validate_memory(parsed) -> dict:
+    """记忆输出结构归一化校验；坏结构抛 ValueError（当解析失败重试，不落坏库）。"""
+    if not isinstance(parsed, dict):
+        raise ValueError("memory 输出不是 JSON 对象")
+    out: dict[str, Any] = {"summary": str(parsed.get("summary") or "")}
+    for field in _MEMORY_FIELDS:
+        value = parsed.get(field, [])
+        if value is None:
+            value = []
+        if not isinstance(value, list):
+            raise ValueError(f"memory.{field} 不是列表")
+        out[field] = value
+    out["characters_appearing"] = [str(x) for x in out["characters_appearing"] if str(x).strip()]
+    out["facts"] = [str(x) for x in out["facts"] if str(x).strip()]
+    out["unresolved_conflicts"] = [str(x) for x in out["unresolved_conflicts"] if str(x).strip()]
+    events = []
+    for e in out["events"]:
+        if isinstance(e, str) and e.strip():
+            events.append({"event": e, "event_type": "其他", "characters": []})
+        elif isinstance(e, dict) and str(e.get("event") or "").strip():
+            events.append({"event": str(e["event"]),
+                           "event_type": str(e.get("event_type") or "其他"),
+                           "characters": [str(x) for x in (e.get("characters") or [])
+                                          if isinstance(e.get("characters"), list)]})
+        else:
+            raise ValueError("memory.events 含无效条目")
+    out["events"] = events
+    changes = []
+    for c in out["character_changes"]:
+        if not isinstance(c, dict) or not str(c.get("character") or "").strip():
+            raise ValueError("memory.character_changes 含无效条目")
+        field = str(c.get("field") or "").strip().lower()
+        if field not in _CHANGE_FIELDS:
+            raise ValueError(f"memory.character_changes.field 非法：{field}")
+        changes.append({"character": str(c["character"]).strip(), "field": field,
+                        "from": str(c.get("from") or ""), "to": str(c.get("to") or ""),
+                        "reason": str(c.get("reason") or "")})
+    out["character_changes"] = changes
+    timeline = []
+    for t in out["timeline"]:
+        if isinstance(t, str) and t.strip():
+            timeline.append({"time_marker": "", "event": t})
+        elif isinstance(t, dict) and str(t.get("event") or "").strip():
+            timeline.append({"time_marker": str(t.get("time_marker") or ""),
+                             "event": str(t["event"])})
+        else:
+            raise ValueError("memory.timeline 含无效条目")
+    out["timeline"] = timeline
+    foreshadows = []
+    for f in out["foreshadow_changes"]:
+        if not isinstance(f, dict) or not str(f.get("title") or "").strip():
+            raise ValueError("memory.foreshadow_changes 含无效条目")
+        action = str(f.get("action") or "").strip().lower()
+        if action not in _FORESHADOW_ACTIONS:
+            raise ValueError(f"memory.foreshadow_changes.action 非法：{action}")
+        foreshadows.append({"title": str(f["title"]).strip(), "action": action,
+                            "description": str(f.get("description") or "")})
+    out["foreshadow_changes"] = foreshadows
+    return out
+
+
+def _merge_memory(parts: list[dict]) -> dict:
+    merged: dict[str, Any] = {"summary": "；".join(p["summary"] for p in parts if p.get("summary"))}
+    for field in _MEMORY_FIELDS:
+        seen: set[str] = set()
+        items = []
+        for part in parts:
+            for item in part.get(field) or []:
+                key = json.dumps(item, ensure_ascii=False, sort_keys=True) \
+                    if not isinstance(item, str) else item
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(item)
+        merged[field] = items
+    return merged
+
+
 async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None) -> dict:
     system = S("memory_extract", "记忆管理 Agent，从已通过审查的章节中提取结构化事实并更新长期记忆",
         '{"summary":str,"characters_appearing":[str],'
@@ -659,13 +909,34 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
         '"foreshadow_changes":[{"title":str,"action":"plant|advance|resolve","description":str}],'
         '"facts":[str],"unresolved_conflicts":[str]}',
         "只提取正文中明确发生的事实；character_changes 必须如实反映本章结束时人物状态变化（例如受伤、失去物品、得知秘密、位置变化）。")
-    user = (context_as_prompt(ctx) + f"\n【已定稿章节】《{title}》\n{text[:9000]}\n"
-            f"请提取第 {ctx['chapter_number']} 章的记忆更新 JSON。")
-    res = await call_json(db, task_type="memory_extract", agent="memory_manager", system=system, user=user,
-                          project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=4000)
+    chunks = _text_chunks(text, 9000)
+    parts: list[dict] = []
+    last_res: dict = {}
+    for idx, chunk in enumerate(chunks):
+        user = (context_as_prompt(ctx) + _chunk_note(idx, len(chunks))
+                + f"\n【已定稿章节】《{title}》\n{chunk}\n"
+                f"请提取第 {ctx['chapter_number']} 章的记忆更新 JSON。")
+        validated = None
+        for attempt in range(2):
+            res = await call_json(db, task_type="memory_extract", agent="memory_manager", system=system, user=user,
+                                  project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=4000)
+            last_res = res
+            try:
+                validated = validate_memory(res["parsed"])
+                break
+            except ValueError as e:
+                user = user + (f"\n上一次输出结构无效（{e}）。请严格按给定 JSON 结构重新输出，"
+                               "列表字段必须是数组，character_changes.field 只能是 "
+                               "location/condition/goal/knowledge/relation。")
+        if validated is None:
+            raise LLMJsonError("记忆提取输出结构无效，拒绝落坏库")
+        parts.append(validated)
+    merged = _merge_memory(parts)
+    merged["coverage"] = _coverage(text, chunks, 9000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="memory_manager", status="success",
-                        input_summary=f"第{ctx['chapter_number']}章记忆提取", output=res["parsed"], llm=res)
-    return res["parsed"]
+                        input_summary=f"第{ctx['chapter_number']}章记忆提取", output=merged, llm=last_res)
+    return merged
+
 
 
 # ============ 发布管理 ============

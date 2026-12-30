@@ -6,7 +6,7 @@
     >
       <template #actions>
         <el-button :loading="loading" @click="load">刷新</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!loaded" @click="save">保存配置</el-button>
       </template>
     </PageHeader>
 
@@ -34,13 +34,13 @@
               <div class="text-muted">默认 3600 秒：真实模型单次调用可达数分钟，整章生产可能 10-30 分钟；租约靠心跳每租约/3 秒续租，不受单次调用时长影响。</div>
             </el-form-item>
             <el-form-item label="单任务模型调用上限">
-              <el-input-number v-model="values.max_llm_calls_per_task" :min="1" :max="1000" />
+              <el-input-number v-model="values.max_llm_calls_per_task" :min="1" :max="500" />
             </el-form-item>
             <el-form-item label="启用后台任务">
               <el-switch v-model="values.worker_enabled" />
             </el-form-item>
             <el-form-item label="自动备份间隔（分钟）">
-              <el-input-number v-model="values.backup_interval_minutes" :min="1" :max="10080" />
+              <el-input-number v-model="values.backup_interval_minutes" :min="30" :max="10080" />
             </el-form-item>
           </el-form>
         </div>
@@ -59,10 +59,10 @@
               <div class="text-muted">总分达标但任一维度低于此分仍不通过，防单项极差被平均分掩盖。</div>
             </el-form-item>
             <el-form-item label="章节最少字数">
-              <el-input-number v-model="values.word_count_min" :min="0" :max="100000" />
+              <el-input-number v-model="values.word_count_min" :min="100" :max="20000" />
             </el-form-item>
             <el-form-item label="章节最多字数">
-              <el-input-number v-model="values.word_count_max" :min="0" :max="100000" />
+              <el-input-number v-model="values.word_count_max" :min="500" :max="30000" />
               <div class="text-muted">目标上限：略超不返工（见容忍倍率），严重超量自动拆章。保存后立即生效，正在生产的章节下一轮审查即按新值判定。</div>
             </el-form-item>
             <el-form-item label="字数容忍倍率（1.0-1.5）">
@@ -74,7 +74,7 @@
               <div class="text-muted">默认 1.5：达到上限的此倍数时在段落边界自动拆为两章，后续计划顺延；后续已有章节时不拆、留痕等人工。</div>
             </el-form-item>
             <el-form-item label="返工稿最少字数">
-              <el-input-number v-model="values.rework_word_count_min" :min="0" :max="100000" />
+              <el-input-number v-model="values.rework_word_count_min" :min="100" :max="20000" />
             </el-form-item>
             <el-form-item label="项目内相似度阈值">
               <el-input-number v-model="values.originality_internal_threshold" :min="0" :max="1" :step="0.05" />
@@ -97,7 +97,7 @@
           <div class="nf-card-title">模型调用默认参数</div>
           <el-form label-width="200px" size="default">
             <el-form-item label="默认最大输出长度">
-              <el-input-number v-model="values.default_max_tokens" :min="256" :max="1000000" />
+              <el-input-number v-model="values.default_max_tokens" :min="256" :max="128000" />
             </el-form-item>
             <el-form-item label="默认温度">
               <el-input-number v-model="values.default_temperature" :min="0" :max="2" :step="0.1" />
@@ -180,6 +180,7 @@ import JsonBlock from '../components/JsonBlock.vue'
 
 const loading = ref(false)
 const saving = ref(false)
+const loaded = ref(false)
 const settingsRaw = ref<Record<string, any>>({})
 const publishPolicy = ref<any>(null)
 const paths = ref<Record<string, string>>({})
@@ -200,11 +201,11 @@ const values = reactive<Record<string, any>>({
   originality_internal_threshold: 0.55,
   originality_cross_threshold: 0.55,
   global_cost_limit: 0,
-  max_llm_calls_per_task: 30,
+  max_llm_calls_per_task: 60,
   worker_enabled: true,
   default_max_tokens: 4096,
   default_temperature: 0.8,
-  initial_plan_chapters: 0,
+  initial_plan_chapters: 6,
   backup_interval_minutes: 360,
 })
 
@@ -245,14 +246,16 @@ async function load() {
     for (const k of Object.keys(values)) {
       if (settingsRaw.value[k] !== undefined) values[k] = settingsRaw.value[k]
     }
+    loaded.value = true
   } catch (e) {
-    /* 拦截器已提示 */
+    loaded.value = false // 加载失败禁用保存，避免用前端默认值覆盖后端配置
   } finally {
     loading.value = false
   }
 }
 
 async function save() {
+  if (!loaded.value) return
   saving.value = true
   try {
     await put('/api/settings', { values: { ...values } })

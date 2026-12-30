@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 
 from datetime import timedelta
 from typing import Any
@@ -17,7 +19,9 @@ from ..deps import get_db, get_worker, ok
 from ..llm import health_check, probe_model
 from ..netguard import validate_model_base_url
 from ..security import encrypt_secret, mask_key
-from ..utils import iso, new_id, now, page_args, paged, serialize, setting_cn
+from ..utils import (cost_match, iso, local_date_str, local_day_start_utc,
+                     local_tz_offset, new_id, now, page_args, paged, serialize,
+                     setting_cn)
 from ..worker import Worker
 
 router = APIRouter(tags=["system"])
@@ -78,11 +82,11 @@ async def dashboard(db: Database = Depends(get_db), worker: Worker = Depends(get
         {"$match": {"status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}}},
         {"$group": {"_id": None, "words": {"$sum": "$word_count"}}}]).to_list(1)
     cost_all = await db.col("model_usage").aggregate([
-        {"$match": {"success": True}},
+        {"$match": cost_match()},
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
-    today_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_day_start_utc(0)
     cost_today = await db.col("model_usage").aggregate([
-        {"$match": {"success": True, "created_at": {"$gte": today_start}}},
+        {"$match": cost_match({"created_at": {"$gte": today_start}})},
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(1)
     failed_calls = await db.col("model_usage").count_documents({"success": False})
     projects = []
@@ -91,7 +95,7 @@ async def dashboard(db: Database = Depends(get_db), worker: Worker = Depends(get
             {"$match": {"project_id": p["_id"]}},
             {"$group": {"_id": None, "n": {"$sum": 1}, "words": {"$sum": "$word_count"}}}]).to_list(1)
         p_cost = await db.col("model_usage").aggregate([
-            {"$match": {"project_id": p["_id"], "success": True}}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+            {"$match": cost_match({"project_id": p["_id"]})}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
         projects.append({"id": p["_id"], "name": p.get("name"), "genre": p.get("genre"), "status": p.get("status"),
                          "chapters": pc[0]["n"] if pc else 0, "words": pc[0]["words"] if pc else 0,
                          "cost": round(p_cost[0]["cost"], 6) if p_cost else 0.0, "updated_at": iso(p.get("updated_at"))})
@@ -112,14 +116,15 @@ async def dashboard(db: Database = Depends(get_db), worker: Worker = Depends(get
         recent_chapters.append(item)
     # 近 14 天成本趋势
     days = []
-    start_day = (now() - timedelta(days=13)).replace(hour=0, minute=0, second=0, microsecond=0)
+    start_day = local_day_start_utc(13)
     agg = await db.col("model_usage").aggregate([
-        {"$match": {"success": True, "created_at": {"$gte": start_day}}},
-        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}}, "cost": {"$sum": "$cost"},
+        {"$match": cost_match({"created_at": {"$gte": start_day}})},
+        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at",
+                                              "timezone": local_tz_offset()}}, "cost": {"$sum": "$cost"},
                     "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(30)
     by_day = {a["_id"]: a for a in agg}
     for i in range(14):
-        d = (start_day + timedelta(days=i)).strftime("%Y-%m-%d")
+        d = local_date_str(13 - i)
         a = by_day.get(d)
         days.append({"date": d, "cost": round(a["cost"], 6) if a else 0.0, "calls": a["calls"] if a else 0,
                      "tokens": a["tokens"] if a else 0})
@@ -196,21 +201,21 @@ async def list_agent_runs(page: int = 1, page_size: int = 15, project_id: str = 
 # ==================== 模型管理 ====================
 class ModelIn(BaseModel):
     name: str = Field(min_length=1, max_length=40)
-    provider_type: str = "openai_compatible"     # openai_compatible | anthropic
-    base_url: str
-    model_name: str
+    provider_type: Literal["openai_compatible", "anthropic"] = "openai_compatible"
+    base_url: str = Field(min_length=1, max_length=500)
+    model_name: str = Field(min_length=1, max_length=200)
     api_key: str = ""
-    context_length: int = 32768
-    max_output_tokens: int = 4096
-    input_cost_per_1k: float = 0.0
-    output_cost_per_1k: float = 0.0
+    context_length: int = Field(default=32768, ge=1024, le=2000000)
+    max_output_tokens: int = Field(default=4096, ge=1, le=128000)
+    input_cost_per_1k: float = Field(default=0.0, ge=0, le=1000, allow_inf_nan=False)
+    output_cost_per_1k: float = Field(default=0.0, ge=0, le=1000, allow_inf_nan=False)
     # 真实模型单次 80-245s，新建模型默认超时 300s；存量模型配置不受影响
-    timeout_seconds: int = 300
-    max_retries: int = 1
+    timeout_seconds: int = Field(default=300, ge=1, le=3600)
+    max_retries: int = Field(default=1, ge=0, le=5)
     enabled: bool = True
     is_default: bool = False
-    priority: int = 100
-    role: str = "primary"                        # primary | backup
+    priority: int = Field(default=100, ge=-100, le=1000)
+    role: Literal["primary", "backup"] = "primary"
     # 思考模式：auto=mimo-* 默认关/其他不发；disabled=显式关；enabled=显式开
     thinking_mode: Literal["auto", "disabled", "enabled"] = "auto"
     # 推理强度（OpenAI 兼容 reasoning_effort）：空=不发；none 关闭思考（vLLM 类网关如 Adaption）
@@ -218,22 +223,22 @@ class ModelIn(BaseModel):
 
 
 class ModelUpdate(BaseModel):
-    name: str | None = None
-    provider_type: str | None = None
-    base_url: str | None = None
-    model_name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=40)
+    provider_type: Literal["openai_compatible", "anthropic"] | None = None
+    base_url: str | None = Field(default=None, min_length=1, max_length=500)
+    model_name: str | None = Field(default=None, min_length=1, max_length=200)
     api_key: str | None = None
     clear_api_key: bool = False
-    context_length: int | None = None
-    max_output_tokens: int | None = None
-    input_cost_per_1k: float | None = None
-    output_cost_per_1k: float | None = None
-    timeout_seconds: int | None = None
-    max_retries: int | None = None
+    context_length: int | None = Field(default=None, ge=1024, le=2000000)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=128000)
+    input_cost_per_1k: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
+    output_cost_per_1k: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
+    max_retries: int | None = Field(default=None, ge=0, le=5)
     enabled: bool | None = None
     is_default: bool | None = None
-    priority: int | None = None
-    role: str | None = None
+    priority: int | None = Field(default=None, ge=-100, le=1000)
+    role: Literal["primary", "backup"] | None = None
     thinking_mode: Literal["auto", "disabled", "enabled"] | None = None
     reasoning_effort: Literal["", "none", "low", "medium", "high"] | None = None
 
@@ -250,7 +255,7 @@ async def list_models(db: Database = Depends(get_db)):
     async for m in db.col("model_configs").find({}).sort([("is_default", -1), ("priority", 1)]):
         pm = public_model(m)
         usage = await db.col("model_usage").aggregate([
-            {"$match": {"model_config_id": m["_id"], "success": True}},
+            {"$match": cost_match({"model_config_id": m["_id"]})},
             {"$group": {"_id": None, "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}}}]).to_list(1)
         pm["usage"] = {"calls": usage[0]["calls"] if usage else 0, "tokens": usage[0]["tokens"] if usage else 0,
                        "cost": round(usage[0]["cost"], 6) if usage else 0.0}
@@ -266,6 +271,10 @@ async def create_model(payload: ModelIn, db: Database = Depends(get_db)):
     if await db.col("model_configs").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="模型配置名称已存在")
     data = payload.model_dump()
+    for _f in ("name", "model_name", "base_url"):
+        data[_f] = str(data.get(_f) or "").strip()
+        if not data[_f]:
+            raise HTTPException(status_code=400, detail=f"{_f} 不能为空")
     api_key = data.pop("api_key", "")
     if not api_key:
         raise HTTPException(status_code=400, detail="必须填写 API Key（将以加密形式保存，不会明文返回或写入日志）")
@@ -310,13 +319,17 @@ async def set_assignments(payload: AssignIn, db: Database = Depends(get_db)):
             if not await db.col("model_configs").find_one({"_id": v}):
                 raise HTTPException(status_code=400, detail=f"模型不存在：{v}")
             clean[k] = v
+    # 先全部校验（分配+默认模型）再落库，校验失败不写任何一部分
+    if payload.default_model_id:
+        if not await db.col("model_configs").find_one({"_id": payload.default_model_id}):
+            raise HTTPException(status_code=400, detail="默认模型不存在")
     await db.set_setting("model_assignments", clean)
     if payload.default_model_id is not None:
         if payload.default_model_id:
-            if not await db.col("model_configs").find_one({"_id": payload.default_model_id}):
-                raise HTTPException(status_code=400, detail="默认模型不存在")
             await _make_default(db, payload.default_model_id)
         else:
+            await db.col("model_configs").update_many(
+                {"is_default": True}, {"$set": {"is_default": False}})
             await db.set_setting("default_model_id", "")
     await db.log("model", "更新任务模型分配", assignments=clean)
     settings = await db.get_settings()
@@ -334,6 +347,11 @@ async def update_model(model_id: str, payload: ModelUpdate, db: Database = Depen
     clear_key = data.pop("clear_api_key", False)
     is_default = data.pop("is_default", None)
     updates = {k: v for k, v in data.items() if v is not None}
+    for _f in ("name", "model_name", "base_url"):
+        if _f in updates:
+            updates[_f] = str(updates[_f]).strip()
+            if not updates[_f]:
+                raise HTTPException(status_code=400, detail=f"{_f} 不能为空")
     if "base_url" in updates:
         try:
             await asyncio.to_thread(validate_model_base_url, updates["base_url"], resolve_dns=True)
@@ -357,6 +375,9 @@ async def update_model(model_id: str, payload: ModelUpdate, db: Database = Depen
         await _make_default(db, model_id)
     elif is_default is False:
         await db.col("model_configs").update_one({"_id": model_id}, {"$set": {"is_default": False}})
+        settings = await db.get_settings()
+        if settings.get("default_model_id") == model_id:
+            await db.set_setting("default_model_id", "")
     return ok(public_model(await db.col("model_configs").find_one({"_id": model_id})), "模型配置已更新")
 
 
@@ -385,7 +406,7 @@ async def probe(model_id: str, db: Database = Depends(get_db)):
     result = await probe_model(db, m)
     await db.log("model", f"能力探测「{m.get('name')}」：连通={result.get('reachable')}，JSON={result.get('supports_json_mode')}，"
                  f"工具调用={result.get('supports_tool_calls')}", level="INFO" if result.get("reachable") else "WARNING", model_id=model_id)
-    # 探测过程本身也消耗少量 token，这里不额外记账（探测请求走 _do_request 直接调用）
+    # 探测消耗的 token 已在 probe_model 内按 task_type=probe 落账
     return ok(result, "能力探测完成" if result.get("reachable") else "能力探测失败，请检查地址、模型名与密钥")
 
 
@@ -410,7 +431,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
     if days > 0:
         q["created_at"] = {"$gte": now() - timedelta(days=days)}
     match = {"$match": q}
-    ok_match = {"$match": {**q, "success": True}}
+    ok_match = {"$match": cost_match(q)}
     totals = await db.col("model_usage").aggregate([match, {"$group": {
         "_id": None, "calls": {"$sum": 1}, "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
         "failed_calls": {"$sum": {"$cond": ["$success", 0, 1]}},
@@ -433,17 +454,18 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
     by_task = await db.col("model_usage").aggregate([
         ok_match, {"$group": {"_id": "$task_type", "calls": {"$sum": 1}, "total_tokens": {"$sum": "$total_tokens"},
                               "cost": {"$sum": "$cost"}}}, {"$sort": {"cost": -1}}]).to_list(50)
-    start_day = (now() - timedelta(days=min(days, 60) - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    n_days = 14 if days <= 0 else min(days, 60)
+    start_day = local_day_start_utc(n_days - 1)
     by_day_raw = await db.col("model_usage").aggregate([
-        {"$match": {**{k: v for k, v in q.items() if k != "created_at"}, "success": True, "created_at": {"$gte": start_day}}},
-        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}}, "cost": {"$sum": "$cost"},
+        {"$match": cost_match({**{k: v for k, v in q.items() if k != "created_at"},
+                               "created_at": {"$gte": start_day}})},
+        {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at",
+                                              "timezone": local_tz_offset()}}, "cost": {"$sum": "$cost"},
                     "calls": {"$sum": 1}, "tokens": {"$sum": "$total_tokens"}}}]).to_list(100)
     day_map = {r["_id"]: r for r in by_day_raw}
-    n_days = 14 if days <= 0 else min(days, 60)
-    base_day = (now() - timedelta(days=n_days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
     by_day = []
     for i in range(n_days):
-        ds = (base_day + timedelta(days=i)).strftime("%Y-%m-%d")
+        ds = local_date_str(n_days - 1 - i)
         r = day_map.get(ds)
         by_day.append({"date": ds, "cost": round(r["cost"], 6) if r else 0.0, "calls": r["calls"] if r else 0,
                        "tokens": r["tokens"] if r else 0})
@@ -522,9 +544,21 @@ def _validate_settings(settings: dict, values: dict) -> dict:
         if k == "model_assignments":
             if not isinstance(v, dict):
                 raise HTTPException(status_code=400, detail="任务模型分配必须是对象")
-            out[k] = {kk: vv for kk, vv in v.items() if vv}
+            clean_assign = {}
+            for kk, vv in v.items():
+                if kk not in config.MODEL_TASK_TYPES:
+                    raise HTTPException(status_code=400, detail=f"未知任务类型：{kk}")
+                if vv in (None, ""):
+                    continue
+                if not isinstance(vv, str):
+                    raise HTTPException(status_code=400,
+                                        detail=f"任务模型分配 {kk} 必须是模型 ID 字符串")
+                clean_assign[kk] = vv
+            out[k] = clean_assign
             continue
         if k == "default_model_id":
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(status_code=400, detail="默认模型必须是模型 ID 字符串")
             out[k] = str(v or "")
             continue
         if k not in config.DEFAULT_SETTINGS and k not in ("initial_plan_chapters", "default_model_id"):
@@ -532,9 +566,13 @@ def _validate_settings(settings: dict, values: dict) -> dict:
         default = config.DEFAULT_SETTINGS.get(k, 0)
         try:
             if isinstance(default, bool):
-                out[k] = bool(v)
+                if not isinstance(v, bool):
+                    raise ValueError("必须是布尔值 true/false")
+                out[k] = v
             elif isinstance(default, int):
-                iv = int(v)
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError("必须是整数")
+                iv = v
                 if k in ("worker_concurrency",) and not 1 <= iv <= 16:
                     raise ValueError("全局并发任务数 需在 1-16 之间")
                 if k in ("project_concurrency",) and not 1 <= iv <= 8:
@@ -557,9 +595,15 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("默认最大输出长度 需在 256-128000 之间")
                 if k == "backup_interval_minutes" and not 30 <= iv <= 10080:
                     raise ValueError("自动备份间隔（分钟） 需在 30-10080 之间")
+                if k == "initial_plan_chapters" and not 0 <= iv <= 1000:
+                    raise ValueError("初始计划章节数 需在 0-1000 之间")
                 out[k] = iv
             elif isinstance(default, float):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError("必须是数字")
                 fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError("必须是有限数字（不能为 NaN/Infinity）")
                 if fv < 0:
                     raise ValueError(f"{setting_cn(k)}不能为负数")
                 if k in ("originality_internal_threshold",
@@ -580,6 +624,11 @@ def _validate_settings(settings: dict, values: dict) -> dict:
     if float(merged.get("word_count_split_ratio") or 1.5) <= float(
             merged.get("word_count_tolerance_ratio") or 1.15):
         raise HTTPException(status_code=400, detail="严重超量拆章倍率必须大于字数容忍倍率")
+    if int(merged.get("rework_word_count_min") or 0) > \
+            int(merged.get("word_count_max") or 0) * float(
+                merged.get("word_count_tolerance_ratio") or 1.15):
+        raise HTTPException(status_code=400,
+                            detail="返工最少字数不能超过章节最多字数×容忍倍率")
     return out
 
 
@@ -600,14 +649,24 @@ async def get_settings(db: Database = Depends(get_db)):
 async def put_settings(payload: SettingsIn, db: Database = Depends(get_db)):
     current = await db.get_settings()
     clean = _validate_settings(current, payload.values)
+    # 分配/默认模型存在性先全部校验，再落库任何一项
+    for kk, vv in (clean.get("model_assignments") or {}).items():
+        if not await db.col("model_configs").find_one({"_id": vv}):
+            raise HTTPException(status_code=400, detail=f"模型不存在：{vv}")
     if clean.get("default_model_id"):
         if not await db.col("model_configs").find_one({"_id": clean["default_model_id"]}):
             raise HTTPException(status_code=400, detail="默认模型不存在")
-        await _make_default(db, clean["default_model_id"])
     for k, v in clean.items():
         if k == "default_model_id":
             continue
         await db.set_setting(k, v)
+    if "default_model_id" in clean:
+        if clean["default_model_id"]:
+            await _make_default(db, clean["default_model_id"])
+        else:
+            await db.col("model_configs").update_many(
+                {"is_default": True}, {"$set": {"is_default": False}})
+            await db.set_setting("default_model_id", "")
     await db.log("settings", f"更新系统配置：{', '.join(clean.keys())}")
     return ok(await db.get_settings(), "系统配置已保存")
 
@@ -624,7 +683,7 @@ async def list_logs(page: int = 1, page_size: int = 25, category: str = "", leve
     if project_id:
         q["project_id"] = project_id
     if search:
-        q["message"] = {"$regex": search, "$options": "i"}
+        q["message"] = {"$regex": re.escape(search), "$options": "i"}
     total = await db.col("system_logs").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = [serialize(l) async for l in db.col("system_logs").find(q).sort("created_at", -1).skip(skip).limit(limit)]

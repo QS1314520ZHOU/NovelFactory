@@ -50,9 +50,8 @@ export function itemsOf(data: any): any[] {
   return data?.items || []
 }
 
-/** 直引号转中文引号：成对才转，不成对不乱转（与后端 normalize_quotes 一致） */
-export function normalizeQuotes(text: any): string {
-  let t = String(text || '')
+/** 直引号转中文引号：按段配对（段内成对才转），与后端 normalize_quotes 一致 */
+function normalizeQuotesSegment(t: string): string {
   if (t.includes('"') && (t.match(/"/g) || []).length % 2 === 0) {
     let opening = true
     t = t.replace(/"/g, () => {
@@ -74,6 +73,10 @@ export function normalizeQuotes(text: any): string {
   return t
 }
 
+export function normalizeQuotes(text: any): string {
+  return String(text || '').split('\n').map(normalizeQuotesSegment).join('\n')
+}
+
 /** 段落规范化：段间统一空行 + 直引号转中文引号，粘贴到番茄作家后台保留段落 */
 export function normalizeParagraphs(text: any): string {
   return normalizeQuotes(String(text || '')
@@ -85,9 +88,17 @@ export function normalizeParagraphs(text: any): string {
     .join('\n\n'))
 }
 
+/** 「第N章 标题」；标题已带第N章前缀时不重复（与后端 chapter_heading 一致） */
+export function chapterHeading(chapterNumber: any, title: any): string {
+  const head = String(title || '').trim()
+  if (chapterNumber == null) return head
+  if (new RegExp(`^第\\s*${chapterNumber}\\s*章`).test(head)) return head
+  return `第${chapterNumber}章 ${head}`.trim()
+}
+
 /** 可直接粘贴的正文：标题单独一行 + 空行 + 规范化正文 */
 export function publishText(chapterNumber: any, title: any, content: any): string {
-  const head = chapterNumber != null ? `第${chapterNumber}章 ${String(title || '').trim()}`.trim() : String(title || '').trim()
+  const head = chapterHeading(chapterNumber, title)
   const body = normalizeParagraphs(content)
   return head ? `${head}\n\n${body}\n` : `${body}\n`
 }

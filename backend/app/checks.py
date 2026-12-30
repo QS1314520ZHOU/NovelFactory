@@ -35,14 +35,32 @@ def check_opening_completeness(text: str) -> list[dict]:
                        "evidence": head, "location": "正文开头",
                        "suggestion": "正文以闭合标点开头，疑似首句残缺/少字，请补全完整首句"})
         return issues
-    m = re.match(r"^([^\n。！？]{1,12})。([\"“「『])", first_para)
+    m = re.match(r"^([^\n。！？]{1,12})。([\"“「『])", first_para) or \
+        re.match(r"^([班学工课门店厂校院会场馆]了)。", first_para)
     if m:
         frag = re.sub(r"[\s\"“”「」『』]", "", m.group(1))
         cjk = len(re.findall(r"[一-鿿]", frag))
         if 0 < cjk <= 3 and len(frag) <= 4:
-            issues.append({"type": "内容完整性", "severity": "major",
-                           "evidence": head, "location": "正文开头",
-                           "suggestion": "首句过短且紧跟引号对话，疑似首句残缺/少字（如「班了。」应为「下班了。」），请核查并补全完整首句"})
+            # 合法短开篇（完整谓词/状态句）不误报：完了。/夜深了。/天亮了。等
+            complete_short = {
+                "完了", "好了", "够了", "算了", "罢了", "来了", "走了", "醒了",
+                "哭了", "笑了", "夜深了", "天亮了", "天黑了", "下班了", "上班了",
+                "放学了", "开饭了", "下雨了", "起风了", "天冷了", "天热了",
+                "没事了", "没人了", "到家了", "出发了", "结束了", "开始了",
+            }
+            # 残缺强信号：场所/机构名词+了 缺动词（班了/学了应为下班了/放学了）
+            fragment = bool(re.match(r"^[班学工课门店厂校院会场馆]了$", frag)) \
+                or cjk == 1
+            if frag in complete_short:
+                pass
+            elif fragment:
+                issues.append({"type": "内容完整性", "severity": "major",
+                               "evidence": head, "location": "正文开头",
+                               "suggestion": "首句过短且紧跟引号对话，疑似首句残缺/少字（如「班了。」应为「下班了。」），请核查并补全完整首句"})
+            else:
+                issues.append({"type": "内容完整性", "severity": "minor",
+                               "evidence": head, "location": "正文开头",
+                               "suggestion": "首句较短且紧跟引号对话，请核查是否为完整开篇（残缺少字需补全）"})
     # 首段引号配对（中文引号）：闭引号多于开引号说明开头可能丢了对话前半
     if first_para.count("”") > first_para.count("“") or \
             first_para.count("」") > first_para.count("「"):
@@ -87,9 +105,16 @@ TYPO_WORDS: dict[str, str] = {
     "严竣": "严峻", "修茸": "修葺", "萎糜": "萎靡",
     "坐阵": "坐镇", "沉缅": "沉湎", "蜇伏": "蛰伏",
     "决窍": "诀窍", "渲泄": "宣泄", "渲然": "哗然",
-    "九洲": "九州", "神洲": "神州",
-    "黄梁美梦": "黄粱美梦", "高梁": "高粱",
+    "黄梁美梦": "黄粱美梦",
     "幅射": "辐射", "辐员": "幅员", "即然": "既然",
+}
+
+# 可能作专名/人名的别字：带作物/地理等上下文才自动修正，无上下文只提示不自动改
+CONTEXT_TYPO_WORDS: dict[str, tuple[str, str]] = {
+    # wrong: (right, 上下文关键词正则)
+    "高梁": ("高粱", r"作物|粮食|地里|酒|穗|种植|收割|田|酿|杆|米|面|丰收|粮仓|收成|亩产"),
+    "九洲": ("九州", r"天下|华夏|大地|统一|四海|八荒|神州|版图|山河"),
+    "神洲": ("神州", r"天下|华夏|大地|四海|九州|版图|山河|故土"),
 }
 
 # 的/得/地明显误用（高置信模式）：
@@ -137,8 +162,35 @@ def check_typos(text: str) -> list[dict]:
                 break
             _add(wrong, right, idx)
             start = idx + len(wrong)
-    for pat, repl in _DE_PATTERNS:
+    # 专名类：有上下文才可自动改；无上下文只提示（auto_fix=False），防改坏人名/地名
+    for wrong, (right, ctx_pat) in CONTEXT_TYPO_WORDS.items():
+        start = 0
+        while True:
+            idx = body.find(wrong, start)
+            if idx < 0:
+                break
+            window = body[max(0, idx - 12):idx + len(wrong) + 12]
+            if re.search(ctx_pat, window):
+                _add(wrong, right, idx)
+            else:
+                span = (idx, idx + len(wrong))
+                if not any(span[0] < e and st < span[1] for st, e in seen_spans):
+                    seen_spans.append(span)
+                    it = _typo_issue(wrong, right, body, idx)
+                    it["auto_fix"] = False
+                    it["suggestion"] = (f"「{wrong}」可能是「{right}」的别字，也可能是专名，"
+                                        "未自动修正，请人工核对")
+                    issues.append(it)
+            start = idx + len(wrong)
+    for pi, (pat, repl) in enumerate(_DE_PATTERNS):
         for m in pat.finditer(body):
+            if pi == 0:
+                # 动词+的+程度词：后面紧跟「的+名词」时是定语/名词化结构
+                # （如「跑的快的人」），不是得字误用，不报
+                tail = body[m.end():m.end() + 4]
+                if tail.startswith("的") or re.match(
+                        r"^(人|事|物|话|样子|时候|地方|东西|声音|模样)", tail):
+                    continue
             _add(m.group(0), pat.sub(repl, m.group(0), count=1), m.start())
     for w in _REPEAT_WORDS:
         start = 0
@@ -147,12 +199,26 @@ def check_typos(text: str) -> list[dict]:
             if idx < 0:
                 break
             # 三字以上连排（如对白「就就就」口吃）不报
-            if not (idx > 0 and body[idx - 1] == w[0]) and \
+            # AABB 叠词（和和气气/忙忙碌碌式）与固定搭配（把把关）不报
+            aabb = (idx + 3 < len(body) and body[idx + 2] == body[idx + 3]
+                    and body[idx + 2] != w[0])
+            fixed = body[idx:idx + 3] in ("把把关",) or \
+                body[max(0, idx - 1):idx + 2] in ("把把关",)
+            if not aabb and not fixed and \
+                    not (idx > 0 and body[idx - 1] == w[0]) and \
                     not (idx + 2 < len(body) and body[idx + 2] == w[0]):
                 _add(w, w[0], idx)
             start = idx + 2
     issues.sort(key=lambda i: body.find(i["original"]))
-    return issues[:30]
+    if len(issues) > 30:
+        # 超出部分汇总提示，不静默丢弃（汇总项不可自动修正）
+        extra = issues[30:]
+        issues = issues[:30] + [{
+            "type": "错别字汇总", "category": "typo_summary", "severity": "minor",
+            "evidence": f"另有 {len(extra)} 处疑似错别字未逐条列出（如「{extra[0]['original']}」）",
+            "location": "正文", "auto_fix": False,
+            "suggestion": "错别字较多，请通篇校对后重新审查"}]
+    return issues
 
 
 def is_typo_issue(issue: dict) -> bool:
@@ -164,21 +230,21 @@ def parse_typo_fix(issue: dict) -> tuple[str, str] | None:
     """从 typo issue 解析可自动执行的替换（原文, 改后）；解析不了返回 None。
 
     优先结构化字段 original/replacement，其次 suggestion 的「原文→改后」。
-    校验：原文 1-120 字、无换行、改后与原文长度差不过大（防模型借校对
-    之名整句改写），不满足一律不自动改、留人工。
+    校验：原文/改后均 1-20 字、无换行、改后与原文长度差不过大（防模型
+    借校对之名整句改写），不满足一律不自动改、留人工。
     """
-    if not is_typo_issue(issue):
+    if not is_typo_issue(issue) or issue.get("auto_fix") is False:
         return None
     original = str(issue.get("original") or issue.get("wrong") or "").strip()
     replacement = str(issue.get("replacement") or issue.get("right") or "").strip()
     if not original or not replacement:
-        m = re.search(r"「([^」]{1,120})」\s*(?:→|->|改为|应为)\s*「([^」]{1,120})」",
+        m = re.search(r"「([^」]{1,20})」\s*(?:→|->|改为|应为)\s*「([^」]{1,20})」",
                       str(issue.get("suggestion") or ""))
         if m:
             original, replacement = m.group(1).strip(), m.group(2).strip()
     if not original or not replacement or original == replacement:
         return None
-    if "\n" in original or "\n" in replacement or len(original) > 120 or len(replacement) > 120:
+    if "\n" in original or "\n" in replacement or len(original) > 20 or len(replacement) > 20:
         return None
     if abs(len(replacement) - len(original)) > max(5, len(original) // 2):
         return None
@@ -190,10 +256,14 @@ def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], li
 
     返回 (新正文, 已修正记录, 未修正记录含原因)。不编造替换：
     解析失败/定位不到/出现多次（不唯一）一律不自动改。
+    全部修正先在原文快照上定位、去重、查区间重叠，再从后往前一次性
+    应用——替换产生的新文本不会被后续修正链式命中。
     """
     body = text or ""
     applied: list[dict] = []
     skipped: list[dict] = []
+    planned: list[tuple[int, int, str, str, dict]] = []
+    seen_fix: set[tuple[str, str]] = set()
     for issue in issues or []:
         if not is_typo_issue(issue):
             continue
@@ -202,6 +272,9 @@ def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], li
             skipped.append({"issue": issue, "reason": "改法无法解析，未自动修正，需人工校对"})
             continue
         original, replacement = fix
+        if (original, replacement) in seen_fix:
+            continue  # 同一修正重复上报只处理一次
+        seen_fix.add((original, replacement))
         count = body.count(original)
         if count == 0:
             skipped.append({"original": original, "replacement": replacement,
@@ -210,10 +283,22 @@ def apply_typo_fixes(text: str, issues: list[dict]) -> tuple[str, list[dict], li
             skipped.append({"original": original, "replacement": replacement,
                             "reason": f"原文片段在正文中出现 {count} 次不唯一，未自动修正，需人工校对"})
         else:
-            body = body.replace(original, replacement, 1)
-            applied.append({"original": original, "replacement": replacement,
-                            "source": issue.get("source") or ("deterministic" if issue in issues and issue.get("category") == "typo" and issue.get("evidence") else "review")})
-    return body, applied, skipped
+            idx = body.find(original)
+            if any(idx < e and st < idx + len(original)
+                   for st, e, *_ in planned):
+                skipped.append({"original": original, "replacement": replacement,
+                                "reason": "与另一处自动修正区间重叠，未自动修正，需人工校对"})
+                continue
+            planned.append((idx, idx + len(original), original, replacement, issue))
+    new_body = body
+    for idx, end, original, replacement, issue in sorted(planned, reverse=True):
+        new_body = new_body[:idx] + replacement + new_body[end:]
+        applied.append({"original": original, "replacement": replacement,
+                        "source": issue.get("source") or (
+                            "deterministic" if issue.get("category") == "typo"
+                            and issue.get("evidence") else "review")})
+    applied.reverse()
+    return new_body, applied, skipped
 
 
 def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0,
@@ -279,7 +364,7 @@ def check_duplicate_opening(text: str, prev_text: str) -> list[dict]:
     if cur_p and prev_p:
         a = shingles(cur_p[0], 6)
         b = shingles(prev_p[0], 6)
-        sim = containment(a, b)
+        sim = max(containment(a, b), containment(b, a))
         if sim >= 0.5:
             issues.append({"type": "重复表达", "severity": "major",
                            "evidence": f"本章开头「{cur_p[0][:40]}」与上一章开头高度相似（{round(sim, 2)}）",
@@ -287,7 +372,7 @@ def check_duplicate_opening(text: str, prev_text: str) -> list[dict]:
     if len(cur_p) > 2 and len(prev_p) > 2:
         a = shingles(cur_p[-1], 6)
         b = shingles(prev_p[-1], 6)
-        sim = containment(a, b)
+        sim = max(containment(a, b), containment(b, a))
         if sim >= 0.5:
             issues.append({"type": "重复表达", "severity": "minor",
                            "evidence": f"本章结尾「{cur_p[-1][:40]}」与上一章结尾高度相似（{round(sim, 2)}）",
@@ -295,46 +380,114 @@ def check_duplicate_opening(text: str, prev_text: str) -> list[dict]:
     return issues
 
 
+_MEMORY_CONTEXT = re.compile(
+    r"回忆|想起|梦见|梦里|幻象|幻觉|遗像|墓碑|生前|当年|曾经|照片|相片|"
+    r"信中|来信|遗书|录音|影像|画像|牌位|祭拜|扫墓|忌日|故人|亡者|死者|"
+    r"倒叙|闪回|此前|那时|昔日|往事|旧事|多年前|几年前|去年|前年")
+_ACTION_VERBS = ("说道|说|道|喊道|喊|问道|问|答道|答|笑道|笑|哭道|哭|"
+                 "站起|站|走|跑|冲|抬手|点头|摇头|挥手|转身|坐下|坐|"
+                 "开口|出声|应声|叹气|叹|看向|望向|伸手|推开|拿起")
+
+
+def _direct_action_sentences(text: str, name: str) -> tuple[list[str], list[str]]:
+    """找人物直接出场说话/行动的句子（紧邻主语），排除回忆语境。
+
+    返回 (确定出场句, 疑似句)：仅被提及（他人对话里提到名字）不算出场；
+    回忆/梦境/遗像等语境不算；「仿佛/似乎」等不确定表述归疑似。
+    """
+    sentences = [x.strip() for x in re.split(r"[。！？!?\n]+", text or "") if x.strip()]
+    direct, ambiguous = [], []
+    name_re = re.escape(name)
+    patterns = [
+        # 名字紧邻动作/说话动词（允许少量副词间隔）
+        re.compile(rf"{name_re}(?:忽然|突然|慢慢|缓缓|轻轻|默默|静静|冷冷|淡淡|"
+                   rf"低声|高声|大声|沉声|笑着|哭着)?(?:{_ACTION_VERBS})"),
+        # 对白后署名： “……”名字说
+        re.compile(rf"[”」』]\s*{name_re}(?:{_ACTION_VERBS})"),
+    ]
+    for i, sent in enumerate(sentences):
+        if name not in sent:
+            continue
+        if not any(p.search(sent) for p in patterns):
+            continue
+        context = (sentences[i - 1] if i > 0 else "") + sent
+        if _MEMORY_CONTEXT.search(context):
+            continue
+        if re.search(r"仿佛|似乎|好像|宛如|如同|错觉|看错", sent):
+            ambiguous.append(sent)
+        else:
+            direct.append(sent)
+    return direct, ambiguous
+
+
+_CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_int(s: str) -> int | None:
+    s = (s or "").strip()
+    if s.isdigit():
+        return int(s)
+    if not s or any(c not in _CN_NUM and c not in "十百" for c in s):
+        return None
+    total, section, number = 0, 0, 0
+    for c in s:
+        if c in _CN_NUM:
+            number = _CN_NUM[c]
+        elif c == "十":
+            section += (number or 1) * 10
+            number = 0
+        elif c == "百":
+            section += (number or 1) * 100
+            number = 0
+    return total + section + number
+
+
 def detect_contradictions(text: str, ctx: dict) -> list[dict]:
     """针对人物当前状态、世界观规则做确定性矛盾筛查。"""
     issues: list[dict] = []
     characters = {c["name"]: c for c in ctx.get("characters", [])}
-    # 1) 已死亡/昏迷/重伤/被囚禁的人物不应无解释地正常行动或说话
+    # 1) 已死亡/昏迷/重伤/被囚禁的人物不应无解释地直接出场行动或说话。
+    #    仅被提及、回忆/梦境/遗像语境不误报；疑似表述降 major。
     for name, c in characters.items():
         state = f"{c.get('condition', '')} {c.get('state_summary', '')}"
-        quotes = re.findall(r"[“\"]([^”\"]{2,80})[”\"]", text)
-        speaks = any(name in q for q in quotes)
-        # 也检测 "名字说道/笑道/喊道" 等直接动作
-        acts = bool(re.search(rf"{re.escape(name)}[^。！？\n]{{0,12}}(说|道|笑|喊|问|答|站|走|跑|冲|抬手|点头|摇头)", text))
+        direct, ambiguous = _direct_action_sentences(text, name)
         if re.search(r"死亡|已死|阵亡|身亡", state):
-            if speaks or acts:
-                ev = next((s for s in re.split(r"[。！？\n]+", text) if name in s), name)[:100]
+            if direct:
                 issues.append({"type": "人物一致性", "severity": "critical",
-                               "evidence": ev, "location": f"涉及人物「{name}」的段落",
+                               "evidence": direct[0][:100],
+                               "location": f"涉及人物「{name}」的段落",
                                "suggestion": f"{name} 当前状态为「{c.get('condition')}」，不应直接出场说话或行动；如为回忆/幻象需明确标注"})
-        elif re.search(r"昏迷|重伤|瘫痪|被囚|关押|失踪", state):
-            if acts and not re.search(r"醒|苏醒|挣脱|逃|被扶|搀|抬|背|抱|推着|轮椅", text):
-                ev = next((s for s in re.split(r"[。！？\n]+", text) if name in s), name)[:100]
+            elif ambiguous:
                 issues.append({"type": "人物一致性", "severity": "major",
-                               "evidence": ev, "location": f"涉及人物「{name}」的段落",
+                               "evidence": ambiguous[0][:100],
+                               "location": f"涉及人物「{name}」的段落",
+                               "suggestion": f"{name} 已死亡，正文以疑似/仿佛笔法写其行动，请明确标注为回忆/幻象或改写"})
+        elif re.search(r"昏迷|重伤|瘫痪|被囚|关押|失踪", state):
+            if direct and not re.search(r"醒|苏醒|挣脱|逃|被扶|搀|抬|背|抱|推着|轮椅", text):
+                issues.append({"type": "人物一致性", "severity": "major",
+                               "evidence": direct[0][:100],
+                               "location": f"涉及人物「{name}」的段落",
                                "suggestion": f"{name} 当前状态为「{c.get('condition')}」，出场行动需交代原因或过渡"})
-    # 2) 时间线冲突：文中出现与已记录时间锚点矛盾的绝对时间
-    timeline = ctx.get("facts", [])
-    anchors = []
-    for f in timeline:
-        m = re.search(r"第([一二三四五六七八九十百\d]+)天", f)
-        if m:
-            anchors.append(m.group(0))
-    if anchors:
-        latest = anchors[-1]
-        mentioned = set(re.findall(r"第([一二三四五六七八九十百\d]+)天", text))
-        if mentioned and latest not in mentioned:
-            # 仅当明确写“第X天”且与最新锚点不一致时提示
-            for mm in mentioned:
-                # 仅提示：闪回/倒叙写“第X天”是正常叙事，不单独触发返工
-                issues.append({"type": "时间线矛盾", "severity": "minor",
-                               "evidence": f"正文写「第{mm}天」，而前文时间线已推进到「{latest}」",
-                               "location": "正文时间描述", "suggestion": "核对时间线，统一为最新时间锚点或补充倒叙说明"})
+    # 2) 时间线冲突：正文明确写了早于已记录最新时间锚点的天数，且非倒叙语境。
+    #    写了更晚的天数是时间推进、写同一天是正常，均不报。
+    anchor_days = []
+    for f in ctx.get("facts", []) or []:
+        for m in re.finditer(r"第([一二三四五六七八九十百两\d]+)天", str(f)):
+            d = _cn_to_int(m.group(1))
+            if d is not None:
+                anchor_days.append(d)
+    if anchor_days:
+        latest = max(anchor_days)
+        for sent in re.split(r"[。！？!?\n]+", text or ""):
+            for m in re.finditer(r"第([一二三四五六七八九十百两\d]+)天", sent):
+                d = _cn_to_int(m.group(1))
+                if d is not None and d < latest and not _MEMORY_CONTEXT.search(sent):
+                    issues.append({"type": "时间线矛盾", "severity": "minor",
+                                   "evidence": f"正文写「第{d}天」，而前文时间线已推进到「第{latest}天」",
+                                   "location": "正文时间描述",
+                                   "suggestion": "核对时间线，统一为最新时间锚点或补充倒叙说明"})
+                    break
     return issues
 
 
@@ -388,7 +541,10 @@ def merge_issues(*lists: list[dict]) -> list[dict]:
     seen = set()
     for lst in lists:
         for it in lst or []:
-            key = (it.get("type"), str(it.get("evidence"))[:40], it.get("location"))
+            if is_typo_issue(it) and it.get("original"):
+                key = ("typo", it.get("original"), it.get("replacement"))
+            else:
+                key = (it.get("type"), str(it.get("evidence"))[:40], it.get("location"))
             if key in seen:
                 continue
             seen.add(key)
@@ -413,3 +569,31 @@ def normalize_issues(issues) -> list[dict]:
             it = {**it, "severity": normalize_severity(it.get("severity"))}
             out.append(it)
     return out
+
+
+_RISK_MAP = {
+    "无": "无", "none": "无", "no": "无", "低": "低", "low": "低",
+    "中": "中", "medium": "中", "mid": "中", "高": "高", "high": "高",
+    "未知": "未知", "unknown": "未知",
+}
+
+
+def normalize_risk(value) -> str:
+    """风险等级归一化：英文/带空格/「高风险」等统一为 无|低|中|高|未知。"""
+    v = str(value or "").strip().lower()
+    v = v.removesuffix("风险").strip()
+    return _RISK_MAP.get(v, "未知")
+
+
+def normalize_bool(value) -> bool | None:
+    """布尔归一化：字符串 "false"/"true"/是/否/0/1 等；无法判定返回 None。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    v = str(value or "").strip().lower()
+    if v in ("true", "yes", "y", "1", "是", "通过", "合格"):
+        return True
+    if v in ("false", "no", "n", "0", "否", "不通过", "不合格"):
+        return False
+    return None

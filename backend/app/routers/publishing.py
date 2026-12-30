@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from .. import config
 from ..db import Database
 from ..deps import get_db, ok
 from ..publishing import (NO_AUTO_PUBLISH_NOTE, deny_auto_publish, mark_publish_failed, mark_published,
@@ -76,12 +77,20 @@ async def get_package(job_id: str, db: Database = Depends(get_db)):
     j = await db.col("publishing_jobs").find_one({"_id": job_id})
     if not j:
         raise HTTPException(status_code=404, detail="发布任务不存在")
-    pkg = Path(j.get("package_path") or "")
-    if not j.get("package_path") or not pkg.exists():
+    if not j.get("package_path"):
+        raise HTTPException(status_code=404, detail="该任务尚未生成发布包")
+    pkg = Path(j["package_path"]).resolve()
+    base = config.PACKAGE_DIR.resolve()
+    if base not in pkg.parents and pkg != base:
+        raise HTTPException(status_code=400, detail="发布包路径不合法")
+    if not pkg.exists():
         raise HTTPException(status_code=404, detail="该任务尚未生成发布包")
     files = []
     for f in sorted(pkg.rglob("*")):
         if f.is_file() and f.suffix in (".md", ".json", ".txt"):
+            resolved = f.resolve()
+            if pkg not in resolved.parents:
+                continue  # 符号链接逃逸包目录的文件不列出
             rel = str(f.relative_to(pkg)).replace("\\", "/")
             files.append({"path": rel, "size": f.stat().st_size})
     info = (pkg / "publish_info.md").read_text(encoding="utf-8") if (pkg / "publish_info.md").exists() else ""

@@ -5,9 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..agents import ops_analyst_agent
-from ..db import Database
+from ..db import Database, DuplicateKeyError
 from ..deps import get_db, ok
-from ..utils import new_id, now, page_args, paged, parse_csv_text, parse_dt, serialize
+from ..utils import cost_match, new_id, now, page_args, paged, parse_csv_text, parse_dt, serialize
 
 router = APIRouter(prefix="/operations", tags=["operations"])
 
@@ -32,9 +32,14 @@ class AdviceIn(BaseModel):
 async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)):
     if not await db.col("projects").find_one({"_id": payload.project_id}):
         raise HTTPException(status_code=404, detail="项目不存在")
-    rows = parse_csv_text(payload.csv_text)
+    try:
+        rows = parse_csv_text(payload.csv_text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not rows:
         raise HTTPException(status_code=400, detail="CSV 为空或没有有效数据行")
+    if len(rows) > 5000:
+        raise HTTPException(status_code=400, detail="单次导入最多 5000 行")
     inserted, updated, errors = 0, 0, []
     for i, r in enumerate(rows, start=2):
         date = (r.get("date") or r.get("日期") or "").strip()
@@ -53,8 +58,10 @@ async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)
             continue
         try:
             value = float(value_raw)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("non-finite")
         except ValueError:
-            errors.append(f"第{i}行 value 不是数字")
+            errors.append(f"第{i}行 value 不是有限数字")
             continue
         extra = {}
         cn_raw = r.get("chapter_number") or r.get("章节号") or r.get("章节")
@@ -70,17 +77,23 @@ async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)
         doc_filter = {"project_id": payload.project_id, "date": d.strftime("%Y-%m-%d"),
                       "metric_type": metric_type, "source": source,
                       "extra.chapter_number": extra.get("chapter_number")}
-        existing = await db.col("performance_metrics").find_one(doc_filter)
         set_doc = {"value": value, "extra": extra, "updated_at": now()}
-        if existing:
-            await db.col("performance_metrics").update_one({"_id": existing["_id"]}, {"$set": set_doc})
+        # 自然键唯一索引兜底：upsert 同一自然键只保留一条（导入内重复行后行覆盖）
+        res = await db.col("performance_metrics").update_one(
+            doc_filter, {"$set": set_doc}, upsert=False)
+        if res.matched_count:
             updated += 1
         else:
-            await db.col("performance_metrics").insert_one({
-                "_id": new_id("metric_"),
-                **{k: v for k, v in doc_filter.items() if k != "extra.chapter_number"},
-                **set_doc, "imported_at": now()})
-            inserted += 1
+            try:
+                await db.col("performance_metrics").insert_one({
+                    "_id": new_id("metric_"),
+                    **{k: v for k, v in doc_filter.items() if k != "extra.chapter_number"},
+                    **set_doc, "imported_at": now()})
+                inserted += 1
+            except DuplicateKeyError:
+                await db.col("performance_metrics").update_one(
+                    doc_filter, {"$set": set_doc})
+                updated += 1
     await db.log("operations", f"导入运营数据：新增 {inserted}，更新 {updated}，来源 {payload.source}",
                  project_id=payload.project_id)
     return ok({"inserted": inserted, "updated": updated, "errors": errors[:30], "total_rows": len(rows)}, "运营数据导入完成")
@@ -106,11 +119,9 @@ async def ops_overview(project_id: str = "", db: Database = Depends(get_db)):
     metrics = [serialize(m) async for m in db.col("performance_metrics").find(q).sort("date", 1)]
     projects = [p async for p in db.col("projects").find({"_id": project_id} if project_id else {})]
     # 成本（来自真实模型调用日志）
-    cost_q = {"success": True}
-    if project_id:
-        cost_q["project_id"] = project_id
+    cost_q = {"project_id": project_id} if project_id else {}
     cost_agg = await db.col("model_usage").aggregate([
-        {"$match": cost_q}, {"$group": {"_id": "$project_id", "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"},
+        {"$match": cost_match(cost_q)}, {"$group": {"_id": "$project_id", "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"},
                                         "calls": {"$sum": 1}}}]).to_list(100)
     cost_by_project = {c["_id"]: {"cost": round(c["cost"], 6), "tokens": c["tokens"], "calls": c["calls"]} for c in cost_agg}
 
@@ -178,7 +189,7 @@ async def ops_advice(payload: AdviceIn, db: Database = Depends(get_db)):
         raise HTTPException(status_code=404, detail="项目不存在")
     metrics = [serialize(m) async for m in db.col("performance_metrics").find({"project_id": payload.project_id}).sort("date", 1).limit(200)]
     cost_agg = await db.col("model_usage").aggregate([
-        {"$match": {"project_id": payload.project_id, "success": True}},
+        {"$match": cost_match({"project_id": payload.project_id})},
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
     cost_summary = {"cost": round(cost_agg[0]["cost"], 6) if cost_agg else 0.0,
                     "tokens": cost_agg[0]["tokens"] if cost_agg else 0, "calls": cost_agg[0]["calls"] if cost_agg else 0}

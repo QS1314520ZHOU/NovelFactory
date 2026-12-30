@@ -8,13 +8,25 @@ $Data = Join-Path $Root "data"
 function Stop-Tree([string]$Name, [string]$PidFile, [int]$Port, [string]$MatchPattern) {
     $stopped = $false
     if (Test-Path $PidFile) {
-        $procId = (Get-Content $PidFile | Select-Object -First 1)
-        if ($procId) {
+        $line = (Get-Content $PidFile | Select-Object -First 1)
+        if ($line) {
+            # PID 文件格式 pid|进程名|启动时间Ticks；校验身份防 PID 复用误杀
+            $parts = $line -split "\|"
+            $procId = $parts[0]
             $proc = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue
-            if ($proc) {
+            $identityOk = [bool]$proc
+            if ($proc -and $parts.Count -ge 2 -and $parts[1] -and $proc.ProcessName -ne $parts[1]) {
+                $identityOk = $false
+            }
+            if ($proc -and $parts.Count -ge 3 -and $parts[2]) {
+                try { if ($proc.StartTime.Ticks -ne [int64]$parts[2]) { $identityOk = $false } } catch {}
+            }
+            if ($proc -and $identityOk) {
                 & taskkill.exe /PID ([int]$procId) /T /F *> $null
                 Write-Host "[停止] $Name 进程树已终止（PID $procId）" -ForegroundColor Green
                 $stopped = $true
+            } elseif ($proc) {
+                Write-Host "[警告] PID $procId 身份不匹配（疑似复用），未终止" -ForegroundColor Yellow
             }
         }
         Remove-Item $PidFile -Force

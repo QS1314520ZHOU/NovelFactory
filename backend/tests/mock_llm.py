@@ -2,6 +2,7 @@
 仅用于自动化测试，不参与生产逻辑。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -95,7 +96,13 @@ class MockState:
         self.originality_queue: list[dict] = []
         self.bodies: list[dict] = []
         self.reject_thinking_models: set[str] = set()
+        self.reject_reasoning_effort_models: set[str] = set()
         self.empty_models: set[str] = set()
+        self.delay_models: dict[str, float] = {}
+        self.large_models: set[str] = set()
+        self.memory_queue: list = []
+        self.characters_queue: list = []
+        self.finish_reason_queue: list[str] = []
 
     def pop_or(self, queue_name: str, default: Any) -> Any:
         q = getattr(self, queue_name)
@@ -120,10 +127,11 @@ def _scores(v: int) -> dict:
     return {k: v for k in keys}
 
 
-def _json_resp(content: str, prompt_tokens: int, completion_tokens: int) -> JSONResponse:
+def _json_resp(content: str, prompt_tokens: int, completion_tokens: int,
+               finish_reason: str = "stop") -> JSONResponse:
     return JSONResponse({
         "id": "mock-cmpl", "object": "chat.completion", "model": "mock",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
         "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                   "total_tokens": prompt_tokens + completion_tokens}})
 
@@ -189,6 +197,8 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
             "unresolved_conflicts": ["名单上被划去的三个名字是谁", "苏晚父亲失踪与商队的关系"],
         }
     if marker == "characters":
+        if STATE.characters_queue:
+            return STATE.characters_queue.pop(0)
         return {
             "characters": [
                 {"name": "林砚", "role": "主角", "gender": "男", "age": "24", "identity": "旧书铺学徒",
@@ -275,6 +285,8 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
                 "summary": "存在高风险违规内容，一票否决"}
         return {"passed": True, "risk_level": "无", "violations": [], "summary": "未发现违反法律法规、平台内容要求、未成年人保护及侵权风险的内容。"}
     if marker == "memory_extract":
+        if STATE.memory_queue:
+            return STATE.memory_queue.pop(0)
         if ch <= 1:
             changes = [{"character": "林砚", "field": "condition", "from": "正常", "to": "重伤", "reason": "在旧井旁遭遇伏击，左臂重伤"},
                        {"character": "林砚", "field": "location", "from": "青石镇旧书铺", "to": "青石镇旧井", "reason": "前往旧井赴约"}]
@@ -317,8 +329,14 @@ async def chat_completions(request: Request):
     marker = _marker(system)
     STATE.prompts.append({"marker": marker, "model": model, "system": system, "user": user})
     STATE.bodies.append(body)
+    if model in STATE.delay_models:
+        await asyncio.sleep(STATE.delay_models[model])
+    if model in STATE.large_models:
+        return _json_resp("x" * (17 * 1024 * 1024), 10, 10)
     if model in STATE.reject_thinking_models and "thinking" in body:
         return JSONResponse(status_code=400, content={"error": {"message": "unknown parameter: thinking"}})
+    if model in STATE.reject_reasoning_effort_models and "reasoning_effort" in body:
+        return JSONResponse(status_code=400, content={"error": {"message": "unknown parameter: reasoning_effort"}})
     if model in STATE.empty_models:
         return JSONResponse({
             "id": "mock-empty", "object": "chat.completion", "model": model,
@@ -354,7 +372,8 @@ async def chat_completions(request: Request):
     answer = _build_answer(marker, user, system)
     content = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
     completion_tokens = max(10, len(content) // 2)
-    return _json_resp(content, prompt_tokens, completion_tokens)
+    finish = STATE.finish_reason_queue.pop(0) if STATE.finish_reason_queue else "stop"
+    return _json_resp(content, prompt_tokens, completion_tokens, finish_reason=finish)
 
 
 @app.get("/v1/models")

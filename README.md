@@ -2,7 +2,7 @@
 
 面向番茄小说平台的本地可部署 AI 小说生产系统：多项目隔离、多模型接入与主备切换、14 个专业 Agent 协作、10 维验收保障、20 个中文前端页面。后端 Python 3.12 + FastAPI + MongoDB，前端 Vue 3 + TypeScript + Vite + Element Plus + ECharts。
 
-> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（30 个集合、78 个索引），不影响机器上其它已有数据库。
+> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（30 个集合、80 个索引），不影响机器上其它已有数据库。
 
 ---
 
@@ -35,7 +35,7 @@ PID 文件：`data/backend.pid`、`data/frontend.pid`。
 2. 在「模型管理 → 任务模型分配」为 15 类任务指定默认模型，或直接“设为默认”主模型；
 3. 点击「能力探测」实测连通性 / JSON 模式 / 工具调用 / 流式输出 / 延迟；点击「健康检查」确认可用。
 
-本机交付环境已配置并探测通过两个真实模型（小米 MiMo Flash 主模型 / Pro 备用模型）。真实模型实测已完成探测、自动策划、第 1 章草稿与三路审查；返工阶段因 MiMo 长输出截断未完成到归档（已如实记录，详见 `docs/06-真实模型端到端验证报告.md`）。
+本机交付环境已配置并探测通过两个真实模型（小米 MiMo Flash 主模型 / Pro 备用模型）。真实模型实测已完成探测、自动策划、第 1 章草稿与三路审查；返工阶段曾因 MiMo 长输出截断未完成到归档（`docs/06`）；后续本机真实模型已把第 1 章推进到归档 v12、记忆 v2、`PUBLISH_PENDING`（`docs/07`）。
 
 ### 手动启动（与脚本等价）
 
@@ -89,7 +89,7 @@ D:\NovelFactory
 │  ├─ app/
 │  │  ├─ main.py            FastAPI 入口、lifespan（worker + 定时备份）、静态托管 frontend/dist
 │  │  ├─ config.py          路径/环境变量/默认配置/14 个 Agent 角色
-│  │  ├─ db.py              MongoDB 访问层、29 集合、47 个业务索引、任务状态流转、备份
+│  │  ├─ db.py              MongoDB 访问层、30 集合、50 个业务索引、任务状态流转、备份
 │  │  ├─ security.py        Fernet 密钥加密、掩码、日志脱敏
 │  │  ├─ llm.py             模型链解析、调用日志、重试/主备切换、预算、能力探测、健康检查
 │  │  ├─ context.py         章节上下文组装（人物状态/时间线/记忆/伏笔/前情）
@@ -102,7 +102,7 @@ D:\NovelFactory
 │  │  ├─ netguard.py        出站地址校验：市场采集 SSRF 防护、模型 base_url 校验
 │  │  └─ routers/           projects, market, topics, story, chapters, tasks, publishing, operations, system
 │  ├─ scripts/              import_opencode_key.py（可选本地凭据导入）、real_model_e2e.py（真实模型端到端验证）
-│  ├─ tests/                mock_llm.py、conftest.py、helpers.py、test_acceptance.py、test_extended.py、test_p0_p1.py
+│  ├─ tests/                mock_llm.py、conftest.py、helpers.py 及 test_*.py 回归测试（见下）
 │  └─ requirements.txt
 ├─ frontend/                Vue 3 + TS + Vite + Element Plus + ECharts（20 个页面）
 ├─ scripts/                 start.ps1 / stop.ps1 / start.bat / stop.bat
@@ -127,6 +127,8 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pytest test
 - `tests/test_p0_p1.py`：P0/P1 回归测试（纯文本解析与续写、worker 真并发与任务超时、原创性候选比对与懒回填、自定义头/Origin/令牌/SSRF/模型地址校验、archive 恢复与 memory 重入幂等、草稿版本崩溃复用、上下文预算、并行审查一路失败、单任务调用上限、初筛/时间线降级）。
 - `tests/test_comprehensive.py`：全面检查回归（状态机/fencing/纯文本边界/Anthropic 截断/调用上限并发/GET 副作用守卫等）。
 - `tests/test_handoff.py`：交接清单回归（thinking_mode 三档与 400 去参重试、超时默认、质量收敛与单维度护栏、自动续写有界、失败用量估算、正文首句残缺）。
+- `tests/test_paragraphs.py` / `test_typos.py` / `test_wordcount_split.py`：段落规范化与复制格式、错别字校对修正、字数容忍带与自动拆章回归。
+- `tests/test_audit_fixes.py`：四路全面审计 34 项修复回归（截断续写、延迟模型超时切备用、取消落账、LLM typo 整管线、设置/模型校验参数化、labels 枚举完整性与 format.ts 镜像静态断言等）。
 
 最近一次完整运行结果见 `docs/04-八阶段交付与验收测试报告.md`。
 
@@ -149,7 +151,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 | --- | --- | --- |
 | `NF_DB_NAME` | `novel_factory` | MongoDB 数据库名（独立库） |
 | `NF_MONGODB_URI` | `mongodb://127.0.0.1:27017` | MongoDB 连接串 |
-| `NF_DATA_DIR` | `D:\NovelFactory\data` | 归档/备份/导出/发布包/日志根目录 |
+| `NF_DATA_DIR` | 仓库根目录下 `data/`（可由环境变量改到如 `D:\NovelFactory\data`） | 归档/备份/导出/发布包/日志根目录 |
 | `NF_API_HOST` / `NF_API_PORT` | `127.0.0.1` / `8010` | 后端监听地址与端口 |
 | `NF_SECRET_KEY` | 无（使用 `data/.secret.key`） | Fernet 主密钥；未设置时自动生成并保存到 `data/.secret.key` |
 | `NF_WORKER_DISABLED` | 未设置 | 设为 `1` 仅用于测试（不启动后台 worker） |
@@ -185,7 +187,8 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 3. **真实模型计费单价**：本机小米 MiMo 模型的 `input_cost_per_1k` / `output_cost_per_1k` 默认配置为 `0`（未在代码中硬编码官方价格），Token 会真实统计但成本金额为 0；请按官方计费标准在「模型管理」中填写后，成本统计与项目费用上限即按真实单价生效。
 4. **运营数据来源**：阅读/留存/收益等指标必须由用户从作者后台导出 CSV 后导入，系统不自动抓取平台后台数据，未导入指标显示“未知”。
 5. **前端构建**：`frontend/dist` 已在本地构建用于后端静态托管；源码在 `frontend/`，可按需重新 `npm run build`。
-6. **真实模型端到端验证现状**：小米 MiMo 真实模型已完成能力探测、自动策划（`APPROVED`）、第 1 章草稿（3826 字 v1）与质量/原创性/合规三路审查（质量 78.7 分未通过→正确进入返工）。但在真实模型返工（`chapter_revise`）阶段，Flash/Pro 在 `max_tokens=6000/8192` 下均返回空内容（`finish_reason=length`），第 1 章未能完成到归档/发布准备；验证项目 `proj_28377dcbe72e41ddb021350c89a24e20` 的第 1 章任务已暂停并保留 `revising` 检查点（`paused=true`）。返工、记忆、归档、发布保护、导出等完整流程目前由自动化测试在独立测试库 + 本地 mock 模型上验证通过。此后正文/返工已改为纯文本输出 + 截断续写以解决该问题，但**尚未重新做真实模型联调验证**，不得视为已在真实模型上跑通。详见 `docs/06-真实模型端到端验证报告.md`。
+6. **真实模型端到端验证现状**：早期验证（`docs/06`）第 1 章返工阶段因 MiMo 长输出空内容截断未到归档；此后正文/返工改纯文本+截断续写，本机真实模型后续已完成第 1 章审查通过（90.5 分）、归档 v12、记忆 v2 并进入 `PUBLISH_PENDING`（见 `docs/07` 本机记录）。四路全面审计修复（`test_audit_fixes.py`）仅在独立测试库 + 本地 mock 上验证，**未做真实模型联调**，不得视为已在真实模型上跑通。
+
 7. **单机部署**：当前面向 Windows 本机单实例部署，未提供 Docker/Kubernetes 编排与多机分布式 worker；MongoDB 使用本机已安装的 Windows 服务。
 
 ---
@@ -198,4 +201,5 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 - `docs/04-八阶段交付与验收测试报告.md`
 - `docs/05-部署运维手册.md`
 - `docs/06-真实模型端到端验证报告.md`
+- `docs/07-遗留问题与交接说明.md`
 - `docs/evidence/real_model_e2e.json`（真实模型端到端验证原始证据，不含密钥）

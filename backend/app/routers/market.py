@@ -10,11 +10,11 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..agents import market_report_agent
 from ..db import Database, DuplicateKeyError
-from ..netguard import sanitize_url_for_log, validate_public_url
+from ..netguard import normalize_url_path, sanitize_url_for_log, validate_public_url
 from ..deps import get_db, ok
 from ..utils import (new_id, now, page_args, paged, parse_csv_text, parse_dt, serialize, to_csv_text)
 
@@ -39,7 +39,7 @@ class ImportIn(BaseModel):
     source_name: str = "手工CSV导入"
     source_id: str | None = None
     category: str = "榜单"
-    credibility: float = 0.7
+    credibility: float = Field(default=0.7, ge=0, le=1, allow_inf_nan=False)
     collected_at: str | None = None
 
 
@@ -47,12 +47,12 @@ class CollectIn(BaseModel):
     url: str
     source_name: str = "公开页面"
     genre: str = ""
-    credibility: float = 0.5
+    credibility: float = Field(default=0.5, ge=0, le=1, allow_inf_nan=False)
 
 
 class ReportIn(BaseModel):
-    days: int = 90
-    limit: int = 80
+    days: int = Field(default=90, ge=1, le=3650)
+    limit: int = Field(default=80, ge=1, le=200)
     title: str = ""
 
 
@@ -102,7 +102,7 @@ async def list_entries(page: int = 1, page_size: int = 20, genre: str = "", sour
     if source:
         q["source_name"] = source
     if search:
-        q["$or"] = [{"title": {"$regex": search, "$options": "i"}}, {"author": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"title": {"$regex": re.escape(search), "$options": "i"}}, {"author": {"$regex": re.escape(search), "$options": "i"}}]
     total = await db.col("market_entries").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = [serialize(d) async for d in db.col("market_entries").find(q).sort("collected_at", -1).skip(skip).limit(limit)]
@@ -115,7 +115,10 @@ async def list_entries(page: int = 1, page_size: int = 20, genre: str = "", sour
 
 @router.post("/entries/import")
 async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
-    rows = parse_csv_text(payload.csv_text)
+    try:
+        rows = parse_csv_text(payload.csv_text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not rows:
         raise HTTPException(status_code=400, detail="CSV 为空或没有有效数据行")
     if len(rows) > 5000:
@@ -149,6 +152,8 @@ async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
         try:
             cred = float(r.get("credibility") or payload.credibility)
         except ValueError:
+            cred = payload.credibility
+        if cred != cred or cred in (float("inf"), float("-inf")):
             cred = payload.credibility
         cred = max(0.0, min(1.0, cred))
         collected = parse_dt((r.get("collected_at") or "").strip()) or collected_default
@@ -200,7 +205,8 @@ MAX_COLLECT_BYTES = 2 * 1024 * 1024
 MAX_ROBOTS_BYTES = 512 * 1024
 
 
-async def _safe_fetch(url: str, *, max_bytes: int, timeout: float = 20) -> tuple[int, str, str]:
+async def _safe_fetch(url: str, *, max_bytes: int, timeout: float = 20,
+                      pre_hop_check=None) -> tuple[int, str, str]:
     """SSRF 安全抓取：逐跳校验重定向目标、流式读取并限制响应大小。
 
     返回 (status_code, text, final_url)。违规/超限抛 ValueError。
@@ -212,6 +218,8 @@ async def _safe_fetch(url: str, *, max_bytes: int, timeout: float = 20) -> tuple
       async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
          for _hop in range(6):
              await validate_public_url(current)
+             if pre_hop_check is not None:
+                 await pre_hop_check(current)  # 每跳（含重定向目标）先查 robots
              async with client.stream("GET", current, headers={"User-Agent": USER_AGENT}) as r:
                  if r.status_code in (301, 302, 303, 307, 308):
                      location = r.headers.get("location")
@@ -250,40 +258,45 @@ async def collect_public_page(payload: CollectIn, db: Database = Depends(get_db)
     except ValueError as e:
         await db.log("market_collect", f"拒绝采集 {sanitize_url_for_log(payload.url)}：{e}", level="WARNING")
         raise HTTPException(status_code=403, detail=f"无法合规采集：{e}。请使用手工 CSV 导入。")
-    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-    allowed = True
-    robots_note = ""
+    # robots 逐跳检查：初始 URL 与每个重定向目标在抓取前先查其 origin 的
+    # robots.txt（点段规范化后 can_fetch，防 /a/../private 绕过）
+    robots_cache: dict[str, RobotFileParser | None] = {}
+    robots_note = "robots.txt 允许"
+
+    async def _robots_check(url: str) -> None:
+        origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+        if origin not in robots_cache:
+            status, robots_text, _ = await _safe_fetch(
+                f"{origin}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, timeout=15)
+            if status != 200:
+                robots_cache[origin] = None
+            else:
+                rp = RobotFileParser()
+                rp.parse(robots_text.splitlines())
+                robots_cache[origin] = rp
+        rp = robots_cache[origin]
+        if rp is None:
+            raise ValueError("robots.txt 不可用，保守起见不采集")
+        if not rp.can_fetch(USER_AGENT, normalize_url_path(url)):
+            raise ValueError("robots.txt 禁止采集该路径")
+
     try:
-        status, robots_text, _ = await _safe_fetch(robots_url, max_bytes=MAX_ROBOTS_BYTES, timeout=15)
-        if status == 200:
-            rp = RobotFileParser()
-            rp.parse(robots_text.splitlines())
-            allowed = rp.can_fetch(USER_AGENT, payload.url)
-            robots_note = "robots.txt 允许" if allowed else "robots.txt 禁止采集该路径"
-        else:
-            robots_note = f"robots.txt 不可用（HTTP {status}），保守起见不采集"
-            allowed = False
-    except Exception as e:  # noqa: BLE001
-        robots_note = f"robots.txt 检查失败：{str(e)[:80]}"
-        allowed = False
-    if not allowed:
-        await db.log("market_collect", f"拒绝采集 {sanitize_url_for_log(payload.url)}：{robots_note}", level="WARNING")
-        raise HTTPException(status_code=403, detail=f"无法合规采集：{robots_note}。请使用手工 CSV 导入。")
-    try:
-        status, html, _final = await _safe_fetch(payload.url, max_bytes=MAX_COLLECT_BYTES, timeout=20)
-        if status >= 400:
-            raise ValueError(f"HTTP {status}")
-        if _final != payload.url:
-            # 重定向到新地址：对最终 URL 再查 robots，不合规则丢弃内容
-            fp = urlparse(_final)
-            rstatus, rtext, _ = await _safe_fetch(
-                f"{fp.scheme}://{fp.netloc}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, timeout=15)
-            if rstatus != 200:
-                raise ValueError("重定向目标 robots.txt 不可用，保守不采集")
-            rp2 = RobotFileParser()
-            rp2.parse(rtext.splitlines())
-            if not rp2.can_fetch(USER_AGENT, _final):
-                raise ValueError("重定向目标 robots.txt 禁止采集该路径")
+        status, html, _final = await _safe_fetch(
+            payload.url, max_bytes=MAX_COLLECT_BYTES, timeout=20,
+            pre_hop_check=_robots_check)
+        if status != 200:
+            raise ValueError(f"HTTP {status}（非 200 响应不采集）")
+        if not html.strip():
+            raise ValueError("页面正文为空，不采集")
+    except ValueError as e:
+        msg = str(e)
+        if "robots" in msg:
+            await db.log("market_collect",
+                         f"拒绝采集 {sanitize_url_for_log(payload.url)}：{msg}",
+                         level="WARNING")
+            raise HTTPException(status_code=403,
+                                detail=f"无法合规采集：{msg}。请使用手工 CSV 导入。")
+        raise HTTPException(status_code=502, detail=f"公开页面获取失败：{msg[:120]}")
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"公开页面获取失败：{str(e)[:120]}")
     m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.S | re.I)
@@ -291,6 +304,8 @@ async def collect_public_page(payload: CollectIn, db: Database = Depends(get_db)
     text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()[:3000]
+    if not text:
+        raise HTTPException(status_code=502, detail="公开页面获取失败：页面正文为空，不采集")
     source_id = None
     src = await db.col("market_sources").find_one({"name": payload.source_name})
     if not src:

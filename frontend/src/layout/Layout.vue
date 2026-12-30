@@ -123,7 +123,7 @@ const healthCls = computed(() => (health.value?.status === 'ok' ? 'ok' : 'bad'))
 
 async function loadHealth() {
   try {
-    health.value = await get('/api/health')
+    health.value = await get('/api/health', undefined, { silent: true })
   } catch (e) {
     health.value = null
   }

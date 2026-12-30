@@ -12,7 +12,7 @@ from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
 
 from . import config
-from .security import redact
+from .security import redact, redact_value
 from .utils import new_id, now, status_cn
 
 logger = logging.getLogger("novelfactory.db")
@@ -133,6 +133,8 @@ class Database:
         await idx("story_memories", [("project_id", ASCENDING), ("chapter_number", ASCENDING), ("version", ASCENDING)],
                   unique=True, name="uq_memory_project_chapter_version")
         await idx("foreshadows", [("project_id", ASCENDING), ("status", ASCENDING)], name="ix_foreshadow_status")
+        await idx("foreshadows", [("project_id", ASCENDING), ("title", ASCENDING)],
+                  unique=True, name="uq_foreshadow_project_title")
         await idx("story_events", [("project_id", ASCENDING), ("chapter_number", ASCENDING)], name="ix_event_project_chapter")
         # 任务领取索引
         await idx("agent_tasks", [("status", ASCENDING), ("paused", ASCENDING), ("priority", DESCENDING),
@@ -155,6 +157,10 @@ class Database:
                   name="uq_pub_record_job_chapter")
         await idx("publishing_records", [("project_id", ASCENDING), ("status", ASCENDING)], name="ix_pub_record_project")
         await idx("performance_metrics", [("project_id", ASCENDING), ("date", ASCENDING), ("metric_type", ASCENDING)], name="ix_metric_project_date")
+        await idx("performance_metrics",
+                  [("project_id", ASCENDING), ("date", ASCENDING), ("metric_type", ASCENDING),
+                   ("source", ASCENDING), ("extra.chapter_number", ASCENDING)],
+                  unique=True, name="uq_metric_natural_key")
         await idx("model_configs", [("name", ASCENDING)], unique=True, name="uq_model_name")
         await idx("model_usage", [("call_id", ASCENDING)], unique=True, name="uq_usage_call")
         await idx("model_usage", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_usage_project_time")
@@ -218,7 +224,7 @@ class Database:
 
     async def log(self, category: str, message: str, level: str = "INFO",
                   project_id: str | None = None, **meta) -> None:
-        safe_meta = {k: (redact(v) if isinstance(v, str) else v) for k, v in (meta or {}).items()}
+        safe_meta = redact_value(dict(meta or {}))
         try:
             await self.db["system_logs"].insert_one({
                 "_id": new_id("log_"), "category": category, "level": level,
@@ -231,7 +237,8 @@ class Database:
     async def transition_task(self, task: dict | None, to_status: str, reason: str = "",
                               task_id: str | None = None, project_id: str | None = None,
                               extra_set: dict | None = None,
-                              expect: dict | None = None) -> bool:
+                              expect: dict | None = None,
+                              inc: dict | None = None) -> bool:
         """记录任务状态机变更：更新 agent_tasks 并写入 task_logs / system_logs。
 
         expect 非空时做 CAS：仅当任务仍满足 expect 条件才流转（如租约回收时
@@ -247,7 +254,10 @@ class Database:
             update.update(extra_set)
         if tid:
             query = {"_id": tid, **(expect or {})}
-            res = await self.db["agent_tasks"].update_one(query, {"$set": update})
+            doc: dict = {"$set": update}
+            if inc:
+                doc["$inc"] = inc
+            res = await self.db["agent_tasks"].update_one(query, doc)
             if expect and res.matched_count == 0:
                 return False
         await self.db["task_logs"].insert_one({

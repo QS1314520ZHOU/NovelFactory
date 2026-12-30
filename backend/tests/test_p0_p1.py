@@ -306,6 +306,9 @@ def test_word_count_max_and_prefilter_downgrade():
     hits = compliance_prefilter("暗格里有一本写着制毒步骤的旧册子。")
     assert hits and all(h["severity"] == "minor" for h in hits)
     ctx = {"characters": [], "facts": ["第9天：旧井之约"]}
-    issues = detect_contradictions("回忆起第1天刚到镇上的情形，他叹了口气。", ctx)
+    # 非倒叙语境写更早天数才报 minor；回忆/倒叙不误报（审计修复）
+    issues = detect_contradictions("第1天清晨，他刚到镇上。", ctx)
     timeline = [i for i in issues if i["type"] == "时间线矛盾"]
     assert timeline and all(i["severity"] == "minor" for i in timeline)
+    flash = detect_contradictions("回忆起第1天刚到镇上的情形，他叹了口气。", ctx)
+    assert not [i for i in flash if i["type"] == "时间线矛盾"]

@@ -43,6 +43,10 @@ def _resolve_ips(host: str) -> list[ipaddress._BaseAddress]:
 
 
 def _check_url_shape(parsed, url: str) -> None:
+    try:
+        _ = parsed.port  # 非法端口（:99999/:abc）在此抛 ValueError，统一转业务错误
+    except ValueError:
+        raise ValueError("URL 端口非法") from None
     if parsed.username or parsed.password:
         raise ValueError("URL 不得内嵌用户名/密码凭据")
     if parsed.fragment:
@@ -61,10 +65,31 @@ def _is_translated_ip(ip) -> bool:
 
 def sanitize_url_for_log(url: str) -> str:
     """日志/落库用：只保留 scheme+host+path，去掉凭据与 query。"""
+    try:
+        p = urlparse(url or "")
+        host = p.hostname or ""
+        try:
+            port_val = p.port
+        except ValueError:
+            port_val = None  # 非法端口不抛错、直接省略
+        port = f":{port_val}" if port_val else ""
+        return f"{p.scheme}://{host}{port}{p.path}"
+    except Exception:
+        return "(invalid-url)"
+
+
+def normalize_url_path(url: str) -> str:
+    """规范化 URL 路径点段（/a/../private → /private），防 robots 规则绕过。"""
+    import posixpath
     p = urlparse(url or "")
-    host = p.hostname or ""
-    port = f":{p.port}" if p.port else ""
-    return f"{p.scheme}://{host}{port}{p.path}"
+    path = p.path or "/"
+    trailing = path.endswith("/")
+    norm = posixpath.normpath(path)
+    if not norm.startswith("/"):
+        norm = "/" + norm
+    if trailing and not norm.endswith("/"):
+        norm += "/"
+    return p._replace(path=norm).geturl()
 
 
 def is_loopback_host(host: str) -> bool:

@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pymongo.errors import DuplicateKeyError
 
 from . import config
 from .db import Database, backup_database
@@ -66,6 +67,38 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Novel Factory API", version="1.0.0", description="AI 小说创作工厂后端接口", lifespan=lifespan)
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
+
+@app.middleware("http")
+async def limit_request_body(request: Request, call_next):
+    """请求体大小上限（CSV 导入/正文足够用），超限直接 413，不进业务层。"""
+    if request.method in ("POST", "PUT", "PATCH"):
+        length = request.headers.get("content-length")
+        too_big = False
+        if length is not None:
+            try:
+                too_big = int(length) > MAX_REQUEST_BODY_BYTES
+            except ValueError:
+                too_big = False
+        else:
+            body = await request.body()  # Starlette 缓存后下游仍可读
+            too_big = len(body) > MAX_REQUEST_BODY_BYTES
+        if too_big:
+            return JSONResponse(status_code=413, content={
+                "success": False, "error": {"code": 413,
+                "message": "请求体过大（上限 16MB）"}})
+    return await call_next(request)
+
+
+@app.exception_handler(DuplicateKeyError)
+async def duplicate_key_handler(request: Request, exc: DuplicateKeyError):
+    """唯一约束冲突统一 409，不漏成 500。"""
+    return JSONResponse(status_code=409, content={
+        "success": False,
+        "error": {"code": 409, "message": "数据已存在（唯一约束冲突），请刷新后重试"}})
+
+
 app.add_middleware(
     CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],

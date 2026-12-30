@@ -1,14 +1,17 @@
 """小说项目：独立管理、策划、章节生产入口、项目概况。"""
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from .. import config
 from ..context import build_chapter_context
 from ..db import Database
 from ..deps import get_db, ok
 from ..production import enqueue_task
-from ..utils import new_id, now, page_args, paged, serialize
+from ..utils import cost_match, new_id, now, page_args, paged, serialize
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -23,7 +26,7 @@ class ProjectCreate(BaseModel):
     style_guide: str = ""
     total_outline: str = ""
     target_chapters: int = 200
-    cost_limit: float = 0.0
+    cost_limit: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     model_overrides: dict = {}
     # 自动续写：默认关；开启时本轮最多自动排 auto_continue_max_chapters 章（1-1000）
     auto_continue: bool = False
@@ -41,7 +44,7 @@ class ProjectUpdate(BaseModel):
     core_conflict: str | None = None
     opening_hook: str | None = None
     target_chapters: int | None = None
-    cost_limit: float | None = None
+    cost_limit: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     model_overrides: dict | None = None
     status: str | None = None
     auto_continue: bool | None = None
@@ -49,9 +52,28 @@ class ProjectUpdate(BaseModel):
 
 
 class ProduceRequest(BaseModel):
-    chapter_number: int | None = None
+    chapter_number: int | None = Field(default=None, ge=1)
     count: int = 1
     priority: int = 5
+
+
+async def _validate_model_overrides(db: Database, overrides) -> dict:
+    if overrides is None:
+        return {}
+    if not isinstance(overrides, dict):
+        raise HTTPException(status_code=400, detail="项目模型覆盖必须是对象")
+    clean = {}
+    for k, v in overrides.items():
+        if k not in config.MODEL_TASK_TYPES:
+            raise HTTPException(status_code=400, detail=f"未知任务类型：{k}")
+        if v in (None, ""):
+            continue
+        if not isinstance(v, str):
+            raise HTTPException(status_code=400, detail=f"模型覆盖 {k} 必须是模型 ID 字符串")
+        if not await db.col("model_configs").find_one({"_id": v}):
+            raise HTTPException(status_code=400, detail=f"模型不存在：{v}")
+        clean[k] = v
+    return clean
 
 
 @router.get("")
@@ -59,7 +81,7 @@ async def list_projects(page: int = 1, page_size: int = 12, search: str = "", st
                         db: Database = Depends(get_db)):
     q: dict = {}
     if search:
-        q["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"description": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"name": {"$regex": re.escape(search), "$options": "i"}}, {"description": {"$regex": re.escape(search), "$options": "i"}}]
     if status:
         q["status"] = status
     if genre:
@@ -72,7 +94,7 @@ async def list_projects(page: int = 1, page_size: int = 12, search: str = "", st
         archived = await db.col("chapters").count_documents({"project_id": p["_id"], "status": {"$in": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"]}})
         active_tasks = await db.col("agent_tasks").count_documents({"project_id": p["_id"], "status": {"$in": ACTIVE_TASK_STATES}})
         cost_agg = await db.col("model_usage").aggregate([
-            {"$match": {"project_id": p["_id"], "success": True}}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+            {"$match": cost_match({"project_id": p["_id"]})}, {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
         item = serialize(p)
         item["stats"] = {"chapters": ch_count, "archived_chapters": archived, "active_tasks": active_tasks,
                          "cost": round(cost_agg[0]["cost"], 6) if cost_agg else 0.0}
@@ -84,7 +106,9 @@ async def list_projects(page: int = 1, page_size: int = 12, search: str = "", st
 async def create_project(payload: ProjectCreate, db: Database = Depends(get_db)):
     if await db.col("projects").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="已存在同名小说项目")
-    doc = {"_id": new_id("proj_"), **payload.model_dump(), "status": "draft",
+    data = payload.model_dump()
+    data["model_overrides"] = await _validate_model_overrides(db, data.get("model_overrides"))
+    doc = {"_id": new_id("proj_"), **data, "status": "draft",
            "auto_continue_count": 0, "auto_continue_stop_reason": None,
            "created_at": now(), "updated_at": now()}
     await db.col("projects").insert_one(doc)
@@ -106,6 +130,9 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
     if not p:
         raise HTTPException(status_code=404, detail="项目不存在")
     updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "model_overrides" in updates:
+        updates["model_overrides"] = await _validate_model_overrides(
+            db, updates["model_overrides"])
     # 自动续写开关语义：关->开重置本轮计数与停止原因；开->关记录手动关闭
     if updates.get("auto_continue") is True and not p.get("auto_continue"):
         updates["auto_continue_count"] = 0
@@ -156,14 +183,17 @@ async def project_overview(project_id: str, db: Database = Depends(get_db)):
                                                        {"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
         task_status[row["_id"]] = row["n"]
     cost_agg = await db.col("model_usage").aggregate([
-        {"$match": {"project_id": project_id, "success": True}},
+        {"$match": cost_match({"project_id": project_id})},
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"}, "calls": {"$sum": 1}}}]).to_list(1)
     recent_chapters = [serialize(c) async for c in db.col("chapters").find(
         {"project_id": project_id}, {"content": 0}).sort("chapter_number", -1).limit(5)]
     recent_tasks = [serialize(t) async for t in db.col("agent_tasks").find(
         {"project_id": project_id}, {"checkpoint": 0}).sort("created_at", -1).limit(6)]
+    # 质量均分口径：只计 LLM 审查（排除 deterministic_only 的 0 分记录），
+    # 分母与 review_count 一致
     quality = await db.col("reviews").aggregate([
-        {"$match": {"project_id": project_id}},
+        {"$match": {"project_id": project_id, "source": "llm+deterministic",
+                    "total": {"$gt": 0}}},
         {"$group": {"_id": None, "avg": {"$avg": "$total"}, "count": {"$sum": 1}}}]).to_list(1)
     return ok({
         "project": serialize(p),

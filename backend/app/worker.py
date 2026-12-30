@@ -12,7 +12,7 @@ from . import agents, production
 from .db import Database
 from .publishing import prepare_publish_job
 from .security import redact
-from .utils import new_id, now
+from .utils import cost_match, new_id, now
 
 logger = logging.getLogger("novelfactory.worker")
 ACTIVE_STATES = ["RUNNING", "REVIEWING", "REVISING"]
@@ -55,12 +55,12 @@ class Worker:
             expect = {"status": t.get("status"), "lease_expires_at": t.get("lease_expires_at")}
             if t.get("cancel_requested"):
                 await self.db.transition_task(t, "FAILED", "用户取消任务（租约回收时确认）", extra_set={
-                    "locked_by": None, "lease_expires_at": None, "error": "用户取消任务",
+                    "locked_by": None, "execution_token": None, "lease_expires_at": None, "error": "用户取消任务",
                     "finished_at": now()}, expect=expect)
                 continue
             if int(t.get("attempts", 0)) >= int(t.get("max_attempts", 3)):
                 ok = await self.db.transition_task(t, "FAILED", "任务租约超时且已达到最大尝试次数", extra_set={
-                    "locked_by": None, "lease_expires_at": None, "error": "执行中断且超过最大尝试次数",
+                    "locked_by": None, "execution_token": None, "lease_expires_at": None, "error": "执行中断且超过最大尝试次数",
                     "finished_at": now()}, expect=expect)
                 if not ok:
                     continue
@@ -74,7 +74,7 @@ class Worker:
                         f"第{(t.get('payload') or {}).get('chapter_number')}章执行中断且超过最大尝试次数，自动续写停止，需人工处理")
             else:
                 ok = await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
-                    "locked_by": None, "lease_expires_at": None,
+                    "locked_by": None, "execution_token": None, "lease_expires_at": None,
                     "resume_count": int(t.get("resume_count", 0)) + 1}, expect=expect)
                 if ok:
                     recovered += 1
@@ -109,10 +109,12 @@ class Worker:
             pid = cand.get("project_id")
             if pid is not None and per_project.get(pid, 0) >= project_limit:
                 continue
+            token = new_id("exec_")
             updated = await self.db.col("agent_tasks").find_one_and_update(
                 {"_id": cand["_id"], "status": "PENDING", "paused": False,
                  "cancel_requested": False},
                 {"$set": {"status": "RUNNING", "locked_by": self.worker_id,
+                          "execution_token": token,
                           "lease_expires_at": now() + timedelta(seconds=lease),
                           "started_at": cand.get("started_at") or now(), "updated_at": now()},
                  "$inc": {"attempts": 1}},
@@ -124,8 +126,10 @@ class Worker:
                 proj_n = sum(1 for t in recount if t.get("project_id") == pid) if pid else 0
                 if len(recount) > global_limit or (pid and proj_n > project_limit):
                     await self.db.col("agent_tasks").update_one(
-                        {"_id": updated["_id"], "locked_by": self.worker_id, "status": "RUNNING"},
+                        {"_id": updated["_id"], "locked_by": self.worker_id,
+                         "execution_token": token, "status": "RUNNING"},
                         {"$set": {"status": "PENDING", "locked_by": None,
+                                  "execution_token": None,
                                   "lease_expires_at": None, "updated_at": now()},
                          "$inc": {"attempts": -1}})
                     return None
@@ -141,59 +145,114 @@ class Worker:
                 return updated
         return None
 
-    async def _heartbeat(self, task_id: str) -> None:
+    async def _heartbeat(self, task_id: str, token: str | None = None) -> None:
         while True:
-            settings = await self.db.get_settings()
-            lease = int(settings.get("task_lease_seconds", 300))
-            await asyncio.sleep(max(1, lease / 3))
-            res = await self.db.col("agent_tasks").update_one(
-                {"_id": task_id, "locked_by": self.worker_id}, {"$set": {
-                    "lease_expires_at": now() + timedelta(seconds=lease), "last_heartbeat": now()}})
-            if res.matched_count == 0:
-                return  # 锁已被回收/转移，不再续租
+            try:
+                settings = await self.db.get_settings()
+                lease = int(settings.get("task_lease_seconds", 300))
+                await asyncio.sleep(max(1, lease / 3))
+                query = {"_id": task_id, "locked_by": self.worker_id}
+                if token:
+                    query["execution_token"] = token
+                res = await self.db.col("agent_tasks").update_one(
+                    query, {"$set": {
+                        "lease_expires_at": now() + timedelta(seconds=lease),
+                        "last_heartbeat": now()}})
+                if res.matched_count == 0:
+                    return  # 锁已被回收/转移，不再续租
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 瞬时 DB/设置错误不杀心跳，退避后继续续租
+                logger.exception("heartbeat error for task %s; retrying", task_id)
+                await asyncio.sleep(2)
 
     async def execute(self, task: dict) -> dict:
-        """执行单个任务，强制 task_timeout_seconds（超时 FAILED 并释放锁）。"""
+        """执行单个任务，强制 task_timeout_seconds（中途重读设置，改小/改大
+        对正在执行的任务在数秒内生效）。超时 FAILED 并释放锁。"""
+        import time as _time
+        inner = asyncio.create_task(self._execute_inner(task))
+        started = _time.monotonic()
         try:
-            settings = await self.db.get_settings()
-        except Exception:
-            settings = {}
-        timeout = int(settings.get("task_timeout_seconds") or 0)
-        if timeout > 0:
-            self._timing_out.add(task["_id"])
+            while True:
+                done, _pending = await asyncio.wait({inner}, timeout=5)
+                if inner in done:
+                    return inner.result()
+                try:
+                    settings = await self.db.get_settings()
+                except Exception:
+                    settings = {}
+                timeout = int(settings.get("task_timeout_seconds") or 0)
+                if timeout > 0 and _time.monotonic() - started > timeout:
+                    break
+        except asyncio.CancelledError:
+            inner.cancel()
+            # 等内层完成停机收尾（任务回 PENDING）再向上抛，避免 stop() 返回后
+            # 任务仍停在 RUNNING；shield 防二次取消打断收尾
             try:
-                return await asyncio.wait_for(self._execute_inner(task), timeout=timeout)
-            except asyncio.TimeoutError:
-                task_id = task["_id"]
-                fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
-                if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id):
-                    await self.db.transition_task(
-                        fresh, "FAILED", f"任务执行超时（>{timeout}s，task_timeout_seconds）",
-                        extra_set={"error": f"任务执行超时（>{timeout}s）", "finished_at": now(),
-                                   "locked_by": None, "lease_expires_at": None},
-                        expect={"locked_by": fresh.get("locked_by")})
-                if task.get("task_type") == "write_chapter":
-                    await self.db.col("chapters").update_one(
-                        {"project_id": task.get("project_id"),
-                         "chapter_number": (task.get("payload") or {}).get("chapter_number"),
-                         "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
-                        {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
-                    await production.stop_auto_continue(
-                        self.db, task.get("project_id"),
-                        f"第{(task.get('payload') or {}).get('chapter_number')}章任务执行超时，自动续写停止，需人工处理")
-                await self.db.col("agent_tasks").update_one(
-                    {"_id": task_id, "locked_by": self.worker_id},
-                    {"$set": {"locked_by": None, "lease_expires_at": None, "updated_at": now()}})
-                return {"failed": True, "error": f"任务执行超时（>{timeout}s）"}
-            finally:
-                self._timing_out.discard(task["_id"])
-        return await self._execute_inner(task)
+                await asyncio.shield(inner)
+            except (asyncio.CancelledError, Exception):
+                pass
+            raise
+        # 超时：取消内层并收尾（副作用与 transition 成功绑定）
+        self._timing_out.add(task["_id"])
+        inner.cancel()
+        try:
+            await inner
+        except (asyncio.CancelledError, Exception):
+            pass
+        finally:
+            self._timing_out.discard(task["_id"])
+        task_id = task["_id"]
+        token = task.get("execution_token")
+        fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+        transitioned = False
+        if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id) \
+                and (not token or fresh.get("execution_token") == token):
+            expect = {"locked_by": fresh.get("locked_by")}
+            if token:
+                expect["execution_token"] = token
+            transitioned = await self.db.transition_task(
+                fresh, "FAILED", f"任务执行超时（>{timeout}s，task_timeout_seconds）",
+                extra_set={"error": f"任务执行超时（>{timeout}s）", "finished_at": now(),
+                           "locked_by": None, "execution_token": None,
+                           "lease_expires_at": None},
+                expect=expect)
+        if transitioned and task.get("task_type") == "write_chapter":
+            await self._fail_chapter_side_effects(
+                task, f"第{(task.get('payload') or {}).get('chapter_number')}章任务执行超时，自动续写停止，需人工处理")
+        await self.db.col("agent_tasks").update_one(
+            {"_id": task_id, "locked_by": self.worker_id,
+             **({"execution_token": token} if token else {})},
+            {"$set": {"locked_by": None, "execution_token": None,
+                      "lease_expires_at": None, "updated_at": now()}})
+        return {"failed": True, "error": f"任务执行超时（>{timeout}s）"}
+
+    async def _fail_chapter_side_effects(self, task: dict, stop_reason: str) -> None:
+        """章节 FAILED + 停自动续写。仅在任务 transition 成功后调用；
+        章节已归档/待发布/已发布时不降级、不停续写。"""
+        chapter = await self.db.col("chapters").find_one(
+            {"project_id": task.get("project_id"),
+             "chapter_number": (task.get("payload") or {}).get("chapter_number")},
+            {"status": 1})
+        if chapter and chapter.get("status") in ("ARCHIVED", "PUBLISH_PENDING", "PUBLISHED"):
+            return
+        await self.db.col("chapters").update_one(
+            {"project_id": task.get("project_id"),
+             "chapter_number": (task.get("payload") or {}).get("chapter_number"),
+             "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
+            {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
+        await production.stop_auto_continue(self.db, task.get("project_id"), stop_reason)
 
     async def _execute_inner(self, task: dict) -> dict:
         task_id = task["_id"]
         task_type = task["task_type"]
         project_id = task.get("project_id")
-        hb = asyncio.create_task(self._heartbeat(task_id))
+        token = task.get("execution_token")
+        expect = {"locked_by": self.worker_id}
+        if token:
+            expect["execution_token"] = token
+        hb = asyncio.create_task(self._heartbeat(task_id, token))
         try:
             if task_type == "write_chapter":
                 await self.db.col("chapters").update_one(
@@ -205,35 +264,43 @@ class Worker:
                 try:
                     result = await agents.plan_novel(self.db, project_id, task_id=task_id,
                                                      plan_chapters=(task.get("payload") or {}).get("plan_chapters"))
-                    await self._check_pause_cancel(task_id)
+                    await self._check_pause_cancel(task_id, token)
                     await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result,
-                                                      locked_by=self.worker_id)
+                                                      locked_by=self.worker_id, execution_token=token)
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
-                    await self.db.transition_task(fresh, "APPROVED", "小说策划完成（总编/世界观/人物/剧情/章节计划）")
+                    await self.db.transition_task(fresh, "APPROVED", "小说策划完成（总编/世界观/人物/剧情/章节计划）",
+                                                  expect=expect)
                 except (production.TaskPaused, production.TaskCancelled, production.LeaseLost):
                     raise
                 except Exception as e:  # noqa: BLE001
                     # 策划不是合规隔离对象，失败回滚为可重试
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
                     await self.db.transition_task(fresh, "FAILED", f"策划失败：{redact(str(e))[:200]}",
-                                                  extra_set={"error": redact(str(e))[:500]})
+                                                  extra_set={"error": redact(str(e))[:500],
+                                                             "locked_by": None, "execution_token": None,
+                                                             "lease_expires_at": None},
+                                                  expect=expect)
                     result = {"failed": True}
             elif task_type == "publish_prepare":
                 payload = task.get("payload") or {}
                 try:
                     job = await prepare_publish_job(self.db, project_id, payload.get("chapter_ids"), task_id=task_id)
-                    await self._check_pause_cancel(task_id)
+                    await self._check_pause_cancel(task_id, token)
                     result = {"job_id": job["_id"], "status": job["status"]}
                     await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result,
-                                                      locked_by=self.worker_id)
+                                                      locked_by=self.worker_id, execution_token=token)
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
-                    await self.db.transition_task(fresh, "PUBLISH_PENDING", "发布包已生成，等待人工发布")
+                    await self.db.transition_task(fresh, "PUBLISH_PENDING", "发布包已生成，等待人工发布",
+                                                  expect=expect)
                 except (production.TaskPaused, production.TaskCancelled, production.LeaseLost):
                     raise
                 except Exception as e:  # noqa: BLE001
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
                     await self.db.transition_task(fresh, "FAILED", f"发布准备失败：{redact(str(e))[:200]}",
-                                                  extra_set={"error": redact(str(e))[:500]})
+                                                  extra_set={"error": redact(str(e))[:500],
+                                                             "locked_by": None, "execution_token": None,
+                                                             "lease_expires_at": None},
+                                                  expect=expect)
                     result = {"failed": True}
             else:
                 raise ValueError("未知任务类型")
@@ -242,17 +309,23 @@ class Worker:
         except production.TaskPaused:
             fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
             if fresh and is_executing(fresh):
-                await self.db.transition_task(fresh, "PENDING", "用户暂停，已保留断点",
-                                              extra_set={"locked_by": None, "lease_expires_at": None},
-                                              expect={"locked_by": self.worker_id})
+                await self.db.transition_task(
+                    fresh, "PENDING", "用户暂停，已保留断点",
+                    extra_set={"locked_by": None, "execution_token": None,
+                               "lease_expires_at": None},
+                    expect=expect, inc={"attempts": -1})
             return {"paused": True}
         except production.TaskCancelled:
             fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
             if fresh and is_executing(fresh):
-                await self.db.transition_task(fresh, "FAILED", "用户取消任务",
-                                              extra_set={"error": "用户取消任务", "finished_at": now(),
-                                                         "locked_by": None, "lease_expires_at": None},
-                                              expect={"locked_by": self.worker_id})
+                ok = await self.db.transition_task(
+                    fresh, "FAILED", "用户取消任务",
+                    extra_set={"error": "用户取消任务", "finished_at": now(),
+                               "locked_by": None, "execution_token": None,
+                               "lease_expires_at": None},
+                    expect=expect)
+                if ok:
+                    await production.cancel_split_children(self.db, task_id)
             return {"cancelled": True}
         except production.LeaseLost:
             logger.warning("task %s lease lost, aborting stale execution", task_id)
@@ -265,8 +338,9 @@ class Worker:
                     if fresh and is_executing(fresh) and fresh.get("locked_by") == self.worker_id:
                         await self.db.transition_task(
                             fresh, "PENDING", "worker 停机，任务保留断点待恢复",
-                            extra_set={"locked_by": None, "lease_expires_at": None},
-                            expect={"locked_by": self.worker_id})
+                            extra_set={"locked_by": None, "execution_token": None,
+                                       "lease_expires_at": None},
+                            expect=expect, inc={"attempts": -1})
                 except Exception:
                     logger.exception("reset task on shutdown failed")
             raise
@@ -274,17 +348,21 @@ class Worker:
             err = redact(str(e))[:800]
             logger.exception("task %s failed", task_id)
             fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
-            if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id):
-                await self.db.transition_task(fresh, "FAILED", f"执行异常：{err[:200]}", extra_set={
-                    "error": err, "finished_at": now(), "locked_by": None,
-                    "lease_expires_at": None}, expect={"locked_by": fresh.get("locked_by")})
-            if task_type == "write_chapter":
-                await self.db.col("chapters").update_one(
-                    {"project_id": project_id, "chapter_number": (task.get("payload") or {}).get("chapter_number"),
-                     "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
-                    {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
-                await production.stop_auto_continue(
-                    self.db, project_id,
+            transitioned = False
+            if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id) \
+                    and (not token or fresh.get("execution_token") == token):
+                exp = {"locked_by": fresh.get("locked_by")}
+                if token:
+                    exp["execution_token"] = token
+                transitioned = await self.db.transition_task(
+                    fresh, "FAILED", f"执行异常：{err[:200]}", extra_set={
+                        "error": err, "finished_at": now(), "locked_by": None,
+                        "execution_token": None, "lease_expires_at": None}, expect=exp)
+            # 副作用与 transition 成功绑定；章节已待发布/已发布时通用异常
+            # 不降级章节、不停自动续写
+            if transitioned and task_type == "write_chapter":
+                await self._fail_chapter_side_effects(
+                    task,
                     f"第{(task.get('payload') or {}).get('chapter_number')}章生产失败，自动续写停止，需人工处理")
             await self.db.log("task_failed", f"任务执行失败：{err[:200]}", level="ERROR", project_id=project_id,
                               task_id=task_id, task_type=task_type)
@@ -296,16 +374,21 @@ class Worker:
                 await hb
             except (asyncio.CancelledError, Exception):
                 pass
-            # 只清自己的锁，不覆盖已转移给其他 worker 的锁
+            # 只清自己的锁（令牌匹配），不覆盖已转移给其他执行体的锁
+            clear_q = {"_id": task_id, "locked_by": self.worker_id}
+            if token:
+                clear_q["execution_token"] = token
             await self.db.col("agent_tasks").update_one(
-                {"_id": task_id, "locked_by": self.worker_id}, {"$set": {
-                    "locked_by": None, "lease_expires_at": None, "updated_at": now()}})
+                clear_q, {"$set": {"locked_by": None, "execution_token": None,
+                                   "lease_expires_at": None, "updated_at": now()}})
 
-    async def _check_pause_cancel(self, task_id: str) -> None:
+    async def _check_pause_cancel(self, task_id: str, token: str | None = None) -> None:
         fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
         if not fresh:
             return
         if fresh.get("locked_by") not in (None, self.worker_id):
+            raise production.LeaseLost("任务租约已转移")
+        if token and fresh.get("execution_token") != token:
             raise production.LeaseLost("任务租约已转移")
         if fresh.get("cancel_requested"):
             raise production.TaskCancelled("用户取消任务")
@@ -314,7 +397,7 @@ class Worker:
 
     async def _update_usage(self, task_id: str, project_id: str | None) -> None:
         agg = await self.db.col("model_usage").aggregate([
-            {"$match": {"task_id": task_id, "success": True}},
+            {"$match": cost_match({"task_id": task_id})},
             {"$group": {"_id": None, "cost": {"$sum": "$cost"}, "tokens": {"$sum": "$total_tokens"},
                         "calls": {"$sum": 1}}}]).to_list(1)
         if agg:
@@ -322,6 +405,7 @@ class Worker:
                 "cost": round(agg[0]["cost"], 6), "tokens": agg[0]["tokens"], "llm_calls": agg[0]["calls"]}})
 
     async def run_once(self) -> int:
+        await production.process_auto_continue_pending(self.db)
         await self.recover_stale()
         task = await self.claim_one()
         if not task:
@@ -351,6 +435,7 @@ class Worker:
             try:
                 self.last_tick_at = now()
                 if _time.monotonic() - last_recover > 5:
+                    await production.process_auto_continue_pending(self.db)
                     await self.recover_stale()
                     last_recover = _time.monotonic()
                 settings = await self.db.get_settings()

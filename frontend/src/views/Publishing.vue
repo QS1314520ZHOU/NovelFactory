@@ -11,7 +11,7 @@
     </PageHeader>
 
     <div class="notice-banner">
-      <b>未获得番茄小说平台正式授权：</b>系统仅生成发布包并停留在待发布（PUBLISH_PENDING），自动发布一律被拒绝，
+      <b>未获得番茄小说平台正式授权：</b>系统仅生成发布包并停留在待发布状态，自动发布一律被拒绝，
       需人工在官方作者后台发布后回填结果。任何“尝试自动发布”操作都会被后端拒绝。
     </div>
 
@@ -67,7 +67,7 @@
               style="cursor: pointer; margin-right: 6px"
               @click="toggleRecordStatus(String(s))"
             >
-              {{ s }} ({{ n }})
+              {{ labelOf(STATUS_LABELS, String(s)) }} ({{ n }})
             </el-tag>
             <el-select v-model="recordFilter.project_id" placeholder="项目（空=全部）" clearable filterable style="width: 240px" @change="reloadRecords">
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
@@ -285,10 +285,14 @@ const denyText = ref('')
 
 async function copyChapter(row: any) {
   if (!row.chapter_id) return
-  const ch: any = await get(`/api/chapters/${row.chapter_id}`)
-  const text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
-  await navigator.clipboard.writeText(text)
-  ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+  try {
+    const ch: any = await get(`/api/chapters/${row.chapter_id}`)
+    const text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+  } catch (e) {
+    ElMessage.error('复制失败：浏览器剪贴板不可用，请打开章节详情手动复制正文')
+  }
 }
 
 function stateTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
@@ -465,9 +469,9 @@ async function doMarkFailed() {
 
 async function attemptAuto(row: any) {
   try {
-    await post(`/api/publishing/records/${row._id}/attempt-auto`)
+    await post(`/api/publishing/records/${row._id}/attempt-auto`, undefined, { silent: true })
   } catch (e: any) {
-    // 后端必定返回 409；拦截器已弹出错误，这里再用对话框完整展示 detail
+    // 后端必定返回 409；请求已 silent，只用对话框完整展示 detail，不双重提示
     const detail = e?.response?.data?.detail
     denyText.value =
       typeof detail === 'string'

@@ -397,7 +397,7 @@ function startPoll() {
   timer = setInterval(async () => {
     if (!pollOn.value || !hasActiveTasks()) return
     try {
-      overview.value = await get(`/api/projects/${projectId.value}/overview`)
+      overview.value = await get(`/api/projects/${projectId.value}/overview`, undefined, { silent: true })
     } catch (e) {
       /* 忽略轮询错误，拦截器已提示 */
     }

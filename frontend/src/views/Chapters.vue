@@ -66,7 +66,7 @@
                 <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="归档路径" :span="2">{{ detail.archive_path || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item v-if="detail.auto_split" label="自动拆章" :span="2">
-                  {{ detail.auto_split.reason || detail.auto_split.status }}
+                  {{ detail.auto_split.reason || labelOf(STATUS_LABELS, detail.auto_split.status) }}
                 </el-descriptions-item>
               </el-descriptions>
               <div class="toolbar">
@@ -320,9 +320,13 @@ async function openChapter(row: any) {
 
 async function copyContent() {
   if (!detail.value?.content) return
-  const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
-  await navigator.clipboard.writeText(text)
-  ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+  try {
+    const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+  } catch (e) {
+    ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中正文复制')
+  }
 }
 
 async function doCompare() {

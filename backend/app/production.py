@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import logging
 from pathlib import Path
 
@@ -12,7 +13,8 @@ from .agents import (compliance_review_agent, memory_agent, originality_review_a
 from .context import build_chapter_context
 from .db import Database, DuplicateKeyError
 from .llm import LLMError
-from .utils import count_cjk_words, iso, new_id, normalize_paragraphs, now, shingle_hashes, task_type_cn, write_text_lf
+from .checks import normalize_risk
+from .utils import chapter_heading, count_cjk_words, iso, new_id, normalize_paragraphs, now, shingle_hashes, task_type_cn, write_text_lf
 
 logger = logging.getLogger("novelfactory.production")
 
@@ -32,6 +34,25 @@ class LeaseLost(Exception):
     """租约已转移给其他 worker，旧执行体必须中止写入（fencing）。"""
 
 
+async def cancel_split_children(db: Database, parent_task_id: str | None) -> int:
+    """取消任务时级联取消其 auto-split 待排子任务（已执行的子任务不动）。"""
+    if not parent_task_id:
+        return 0
+    children = [t async for t in db.col("agent_tasks").find({
+        "parent_task_id": parent_task_id, "status": "PENDING",
+        "idempotency_key": {"$regex": "^auto-split:"}})]
+    cancelled = 0
+    for child in children:
+        ok = await db.transition_task(
+            child, "FAILED", "父任务取消，级联取消拆章待排子任务",
+            extra_set={"error": "父任务取消", "cancel_requested": True,
+                       "locked_by": None, "execution_token": None,
+                       "lease_expires_at": None, "finished_at": now()},
+            expect={"status": "PENDING"})
+        cancelled += 1 if ok else 0
+    return cancelled
+
+
 async def enqueue_task(db: Database, project_id: str | None, task_type: str, payload: dict,
                        *, priority: int = 5, idempotency_key: str | None = None,
                        parent_task_id: str | None = None, agent: str = "orchestrator",
@@ -48,6 +69,8 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
         "priority": int(priority), "payload": payload or {}, "checkpoint": {}, "progress": 0,
         "attempts": 0, "max_attempts": 3, "rework_count": 0,
         "max_rework": int(max_rework if max_rework is not None else settings.get("max_rework_rounds", 3)),
+        "max_rework_explicit": max_rework is not None,
+        "execution_token": None,
         "paused": False, "cancel_requested": False, "locked_by": None, "lease_expires_at": None,
         "error": None, "result": None, "cost": 0.0, "tokens": 0, "idempotency_key": idempotency_key,
         "parent_task_id": parent_task_id, "agent": agent, "created_at": now(), "updated_at": now(),
@@ -86,7 +109,62 @@ async def stop_auto_continue(db: Database, project_id: str | None, reason: str) 
     return False
 
 
+async def mark_auto_continue_pending(db: Database, project_id: str,
+                                     chapter_number: int,
+                                     parent_task_id: str | None = None) -> None:
+    """章节完成时先落 pending 标记，worker 周期补触发，防 enqueue 失败静默断链。"""
+    project = await db.col("projects").find_one(
+        {"_id": project_id}, {"auto_continue": 1})
+    if not project or not project.get("auto_continue"):
+        return
+    await db.col("projects").update_one(
+        {"_id": project_id, "auto_continue": True},
+        {"$set": {"auto_continue_pending": {
+            "chapter_number": int(chapter_number),
+            "parent_task_id": parent_task_id, "marked_at": now()},
+            "updated_at": now()}})
+
+
+async def process_auto_continue_pending(db: Database) -> int:
+    """worker 周期补触发所有 pending 自动续写；单项失败留标记下轮再试。"""
+    projects = [p async for p in db.col("projects").find(
+        {"auto_continue_pending": {"$ne": None}},
+        {"auto_continue_pending": 1}).limit(20)]
+    done = 0
+    for proj in projects:
+        pending = proj.get("auto_continue_pending") or {}
+        chapter_number = pending.get("chapter_number")
+        if not chapter_number:
+            await db.col("projects").update_one(
+                {"_id": proj["_id"]}, {"$set": {"auto_continue_pending": None}})
+            continue
+        try:
+            await maybe_auto_continue(db, proj["_id"], int(chapter_number),
+                                      parent_task_id=pending.get("parent_task_id"))
+            done += 1
+        except Exception:
+            logger.exception("auto-continue pending retry failed for %s", proj["_id"])
+    return done
+
+
 async def maybe_auto_continue(db: Database, project_id: str,
+                              completed_chapter_number: int,
+                              parent_task_id: str | None = None) -> dict | None:
+    """maybe_auto_continue 入口：成功处理（排队/停止/已有任务）后清 pending 标记；
+    抛异常时保留标记供 worker 补触发。只清本章的标记，不清更新的标记。"""
+    try:
+        result = await _maybe_auto_continue_inner(
+            db, project_id, completed_chapter_number, parent_task_id)
+    except Exception:
+        raise
+    await db.col("projects").update_one(
+        {"_id": project_id,
+         "auto_continue_pending.chapter_number": int(completed_chapter_number)},
+        {"$set": {"auto_continue_pending": None, "updated_at": now()}})
+    return result
+
+
+async def _maybe_auto_continue_inner(db: Database, project_id: str,
                               completed_chapter_number: int,
                               parent_task_id: str | None = None) -> dict | None:
     """章节完成（PUBLISH_PENDING/ARCHIVED/PUBLISHED）后按项目配置排下一章。
@@ -162,30 +240,48 @@ async def maybe_auto_continue(db: Database, project_id: str,
                            "APPROVED", "ARCHIVED"]}})
     if active:
         return active
-    # 原子预留一个名额（防并发触发超上限）；排队去重/失败时退回
-    reserved = await db.col("projects").update_one(
-        {"_id": project_id, "auto_continue": True,
-         "auto_continue_count": {"$lt": max_chapters}},
-        {"$inc": {"auto_continue_count": 1}, "$set": {"updated_at": now()}})
-    if not reserved.matched_count:
-        # 并发下名额已被占满或开关已被关：按上限停止处理（开关已关则 stop 为空操作）
-        await stop_auto_continue(
-            db, project_id,
-            f"已达到本轮自动续写上限（{max_chapters} 章），自动续写停止")
-        return None
+    # 原子预留一个名额（防并发触发超上限）；预留带章号标记，崩溃后重试
+    # 同一章不重复计数（reserve 与 enqueue 之间崩溃可恢复）。
+    already_reserved = project.get("auto_continue_reserved_for") == next_number
+    if not already_reserved:
+        reserved = await db.col("projects").update_one(
+            {"_id": project_id, "auto_continue": True,
+             "auto_continue_count": {"$lt": max_chapters},
+             "auto_continue_reserved_for": {"$ne": next_number}},
+            {"$inc": {"auto_continue_count": 1},
+             "$set": {"auto_continue_reserved_for": next_number, "updated_at": now()}})
+        if not reserved.matched_count:
+            fresh = await db.col("projects").find_one(
+                {"_id": project_id}, {"auto_continue_reserved_for": 1})
+            if (fresh or {}).get("auto_continue_reserved_for") == next_number:
+                already_reserved = True
+            else:
+                await stop_auto_continue(
+                    db, project_id,
+                    f"已达到本轮自动续写上限（{max_chapters} 章），自动续写停止")
+                return None
+    async def _refund():
+        await db.col("projects").update_one(
+            {"_id": project_id, "auto_continue_reserved_for": next_number},
+            {"$inc": {"auto_continue_count": -1},
+             "$set": {"auto_continue_reserved_for": None, "updated_at": now()}})
     try:
         task, created = await enqueue_task(
             db, project_id, "write_chapter", {"chapter_number": next_number},
             priority=5, idempotency_key=f"auto-write:{next_number}",
             parent_task_id=parent_task_id)
     except Exception:
-        await db.col("projects").update_one(
-            {"_id": project_id}, {"$inc": {"auto_continue_count": -1}})
+        await _refund()
         raise
     if not created:
-        # 幂等键命中旧任务（重复触发）：退回名额，不重复排
-        await db.col("projects").update_one(
-            {"_id": project_id}, {"$inc": {"auto_continue_count": -1}})
+        # 幂等键命中旧任务：活跃/已完成退名额不重复排；失败/隔离停链留痕，
+        # 不把死任务当成功静默返回。
+        await _refund()
+        if task.get("status") in ("FAILED", "QUARANTINED"):
+            await stop_auto_continue(
+                db, project_id,
+                f"第{next_number}章自动续写任务此前已失败/隔离，自动续写停止，需人工处理")
+            return None
         return task
     await db.log("auto_continue",
                  f"自动续写已排队第{next_number}章（本轮第 {done_count + 1}/{max_chapters} 章）",
@@ -194,15 +290,19 @@ async def maybe_auto_continue(db: Database, project_id: str,
 
 
 async def _save_checkpoint(db: Database, task_id: str, checkpoint: dict,
-                           locked_by: str | None = None, **fields) -> None:
+                           locked_by: str | None = None,
+                           execution_token: str | None = None, **fields) -> None:
     update = {"checkpoint": checkpoint, "updated_at": now(),
               "progress": STAGE_PROGRESS.get(checkpoint.get("stage", ""), 0)}
     update.update(fields)
     query: dict = {"_id": task_id}
     if locked_by:
         query["locked_by"] = locked_by  # fencing：租约转移后旧执行体写不进去
+    if execution_token:
+        # 每次 claim 唯一令牌：同一 worker 重领/重试也与旧执行体区分
+        query["execution_token"] = execution_token
     res = await db.col("agent_tasks").update_one(query, {"$set": update})
-    if locked_by and res.matched_count == 0:
+    if (locked_by or execution_token) and res.matched_count == 0:
         raise LeaseLost("任务租约已转移，旧执行体中止")
 
 
@@ -211,9 +311,12 @@ async def _refresh_task(db: Database, task_id: str) -> dict:
 
 
 async def _pause_if_requested(db: Database, task_id: str,
-                              locked_by: str | None = None) -> bool:
+                              locked_by: str | None = None,
+                              execution_token: str | None = None) -> bool:
     fresh = await _refresh_task(db, task_id)
     if locked_by and fresh.get("locked_by") not in (None, locked_by):
+        raise LeaseLost("任务租约已转移，旧执行体中止")
+    if execution_token and fresh.get("execution_token") != execution_token:
         raise LeaseLost("任务租约已转移，旧执行体中止")
     if fresh.get("cancel_requested"):
         raise TaskCancelled("用户取消任务")
@@ -262,7 +365,7 @@ def _archive_markdown(db_archive_dir: Path, project: dict, chapter_number: int, 
     if path.exists() and content in path.read_text(encoding="utf-8", errors="ignore"):
         return str(path)
     # 不存在或半成品（崩溃截断）：临时文件 + 原子 rename
-    text = f"# 第{chapter_number}章 {title}\n\n> 作品：{project.get('name')} | 版本：v{version_number} | 归档时间：{iso(now())}\n\n{content}\n"
+    text = f"# {chapter_heading(chapter_number, title)}\n\n> 作品：{project.get('name')} | 版本：v{version_number} | 归档时间：{iso(now())}\n\n{content}\n"
     tmp = path.with_suffix(f".md.tmp{new_id()[:6]}")
     write_text_lf(tmp, text, exclusive=True)
     tmp.replace(path)
@@ -333,9 +436,15 @@ def evaluate_quality(*, scores: dict, total: float, pass_score: float,
         try:
             v = float(value)
         except (TypeError, ValueError):
+            low_dimensions.append({"dimension": key, "score": None})
             continue
-        if v < float(dimension_floor):
+        if isinstance(value, bool) or not math.isfinite(v):
+            low_dimensions.append({"dimension": key, "score": None})
+        elif v < float(dimension_floor):
             low_dimensions.append({"dimension": key, "score": v})
+    if not isinstance(total, (int, float)) or isinstance(total, bool) \
+            or not math.isfinite(float(total)):
+        total = 0.0
     dimension_fail = bool(low_dimensions)
     hard_fail = det_hard or critical or dimension_fail
     return {"passed": bool(total >= pass_score and not hard_fail),
@@ -353,7 +462,7 @@ def evaluate_originality(*, risk_level: str, issues: list[dict],
     det_hard = any(i.get("type") in ("项目内重复", "项目内章节相似", "跨项目相似")
                    for i in issues)
     critical = any(i.get("severity") == "critical" for i in issues)
-    hard = risk_level == "高" or det_hard or critical
+    hard = normalize_risk(risk_level) == "高" or det_hard or critical
     passed = (internal_max_score < internal_threshold
               and cross_max_score < cross_threshold and not hard)
     return {"passed": bool(passed), "hard": hard, "det_hard": det_hard,
@@ -389,13 +498,30 @@ async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: st
                 if i.get("severity") in ("critical", "major")}
     new_hard = [i for i in heur["issues"] if i.get("severity") in ("critical", "major")
                 and (i.get("type"), str(i.get("evidence"))[:60]) not in old_hard]
+    # 合规初筛复检：修正引入新的初筛命中则整批放弃
+    old_hits = {(h.get("category"), str(h.get("evidence"))[:60])
+                for h in checks.compliance_prefilter(text)}
+    new_hits = [h for h in checks.compliance_prefilter(new_text)
+                if (h.get("category"), str(h.get("evidence"))[:60]) not in old_hits]
+    if new_hits:
+        return {"applied": [], "version_number": version_number, "version_id": None,
+                "content": text,
+                "unresolved": skipped + [{"original": a["original"], "replacement": a["replacement"],
+                                          "reason": "自动修正会引入新的合规初筛命中，未自动修正，需人工校对"}
+                                         for a in applied]}
     if new_hard:
         return {"applied": [], "version_number": version_number, "version_id": None,
                 "content": text,
                 "unresolved": skipped + [{"original": a["original"], "replacement": a["replacement"],
                                           "reason": "自动修正会引入新的确定性问题，未自动修正，需人工校对"}
                                          for a in applied]}
+    # 下一版本号被其他版本占用时顺延到最新版本之后，不冒充、不放弃
+    latest = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id}, sort=[("version_number", -1)])
     new_ver_no = version_number + 1
+    if latest and int(latest.get("version_number") or 0) >= new_ver_no \
+            and latest.get("content") != new_text:
+        new_ver_no = int(latest["version_number"]) + 1
     ver = await _add_version(
         db, chapter_id, project_id, chapter_number, new_ver_no, title, new_text,
         "typo_correction", task_id,
@@ -412,6 +538,14 @@ async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: st
                   "word_count": count_cjk_words(new_text),
                   "current_version_id": ver["_id"], "version_count": new_ver_no,
                   "updated_at": now()}})
+    # 合规记录版本链同步推进：校对修正不改变合规结论，标注 typo_correction 链，
+    # 发布检查据此接受当前版本（不再因版本+1 必失败）
+    await db.col("compliance_checks").update_many(
+        {"chapter_id": chapter_id, "version_number": version_number, "passed": True},
+        {"$set": {"version_number": new_ver_no, "updated_at": now()},
+         "$push": {"typo_correction_chain": {
+             "from_version": version_number, "to_version": new_ver_no,
+             "corrections": applied, "at": now()}}})
     await db.log("校对修正",
                  f"第{chapter_number}章质量达标后自动校对修正 {len(applied)} 处错别字"
                  f"（v{version_number}→v{new_ver_no}），未整章返工",
@@ -516,7 +650,8 @@ def find_split_point(text: str, *, word_count_min: int, word_count_max: int,
 
 async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                               chapter_number: int, checkpoint: dict,
-                              settings: dict, task_id: str) -> dict:
+                              settings: dict, task_id: str,
+                              save_callback=None) -> dict:
     """严重超量（>= max*split_ratio）自动拆章。返回 {"action": ...}。
 
     action: none（未达阈值）/ blocked（无法安全顺延或无合格拆分点，留痕后
@@ -623,37 +758,52 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
     # 1) 顺延后续计划（降序逐个 +1 防唯一索引冲突）；拆分计划随后插入 new_number
     if not record.get("plans_shifted"):
         plans = [p async for p in db.col("chapter_plans").find(
-            {"project_id": project_id, "chapter_number": {"$gt": chapter_number}},
+            {"project_id": project_id, "chapter_number": {"$gt": chapter_number},
+             "split_shifted_by": {"$ne": split_id}},
             {"chapter_number": 1}).sort("chapter_number", -1)]
         for p in plans:
+            # 每条顺延带 split_id CAS 标记：动作后崩溃、标记未落也不重复顺延
             await db.col("chapter_plans").update_one(
-                {"_id": p["_id"], "chapter_number": p["chapter_number"]},
-                {"$set": {"chapter_number": int(p["chapter_number"]) + 1, "updated_at": now()}})
+                {"_id": p["_id"], "chapter_number": p["chapter_number"],
+                 "split_shifted_by": {"$ne": split_id}},
+                {"$set": {"chapter_number": int(p["chapter_number"]) + 1,
+                          "split_shifted_by": split_id, "updated_at": now()}})
         await _mark("plans_shifted")
     # 2) 顺延待排队任务（仅 PENDING；执行中的已在上面拦截）
     if not record.get("tasks_shifted"):
         pending = [t async for t in db.col("agent_tasks").find({
             "project_id": project_id, "task_type": "write_chapter", "status": "PENDING",
-            "payload.chapter_number": {"$gt": chapter_number}, "_id": {"$ne": task_id}})]
+            "payload.chapter_number": {"$gt": chapter_number}, "_id": {"$ne": task_id},
+            "split_shifted_by": {"$ne": split_id}})]
         for t in pending:
             old_n = int(t["payload"]["chapter_number"])
-            upd = {"payload.chapter_number": old_n + 1, "updated_at": now()}
+            upd = {"payload.chapter_number": old_n + 1, "split_shifted_by": split_id,
+                   "updated_at": now()}
             if t.get("idempotency_key") == f"auto-write:{old_n}":
                 upd["idempotency_key"] = f"auto-write:{old_n + 1}"
+            guard = {"_id": t["_id"], "payload.chapter_number": old_n,
+                     "split_shifted_by": {"$ne": split_id}}
             try:
-                await db.col("agent_tasks").update_one({"_id": t["_id"]}, {"$set": upd})
+                await db.col("agent_tasks").update_one(guard, {"$set": upd})
             except DuplicateKeyError:
-                await db.col("agent_tasks").update_one(
-                    {"_id": t["_id"]},
-                    {"$set": {"payload.chapter_number": old_n + 1, "updated_at": now()}})
+                upd.pop("idempotency_key", None)
+                await db.col("agent_tasks").update_one(guard, {"$set": upd})
         await _mark("tasks_shifted")
     # 3) 目标总章数 +1（拆一章多一章；0/未设不处理）
     if not record.get("target_incremented"):
+        # 原子抢占：标记与 +1 同一 update，崩溃在标记落库前也不重复 +1
+        claim = {"_id": project_id, "split_target_incremented_by": {"$ne": split_id}}
         if int(project.get("target_chapters") or 0) > 0:
+            res = await db.col("projects").update_one(
+                claim, {"$inc": {"target_chapters": 1},
+                        "$set": {"split_target_incremented_by": split_id,
+                                 "updated_at": now()}})
+            if res.matched_count:
+                project["target_chapters"] = int(project["target_chapters"]) + 1
+        else:
             await db.col("projects").update_one(
-                {"_id": project_id}, {"$inc": {"target_chapters": 1},
-                                      "$set": {"updated_at": now()}})
-            project["target_chapters"] = int(project["target_chapters"]) + 1
+                claim, {"$set": {"split_target_incremented_by": split_id,
+                                 "updated_at": now()}})
         await _mark("target_incremented")
     # 4) 拆分计划（由拆分内容生成，不编造剧情：概要取后半开头，标记待策划细化）
     excerpt = point["part2"].replace("\n", " ")[:120]
@@ -676,8 +826,14 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                                  f"{title}（续）", point["part2"], "auto_split", task_id,
                                  {"split_from_chapter": chapter_number,
                                   "split_source_version": ver_no})
-    await db.col("chapters").update_one(
-        {"_id": new_chapter_id},
+    _existing_new = await db.col("chapters").find_one({"_id": new_chapter_id})
+    if _existing_new and _existing_new.get("status") in ARCHIVED_STATUSES:
+        # 重入时后半章已归档/待发布/已发布：绝不降级回 REVIEWING
+        pass
+    else:
+        try:
+            await db.col("chapters").update_one(
+        {"_id": new_chapter_id, "status": {"$nin": ARCHIVED_STATUSES}},
         {"$set": {"project_id": project_id, "chapter_number": new_number,
                   "title": new_ver.get("title", f"{title}（续）"),
                   "content": new_ver.get("content", point["part2"]),
@@ -692,6 +848,8 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                           "originality_check_id": None, "compliance_check_id": None,
                           "archive_path": None, "publish_status": "not_ready"}},
         upsert=True)
+        except DuplicateKeyError:
+            pass  # 并发已建后半章（含已归档），不降级
     # 6) 前半部分落为本章新版本，checkpoint 切换过去继续审查
     part1_ver_no = ver_no + 1
     part1_ver = await _add_version(db, chapter_id, project_id, chapter_number,
@@ -708,7 +866,8 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
     _hist = checkpoint.setdefault("version_history", [])
     if part1_ver["_id"] not in _hist:
         _hist.append(part1_ver["_id"])
-    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
+    await db.col("chapters").update_one(
+        {"_id": chapter_id, "status": {"$nin": ARCHIVED_STATUSES}}, {"$set": {
         "content": checkpoint["current_content"],
         "word_count": count_cjk_words(checkpoint["current_content"]),
         "current_version_id": part1_ver["_id"], "version_count": part1_ver_no,
@@ -716,10 +875,23 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                        "reason": reason, "source_word_count": wc, "at": now()},
         "updated_at": now()}})
     # 7) 后半章独立生产任务（幂等键防重复排队）；走完整审查/记忆/归档
+    if save_callback is not None:
+        await save_callback()  # enqueue 前先落检查点，崩溃重入不重复拆
     new_task, _created = await enqueue_task(
         db, project_id, "write_chapter", {"chapter_number": new_number},
         priority=5, idempotency_key=f"auto-split:{split_id}",
         parent_task_id=task_id)
+    if _created:
+        # 拆出的后半章计入自动续写本轮计数（开启时；不超过上限）
+        proj_now = await db.col("projects").find_one(
+            {"_id": project_id},
+            {"auto_continue": 1, "auto_continue_max_chapters": 1})
+        if proj_now and proj_now.get("auto_continue"):
+            await db.col("projects").update_one(
+                {"_id": project_id, "auto_continue": True,
+                 "auto_continue_count": {
+                     "$lt": int(proj_now.get("auto_continue_max_chapters") or 0)}},
+                {"$inc": {"auto_continue_count": 1}, "$set": {"updated_at": now()}})
     await db.col("chapter_splits").update_one(
         {"_id": split_id},
         {"$set": {"status": "completed", "new_task_id": new_task["_id"],
@@ -744,19 +916,40 @@ async def produce_chapter(db: Database, task: dict) -> dict:
     wc_max = int(settings.get("word_count_max", 6000) or 0)
 
     owner = task.get("locked_by")
+    token = task.get("execution_token")
+
+    def _expect() -> dict | None:
+        expect = {}
+        if owner:
+            expect["locked_by"] = owner
+        if token:
+            expect["execution_token"] = token
+        return expect or None
 
     async def save(**fields):
-        await _save_checkpoint(db, task_id, checkpoint, locked_by=owner, **fields)
+        await _save_checkpoint(db, task_id, checkpoint, locked_by=owner,
+                               execution_token=token, **fields)
 
     async def check_point():
-        await _pause_if_requested(db, task_id, locked_by=owner)
+        await _pause_if_requested(db, task_id, locked_by=owner,
+                                  execution_token=token)
+
+    async def finish_auto_continue():
+        # 先落 pending 再尝试排队；排队失败不拖垮已完成章节，worker 补触发
+        try:
+            await mark_auto_continue_pending(db, project_id, chapter_number,
+                                             parent_task_id=task_id)
+            await maybe_auto_continue(db, project_id, chapter_number,
+                                      parent_task_id=task_id)
+        except Exception:
+            logger.exception("auto-continue enqueue failed; pending marker kept")
 
     async def transition(to_status: str, reason: str, **extra):
         nonlocal task
         fresh = await _refresh_task(db, task_id)
         ok = await db.transition_task(fresh, to_status, reason, extra_set=extra or None,
-                                      expect={"locked_by": owner} if owner else None)
-        if owner and not ok:
+                                      expect=_expect())
+        if (owner or token) and not ok:
             raise LeaseLost("任务租约已转移，旧执行体中止")
         task = await _refresh_task(db, task_id)
         if to_status in ("PUBLISH_PENDING", "PUBLISHED", "FAILED", "QUARANTINED"):
@@ -771,7 +964,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
         checkpoint["stage"] = "done"
         await save()
         await transition("PUBLISHED", "章节已发布，幂等跳过")
-        await maybe_auto_continue(db, project_id, chapter_number, parent_task_id=task_id)
+        await finish_auto_continue()
         return {"skipped": True, "chapter_id": existing["_id"], "status": "PUBLISHED"}
     if (existing and existing.get("status") in ("ARCHIVED", "PUBLISH_PENDING")
             and checkpoint.get("stage") not in ("memory", "archive", "publish_prep")):
@@ -781,7 +974,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
         await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {
             "result": {"chapter_id": existing["_id"], "chapter_number": chapter_number, "already_produced": True}}})
         await transition(final_status, "章节已存在，幂等跳过重复生产")
-        await maybe_auto_continue(db, project_id, chapter_number, parent_task_id=task_id)
+        await finish_auto_continue()
         return {"skipped": True, "chapter_id": existing["_id"], "status": final_status}
 
     project = await db.col("projects").find_one({"_id": project_id})
@@ -829,7 +1022,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
 
             # ---------- 2. 场景计划 ----------
             if stage == "scene_plan":
-                if not checkpoint.get("scene_plan"):
+                _has_version = await db.col("chapter_versions").find_one(
+                    {"chapter_id": chapter_id}, {"_id": 1})
+                if _has_version:
+                    # 已有正文（拆章后半/失败章续审）：跳过场景计划直接续审最新版
+                    checkpoint["stage"] = "draft"
+                    await save()
+                    stage = "draft"
+                elif not checkpoint.get("scene_plan"):
                     sp = await scene_plan_agent(db, ctx, task_id)
                     checkpoint["scene_plan"] = sp.get("scenes", []) if isinstance(sp, dict) else sp
                     await save()
@@ -840,35 +1040,61 @@ async def produce_chapter(db: Database, task: dict) -> dict:
             # ---------- 3. 主笔生成正文（草稿） ----------
             if stage == "draft":
                 scene_plan = {"scenes": checkpoint.get("scene_plan", [])}
-                _existing_ver = await db.col("chapter_versions").find_one(
-                    {"chapter_id": chapter_id, "version_number": 1})
-                if _existing_ver:
-                    draft = {"title": _existing_ver.get("title", ""), "content": _existing_ver.get("content", "")}
+                # 已有版本时从最新版本续审：本任务崩溃重入复用自己落的版本，
+                # 新任务面对失败章续审最新返工稿，绝不回退 v1 重演旧稿。
+                _latest_ver = await db.col("chapter_versions").find_one(
+                    {"chapter_id": chapter_id}, sort=[("version_number", -1)])
+                if _latest_ver:
+                    ver = _latest_ver
+                    draft = {"title": ver.get("title", ""), "content": ver.get("content", "")}
+                    ver_no = int(ver.get("version_number") or 1)
                 else:
                     draft = await writer_agent(db, ctx, scene_plan, task_id)
+                    ver = await _add_version(db, chapter_id, project_id, chapter_number, 1,
+                                             draft["title"], draft["content"], "draft", task_id)
+                    if ver.get("content") != draft["content"]:
+                        # v1 被并发其他任务占用：新稿落到最新版之后，不冒充旧稿
+                        _lv = await db.col("chapter_versions").find_one(
+                            {"chapter_id": chapter_id}, sort=[("version_number", -1)])
+                        ver_no = int(_lv.get("version_number") or 1) + 1
+                        ver = await _add_version(db, chapter_id, project_id, chapter_number,
+                                                 ver_no, draft["title"], draft["content"],
+                                                 "draft", task_id)
+                    else:
+                        ver_no = 1
+                    draft = {**draft, "title": ver.get("title", draft["title"]),
+                             "content": ver.get("content", draft["content"])}
                 content = draft["content"]
-                ver = await _add_version(db, chapter_id, project_id, chapter_number, 1, draft["title"], content,
-                                         "draft", task_id)
-                # 断点重入复用了已落版本时，以已落版本的标题/正文为准
-                content = ver.get("content", content)
-                draft = {**draft, "title": ver.get("title", draft["title"]), "content": content}
-                checkpoint.update({"stage": "review", "current_title": draft["title"], "current_content": content,
-                                   "current_version_id": ver["_id"], "current_version_number": 1,
-                                   "round": 0, "rework_count": 0, "version_history": [ver["_id"]]})
+                checkpoint.update({"stage": "review", "current_title": draft["title"],
+                                   "current_content": content,
+                                   "current_version_id": ver["_id"],
+                                   "current_version_number": ver_no,
+                                   "round": 0, "rework_count": 0,
+                                   "version_history": [ver["_id"]]})
                 base_set = {"project_id": project_id, "chapter_number": chapter_number,
-                            "title": draft["title"], "content": content, "word_count": count_cjk_words(content),
-                            "status": "REVIEWING", "current_version_id": ver["_id"], "version_count": 1,
-                            "updated_at": now()}
-                await db.col("chapters").update_one(
-                    {"_id": chapter_id},
-                    {"$set": base_set,
-                     "$setOnInsert": {"created_at": now(), "summary": "",
-                                      "characters": [], "events": [], "character_changes": [],
-                                      "timeline_changes": [], "foreshadow_changes": [],
-                                      "review_ids": [], "model_records": [],
-                                      "originality_check_id": None, "compliance_check_id": None,
-                                      "archive_path": None, "publish_status": "not_ready"}},
-                    upsert=True)
+                            "title": draft["title"], "content": content,
+                            "word_count": count_cjk_words(content),
+                            "status": "REVIEWING", "current_version_id": ver["_id"],
+                            "version_count": ver_no, "updated_at": now()}
+                _ch = await db.col("chapters").find_one({"_id": chapter_id}, {"status": 1})
+                if _ch:
+                    await db.col("chapters").update_one(
+                        {"_id": chapter_id, "status": {"$nin": ARCHIVED_STATUSES}},
+                        {"$set": base_set})
+                else:
+                    await db.col("chapters").update_one(
+                        {"_id": chapter_id},
+                        {"$set": base_set,
+                         "$setOnInsert": {"created_at": now(), "summary": "",
+                                          "characters": [], "events": [],
+                                          "character_changes": [],
+                                          "timeline_changes": [], "foreshadow_changes": [],
+                                          "review_ids": [], "model_records": [],
+                                          "originality_check_id": None,
+                                          "compliance_check_id": None,
+                                          "archive_path": None,
+                                          "publish_status": "not_ready"}},
+                        upsert=True)
                 await save()
                 stage = "review"
 
@@ -881,16 +1107,38 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     ver_no = int(checkpoint.get("current_version_number", 1)) + 1
                     _existing_ver = await db.col("chapter_versions").find_one(
                         {"chapter_id": chapter_id, "version_number": ver_no})
-                    if _existing_ver:
+                    _reuse = _existing_ver and (
+                        _existing_ver.get("task_id") == task_id
+                        or _existing_ver.get("source") == "auto_split")
+                    if _reuse:
                         draft = {"title": _existing_ver.get("title", ""),
                                  "content": _existing_ver.get("content", ""), "changes": []}
+                        ver = _existing_ver
                     else:
+                        if _existing_ver:
+                            # 目标版本号被其他任务旧稿占用：修订稿落最新版之后，
+                            # 不重演旧返工稿
+                            _lv = await db.col("chapter_versions").find_one(
+                                {"chapter_id": chapter_id},
+                                sort=[("version_number", -1)])
+                            ver_no = max(ver_no, int(_lv.get("version_number") or 0) + 1)
                         draft = await reviser_agent(db, ctx, checkpoint["current_content"],
                                                     checkpoint.get("pending_issues", []), rnd, task_id)
-                    ver = await _add_version(db, chapter_id, project_id, chapter_number, ver_no,
-                                             draft["title"], draft["content"], "revision", task_id,
-                                             {"round": rnd, "changes": draft.get("changes", []),
-                                              "addressed_issues": checkpoint.get("pending_issues", [])})
+                        ver = await _add_version(
+                            db, chapter_id, project_id, chapter_number, ver_no,
+                            draft["title"], draft["content"], "revision", task_id,
+                            {"round": rnd, "changes": draft.get("changes", []),
+                             "addressed_issues": checkpoint.get("pending_issues", [])})
+                        if ver.get("content") != draft["content"]:
+                            _lv = await db.col("chapter_versions").find_one(
+                                {"chapter_id": chapter_id},
+                                sort=[("version_number", -1)])
+                            ver_no = int(_lv.get("version_number") or ver_no) + 1
+                            ver = await _add_version(
+                                db, chapter_id, project_id, chapter_number, ver_no,
+                                draft["title"], draft["content"], "revision", task_id,
+                                {"round": rnd, "changes": draft.get("changes", []),
+                                 "addressed_issues": checkpoint.get("pending_issues", [])})
                     draft = {**draft, "title": ver.get("title", draft["title"]),
                              "content": ver.get("content", draft["content"])}
                     checkpoint.update({"current_title": draft["title"], "current_content": draft["content"],
@@ -905,19 +1153,24 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "version_count": ver_no, "status": "RUNNING", "updated_at": now()}})
                     await save()
                     await db.transition_task(await _refresh_task(db, task_id), "RUNNING",
-                                             f"第{rnd}轮返工完成，重新进入审查", extra_set={"rework_count": rnd})
+                                             f"第{rnd}轮返工完成，重新进入审查",
+                                             extra_set={"rework_count": rnd}, expect=_expect())
                     continue
 
                 # ---- 本轮审查 ----
                 # 每轮重读设置：长任务（多轮返工可达数十分钟）期间人工改的
                 # 字数上限/通过分等必须在下一轮生效，不能用任务开始时的快照。
                 settings = await db.get_settings()
+                if not task.get("max_rework_explicit"):
+                    # 非显式指定的返工上限中途重读设置，改设置下一轮生效
+                    max_rework = int(settings.get("max_rework_rounds", 3))
                 pass_score = float(settings.get("quality_pass_score", 85))
                 wc_min = int(settings.get("word_count_min", 2000))
                 wc_max = int(settings.get("word_count_max", 6000) or 0)
                 # 严重超量先拆章再审查（拆完前半继续本轮；无法拆则留痕走返工）
                 split_res = await maybe_split_chapter(
-                    db, project, chapter_id, chapter_number, checkpoint, settings, task_id)
+                    db, project, chapter_id, chapter_number, checkpoint, settings,
+                    task_id, save_callback=save)
                 if split_res.get("action") == "split":
                     await save()
                     ctx = await build_chapter_context(db, project_id, chapter_number)
@@ -927,7 +1180,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 round_no = int(checkpoint.get("round", 0)) + 1
                 fresh = await _refresh_task(db, task_id)
                 if fresh.get("status") != "REVIEWING":
-                    await db.transition_task(fresh, "REVIEWING", f"第{round_no}轮审查开始")
+                    await db.transition_task(fresh, "REVIEWING", f"第{round_no}轮审查开始",
+                                             expect=_expect())
                 await save()
 
                 # 三路审查并行：质量（LLM+确定性）/ 原创（候选比对+LLM）/ 合规（LLM+初筛提示）
@@ -1006,8 +1260,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     leg_errors.append(f"质量审查失败：{q_res}")
                 else:
                     q = q_res
-                    issues = (q.get("_prev_issues") if q.get("_reused")
-                              else checks.merge_issues(det_issues, q["issues"]))
+                    if q.get("_reused"):
+                        # 复用 LLM 结论但合并 fresh 确定性问题，丢弃旧确定性问题
+                        _prev_det = (_prev_rev or {}).get("deterministic_issues") or []
+                        _prev_llm = [i for i in (q.get("_prev_issues") or [])
+                                     if i not in _prev_det]
+                        issues = checks.merge_issues(det_issues, _prev_llm)
+                    else:
+                        issues = checks.merge_issues(det_issues, q["issues"])
                     # 通过规则收敛（见 evaluate_quality）：总分达标 + 无 critical/
                     # 确定性硬伤/单维度极低；LLM major 达标时降为建议但留痕。
                     q_eval = evaluate_quality(
@@ -1025,6 +1285,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "total": q["llm_total"], "passed": q_passed,
                         "issues": issues, "deterministic_issues": det_issues,
                         "hard_rule_failed": hard_fail, "summary": q["summary"],
+                        "coverage": q.get("coverage") or (_prev_rev or {}).get("coverage"),
                         "dimension_floor": q_eval["dimension_floor"],
                         "low_dimensions": q_eval["low_dimensions"],
                         "model": {"model_config_id": q["llm"].get("model_config_id"),
@@ -1038,16 +1299,21 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     leg_errors.append(f"原创性审查失败：{o_res}")
                 else:
                     o = o_res
-                    o_issues = list(o.get("_prev_issues") if o.get("_reused") else o["issues"])
-                    for d in ([] if o.get("_reused") else heur["duplicate_paragraphs"]):
+                    if o.get("_reused"):
+                        _det_types = ("项目内重复", "项目内章节相似", "跨项目相似")
+                        o_issues = [i for i in (o.get("_prev_issues") or [])
+                                    if i.get("type") not in _det_types]
+                    else:
+                        o_issues = list(o["issues"])
+                    for d in heur["duplicate_paragraphs"]:
                         o_issues.append({"type": "项目内重复", "severity": "major", "evidence": d["evidence"],
                                          "suggestion": "删除或改写重复段落"})
-                    for s_ in ([] if o.get("_reused") else internal_sim["top"][:2]):
+                    for s_ in internal_sim["top"][:2]:
                         if s_["score"] >= float(settings.get("originality_internal_threshold", 0.55)):
                             o_issues.append({"type": "项目内章节相似", "severity": "major",
                                              "evidence": f"与第{s_['chapter_number']}章《{s_['title']}》8-gram 重合度 {s_['score']}",
                                              "suggestion": "改写高度相似片段"})
-                    for s_ in ([] if o.get("_reused") else cross_sim["top"][:2]):
+                    for s_ in cross_sim["top"][:2]:
                         if s_["score"] >= float(settings.get("originality_cross_threshold", 0.55)):
                             o_issues.append({"type": "跨项目相似", "severity": "major",
                                              "evidence": f"与其他项目章节 8-gram 重合度 {s_['score']}",
@@ -1067,6 +1333,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "round": round_no, "internal_similarity": internal_sim, "cross_similarity": cross_sim,
                         "duplicate_paragraphs": heur["duplicate_paragraphs"], "risk_level": o.get("risk_level", "低"),
                         "issues": o_issues, "similarities": o.get("similarities", []), "passed": o_passed,
+                        "coverage": o.get("coverage") or (_prev_orig or {}).get("coverage"),
                         "notes": "本检测基于 8-gram 片段重合与模型审查，仅用于风险提示，不构成绝对原创证明。",
                         "summary": o.get("summary", ""), "created_at": now(),
                     }
@@ -1076,10 +1343,16 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     leg_errors.append(f"合规审查失败：{c_res}")
                 else:
                     c = c_res
-                    # 初筛命中只是 minor 提示，不单独触发隔离；以合规 Agent 判定为准
-                    violations = (c.get("_prev_violations") if c.get("_reused")
-                                  else checks.merge_issues(c["violations"], pre_hits))
-                    c_hard = (not c["passed"]) or any(
+                    # 初筛命中只是 minor 提示，不单独触发隔离；以合规 Agent 判定为准。
+                    # 复用时合并 fresh 初筛、丢弃旧初筛；风险高强制不通过。
+                    if c.get("_reused"):
+                        _prev_hits = (_prev_comp or {}).get("prefilter_hits") or []
+                        _prev_v = [v for v in (c.get("_prev_violations") or [])
+                                   if v not in _prev_hits]
+                        violations = checks.merge_issues(_prev_v, pre_hits)
+                    else:
+                        violations = checks.merge_issues(c["violations"], pre_hits)
+                    c_hard = (not c["passed"]) or normalize_risk(c.get("risk_level")) == "高" or any(
                         v.get("severity") in ("critical", "major") for v in violations
                         if v not in pre_hits)
                     c_passed = not c_hard
@@ -1089,6 +1362,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "chapter_number": chapter_number, "task_id": task_id, "version_number": ver_no,
                         "round": round_no, "passed": c_passed, "risk_level": c.get("risk_level", "低"),
                         "violations": violations, "prefilter_hits": pre_hits, "summary": c.get("summary", ""),
+                        "coverage": c.get("coverage") or (_prev_comp or {}).get("coverage"),
                         "resolution": None, "created_at": now(),
                     }
                     await _upsert_preserve(db, "compliance_checks", comp_doc,
@@ -1140,16 +1414,21 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                             "summary": f"合规审查模型失败：{c_res}",
                             "resolution": None, "created_at": now()},
                             preserve=("resolution",))
+                    # 失败路重试时 round 递增，确定性审查 ID 随之更新，
+                    # 不与本轮 deterministic_only 记录互相覆盖
+                    checkpoint["round"] = round_no
+                    await save()
                     raise LLMError("；".join(leg_errors))
 
                 # 合规不通过：一票否决并隔离
                 if not c_passed:
-                    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
-                        "status": "QUARANTINED", "publish_status": "quarantined", "updated_at": now()}})
                     checkpoint.update({"stage": "quarantined", "round": round_no,
                                        "pending_issues": issues + violations})
                     await save(error="合规审查未通过，章节已隔离")
+                    # 先 transition（token CAS）成功再落章节隔离/停续写副作用
                     await transition("QUARANTINED", f"合规审查一票否决：{c.get('summary') or '存在违规风险'}")
+                    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
+                        "status": "QUARANTINED", "publish_status": "quarantined", "updated_at": now()}})
                     await stop_auto_continue(db, project_id,
                                              f"第{chapter_number}章合规审查未通过已被隔离，自动续写停止，需人工处理")
                     return {"quarantined": True, "chapter_id": chapter_id, "compliance_id": comp_doc["_id"]}
@@ -1197,9 +1476,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     checkpoint.update({"stage": "failed", "round": round_no,
                                        "pending_issues": issues + o_issues})
                     await save(error=f"返工 {rework_done} 轮后仍未通过审查，进入人工异常队列")
+                    await transition("FAILED", f"返工 {rework_done} 轮后仍未通过（质量分 {q['llm_total']}），进入人工异常队列")
                     await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
                         "status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
-                    await transition("FAILED", f"返工 {rework_done} 轮后仍未通过（质量分 {q['llm_total']}），进入人工异常队列")
                     await stop_auto_continue(db, project_id,
                                              f"第{chapter_number}章返工后仍未通过审查，自动续写停止，需人工处理")
                     return {"failed": True, "chapter_id": chapter_id, "reviews": round_no}
@@ -1244,7 +1523,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "facts": mem.get("facts", []), "characters_appearing": mem.get("characters_appearing", []),
                         "events": mem.get("events", []), "character_changes": mem.get("character_changes", []),
                         "timeline": mem.get("timeline", []), "foreshadow_changes": mem.get("foreshadow_changes", []),
-                        "unresolved_conflicts": mem.get("unresolved_conflicts", []), "created_at": now(),
+                        "unresolved_conflicts": mem.get("unresolved_conflicts", []),
+                        "coverage": mem.get("coverage"), "created_at": now(),
                     }
                     try:
                         await db.col("story_memories").insert_one(mem_doc)
@@ -1399,7 +1679,13 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 archive_path = _archive_markdown(config.ARCHIVE_DIR, project, chapter_number, ver_no, title, text)
                 checkpoint["archive_path"] = archive_path
                 await db.col("chapter_versions").update_one(
-                    {"_id": checkpoint["current_version_id"]}, {"$set": {"is_final": True, "source": "final"}})
+                    {"_id": checkpoint["current_version_id"]},
+                    {"$set": {"is_final": True, "final_at": now()}})
+                # 校对修正版本保留 source=typo_correction 来源，不被 final 覆盖
+                await db.col("chapter_versions").update_one(
+                    {"_id": checkpoint["current_version_id"],
+                     "source": {"$ne": "typo_correction"}},
+                    {"$set": {"source": "final"}})
                 await db.col("chapters").update_one(
                     {"_id": chapter_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
                     "title": title, "content": text, "summary": mem.get("summary", ""),
@@ -1440,7 +1726,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 await save(result=result)
                 await transition("PUBLISH_PENDING", "进入发布准备队列（无平台正式授权，保持待发布状态）")
                 # 自动续写（默认关）：开启且未达上限/目标/费用上限时幂等排下一章
-                await maybe_auto_continue(db, project_id, chapter_number, parent_task_id=task_id)
+                await finish_auto_continue()
                 return result
 
             logger.warning("unknown checkpoint stage %r, resetting to context",
@@ -1449,15 +1735,18 @@ async def produce_chapter(db: Database, task: dict) -> dict:
             await save()
     except TaskPaused:
         fresh = await _refresh_task(db, task_id)
+        # 暂停不消耗 attempts（claim 时已 +1，此处退回）
         await db.transition_task(fresh, "PENDING", "用户暂停，已保留断点", extra_set={
-            "locked_by": None, "lease_expires_at": None},
-            expect={"locked_by": owner} if owner else None)
+            "locked_by": None, "execution_token": None, "lease_expires_at": None},
+            expect=_expect(), inc={"attempts": -1})
         return {"paused": True}
     except TaskCancelled:
         fresh = await _refresh_task(db, task_id)
-        await db.transition_task(fresh, "FAILED", "用户取消任务", extra_set={
-            "error": "用户取消任务", "locked_by": None, "lease_expires_at": None},
-            expect={"locked_by": owner} if owner else None)
-        await stop_auto_continue(db, project_id,
-                                 f"第{chapter_number}章任务被用户取消，自动续写停止")
+        ok = await db.transition_task(fresh, "FAILED", "用户取消任务", extra_set={
+            "error": "用户取消任务", "locked_by": None, "execution_token": None,
+            "lease_expires_at": None}, expect=_expect())
+        if ok:
+            await cancel_split_children(db, task_id)
+            await stop_auto_continue(db, project_id,
+                                     f"第{chapter_number}章任务被用户取消，自动续写停止")
         return {"cancelled": True}

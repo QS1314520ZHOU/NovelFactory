@@ -1,6 +1,8 @@
 """章节管理、版本对比、审稿记录、原创性检查、合规审查。"""
 from __future__ import annotations
 
+import re
+
 import difflib
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -23,7 +25,7 @@ async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = ""
     if status:
         q["status"] = status
     if search:
-        q["$or"] = [{"title": {"$regex": search, "$options": "i"}}, {"summary": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"title": {"$regex": re.escape(search), "$options": "i"}}, {"summary": {"$regex": re.escape(search), "$options": "i"}}]
     total = await db.col("chapters").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = []

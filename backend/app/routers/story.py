@@ -1,8 +1,10 @@
 """故事圣经、人物档案、人物关系、剧情主线/支线、章节计划、伏笔、事件、长期记忆。"""
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..agents import plot_agent, world_builder_agent
 from ..db import Database
@@ -117,7 +119,7 @@ async def list_characters(project_id: str, search: str = "", role: str = "", pag
                           db: Database = Depends(get_db)):
     q: dict = {"project_id": project_id}
     if search:
-        q["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"identity": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"name": {"$regex": re.escape(search), "$options": "i"}}, {"identity": {"$regex": re.escape(search), "$options": "i"}}]
     if role:
         q["role"] = role
     total = await db.col("characters").count_documents(q)
@@ -227,8 +229,8 @@ async def update_relation(relation_id: str, payload: RelationUpdate, db: Databas
     if updates:
         updates["updated_at"] = now()
         res = await db.col("character_relations").update_one({"_id": relation_id}, {"$set": updates})
-    if res.matched_count == 0:
-        raise HTTPException(status_code=404, detail="记录不存在")
+        if res.matched_count == 0:
+            raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("character_relations").find_one({"_id": relation_id})), "人物关系已更新")
 
 
@@ -288,8 +290,8 @@ async def update_arc(arc_id: str, payload: ArcUpdate, db: Database = Depends(get
     if updates:
         updates["updated_at"] = now()
         res = await db.col("plot_arcs").update_one({"_id": arc_id}, {"$set": updates})
-    if res.matched_count == 0:
-        raise HTTPException(status_code=404, detail="记录不存在")
+        if res.matched_count == 0:
+            raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("plot_arcs").find_one({"_id": arc_id})), "剧情线已更新")
 
 
@@ -303,8 +305,8 @@ async def delete_arc(arc_id: str, db: Database = Depends(get_db)):
 
 # ---------------- 章节计划 ----------------
 class PlanGenerateIn(BaseModel):
-    start_chapter: int | None = None
-    count: int = 5
+    start_chapter: int | None = Field(default=None, ge=1)
+    count: int = Field(default=5, ge=1, le=20)
 
 
 class PlanUpdate(BaseModel):
@@ -424,6 +426,9 @@ async def list_foreshadows(project_id: str, status: str = "", db: Database = Dep
 async def create_foreshadow(project_id: str, payload: ForeshadowIn, db: Database = Depends(get_db)):
     if not await db.col("projects").find_one({"_id": project_id}):
         raise HTTPException(status_code=404, detail="项目不存在")
+    if await db.col("foreshadows").find_one(
+            {"project_id": project_id, "title": payload.title}):
+        raise HTTPException(status_code=409, detail="该项目已存在同名伏笔")
     doc = {"_id": new_id("fs_"), "project_id": project_id, **payload.model_dump(), "latest_update": "",
            "history": [], "resolved_chapter": None, "created_at": now(), "updated_at": now()}
     await db.col("foreshadows").insert_one(doc)
@@ -436,6 +441,11 @@ async def update_foreshadow(foreshadow_id: str, payload: ForeshadowUpdate, db: D
     if not f:
         raise HTTPException(status_code=404, detail="伏笔不存在")
     updates = _clean(payload.model_dump(exclude_unset=True))
+    if "title" in updates and updates["title"] != f.get("title"):
+        if await db.col("foreshadows").find_one(
+                {"project_id": f["project_id"], "title": updates["title"],
+                 "_id": {"$ne": foreshadow_id}}):
+            raise HTTPException(status_code=409, detail="该项目已存在同名伏笔")
     updates["updated_at"] = now()
     res = await db.col("foreshadows").update_one({"_id": foreshadow_id}, {"$set": updates})
     if res.matched_count == 0:

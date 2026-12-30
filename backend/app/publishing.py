@@ -2,6 +2,7 @@
 平台未提供正式授权的自动发布接口，因此所有发布仅生成完整发布包并停留在 PUBLISH_PENDING。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -11,7 +12,7 @@ from pathlib import Path
 from . import checks, config
 from .agents import publishing_meta_agent
 from .db import Database, DuplicateKeyError
-from .utils import format_publish_text, iso, new_id, normalize_paragraphs, now, parse_dt, safe_json_dumps, write_text_lf
+from .utils import chapter_heading, count_cjk_words, format_publish_text, iso, new_id, normalize_paragraphs, now, parse_dt, safe_json_dumps, write_text_lf
 
 NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
                         "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
@@ -70,17 +71,48 @@ def _title_ok(title: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _format_ok(content: str) -> tuple[bool, list[str]]:
+def _format_ok(content: str, word_count_min: int = 500) -> tuple[bool, list[str]]:
     problems = []
-    if not content or len(re.sub(r"\s+", "", content)) < 500:
-        problems.append("正文内容过短或为空")
-    if "```" in content:
+    body = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not body or count_cjk_words(body) < max(0, int(word_count_min or 0)):
+        problems.append(f"正文内容过短或为空（少于 {word_count_min} 字）")
+    if "```" in body:
         problems.append("正文包含 Markdown 代码围栏")
-    if re.search(r"(?m)^#{1,6}\s", content):
+    if re.search(r"(?m)^#{1,6}\s", body):
         problems.append("正文包含 Markdown 标题标记")
-    if "\r" in content:
-        problems.append("正文包含回车符，请统一为 \\n")
+    # CRLF 规范化后不判失败（导出统一 LF）
     return (not problems), problems
+
+
+def _package_fingerprint(chapters: list[dict]) -> str:
+    h = hashlib.sha256()
+    for c in sorted(chapters, key=lambda x: x.get("chapter_number") or 0):
+        h.update(f"{c['_id']}|{c.get('version_count')}|{c.get('title')}|".encode())
+        h.update((c.get("content") or "").encode())
+    return h.hexdigest()
+
+
+async def _compliance_ok(db: Database, chapter: dict, comp: dict | None) -> bool:
+    """合规通过判定：版本一致，或当前版本仅经校对修正链从合规版本推进。"""
+    if not comp or not comp.get("passed"):
+        return False
+    comp_ver = comp.get("version_number")
+    cur_ver = chapter.get("version_count")
+    if comp_ver == cur_ver:
+        return True
+    if not isinstance(comp_ver, int) or not isinstance(cur_ver, int) or cur_ver < comp_ver:
+        return False
+    chain = comp.get("typo_correction_chain") or []
+    if chain and chain[-1].get("to_version") == cur_ver:
+        return True
+    # 存量数据：comp_ver 之后到当前版本的每个版本都是校对修正（或带校对记录的定稿）
+    versions = [v async for v in db.col("chapter_versions").find(
+        {"chapter_id": chapter["_id"],
+         "version_number": {"$gt": comp_ver, "$lte": cur_ver}})]
+    if len(versions) != cur_ver - comp_ver:
+        return False
+    return all(v.get("source") == "typo_correction" or v.get("typo_corrections")
+               for v in versions)
 
 
 async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[str] | None = None,
@@ -100,9 +132,18 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         raise ValueError("没有可发布的已定稿章节")
     if chapter_ids and len(chapters) != len(set(chapter_ids)):
         raise ValueError("部分章节不存在或不属于该项目")
+    if chapter_ids:
+        not_final = [c for c in chapters
+                     if c.get("status") not in ("ARCHIVED", "PUBLISH_PENDING", "PUBLISHED")]
+        if not_final:
+            raise ValueError(
+                "以下章节未定稿，不能生成发布包：" + "、".join(
+                    f"第{c['chapter_number']}章（{c.get('status')}）" for c in not_final))
     key = "job:" + ",".join(sorted(c["_id"] for c in chapters))
     existing = await db.col("publishing_jobs").find_one({"project_id": project_id, "idempotency_key": key})
-    if existing and existing.get("package_path") and Path(existing["package_path"]).exists():
+    fingerprint = _package_fingerprint(chapters)
+    if existing and existing.get("package_path") and Path(existing["package_path"]).exists() \
+            and existing.get("package_fingerprint") == fingerprint:
         # 半成品补齐：records 与章节状态（不降级已发布）
         for c in chapters:
             await _ensure_queue_record(db, project_id, existing["_id"], c["_id"])
@@ -112,6 +153,8 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
                           "publish_job_id": existing["_id"], "updated_at": now()}})
         return existing
 
+    settings = await db.get_settings()
+    word_min = int(settings.get("word_count_min", 2000) or 0)
     checks_result: dict = {"title": [], "description": {}, "format": [], "duplicate": {}, "compliance": []}
     errors: list[str] = []
     for c in chapters:
@@ -119,7 +162,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         checks_result["title"].append({"chapter": c["chapter_number"], "ok": ok, "message": msg})
         if not ok:
             errors.append(f"第{c['chapter_number']}章标题检查失败：{msg}")
-        fok, probs = _format_ok(c.get("content", ""))
+        fok, probs = _format_ok(c.get("content", ""), word_min)
         checks_result["format"].append({"chapter": c["chapter_number"], "ok": fok, "problems": probs})
         if not fok:
             errors.append(f"第{c['chapter_number']}章格式检查失败：{'；'.join(probs)}")
@@ -127,7 +170,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         if comp is None:
             comp = await db.col("compliance_checks").find_one(
                 {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
-        passed_comp = bool(comp and comp.get("passed") and comp.get("version_number") == c.get("version_count"))
+        passed_comp = await _compliance_ok(db, c, comp)
         checks_result["compliance"].append({"chapter": c["chapter_number"], "ok": passed_comp,
                                             "check_id": (comp or {}).get("_id")})
         if not passed_comp:
@@ -143,7 +186,8 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         import itertools
         shingle_sets = {c["_id"]: checks.shingles(c.get("content", ""), 8) for c in chapters}
         for a, b in itertools.combinations(chapters, 2):
-            sim = checks.containment(shingle_sets[a["_id"]], shingle_sets[b["_id"]])
+            sim = max(checks.containment(shingle_sets[a["_id"]], shingle_sets[b["_id"]]),
+                      checks.containment(shingle_sets[b["_id"]], shingle_sets[a["_id"]]))
             max_sim = max(max_sim, sim)
             if sim >= 0.5:
                 errors.append(f"第{a['chapter_number']}章与第{b['chapter_number']}章内容高度重复（{sim:.2f}）")
@@ -187,7 +231,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
         write_text_lf(pkg_dir / "chapters" / fname,
                       format_publish_text(c.get("title", ""), c.get("content", ""), c["chapter_number"]))
         write_text_lf(pkg_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
-                      f"# 第{c['chapter_number']}章 {c.get('title', '')}\n\n{normalize_paragraphs(c.get('content', ''))}\n")
+                      f"# {chapter_heading(c['chapter_number'], c.get('title', ''))}\n\n{normalize_paragraphs(c.get('content', ''))}\n")
         manifest_chapters.append({"chapter_id": c["_id"], "chapter_number": c["chapter_number"],
                                   "title": c.get("title"), "file": f"chapters/{fname}",
                                   "word_count": c.get("word_count"), "version": c.get("version_count")})
@@ -200,7 +244,7 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
                f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
                f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表", ""]
     for mc in manifest_chapters:
-        info_md.append(f"- 第{mc['chapter_number']}章 {mc['title']}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
+        info_md.append(f"- {chapter_heading(mc['chapter_number'], mc['title'] or '')}（{mc['word_count']} 字，v{mc['version']}） -> {mc['file']}")
     (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
                 "book_title": book_title, "created_at": iso(now()), "chapters": manifest_chapters,
@@ -210,13 +254,19 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     job_doc = {
         "_id": job_id, "project_id": project_id, "chapter_ids": [c["_id"] for c in chapters],
         "job_type": "publish_package", "status": "PUBLISH_PENDING", "mode": "manual_export",
-        "package_path": str(pkg_dir), "checks": checks_result, "meta": publish_meta,
+        "package_path": str(pkg_dir), "package_fingerprint": fingerprint,
+        "checks": checks_result, "meta": publish_meta,
         "idempotency_key": key, "task_id": task_id, "note": NO_AUTO_PUBLISH_NOTE,
         "created_at": existing["created_at"] if existing else now(), "updated_at": now(),
     }
     await db.col("publishing_jobs").replace_one({"_id": job_id}, job_doc, upsert=True)
     for c in chapters:
-        await db.col("publishing_records").update_one(
+        _rec = await db.col("publishing_records").find_one(
+            {"job_id": job_id, "chapter_id": c["_id"]}, {"status": 1})
+        if _rec and _rec.get("status") == "PUBLISHED":
+            pass  # 已发布记录不覆盖、不撞唯一索引
+        else:
+            await db.col("publishing_records").update_one(
             {"job_id": job_id, "chapter_id": c["_id"], "status": {"$ne": "PUBLISHED"}},
             {"$set": {"chapter_number": c["chapter_number"], "chapter_title": c.get("title"),
                       "project_id": project_id, "platform": "fanqie", "mode": "manual_export",
@@ -241,7 +291,10 @@ def zip_package(job: dict) -> Path:
     if not pkg.exists():
         raise ValueError("发布包目录不存在，请先生成发布包")
     zip_path = pkg.with_suffix(".zip")
-    if not zip_path.exists():
+    stale = zip_path.exists() and any(
+        f.is_file() and f.stat().st_mtime > zip_path.stat().st_mtime
+        for f in pkg.rglob("*"))
+    if not zip_path.exists() or stale:
         tmp = zip_path.with_suffix(f".zip.tmp{new_id()[:6]}")
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in pkg.rglob("*"):

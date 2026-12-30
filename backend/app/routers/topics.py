@@ -1,6 +1,8 @@
 """模块B 选题：每轮 10 个候选、量化评分、前 3 名进入策划、采用选题创建/绑定项目。"""
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -64,7 +66,7 @@ async def list_topics(page: int = 1, page_size: int = 12, status: str = "", proj
     if batch_id:
         q["batch_id"] = batch_id
     if search:
-        q["$or"] = [{"title": {"$regex": search, "$options": "i"}}, {"genre": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"title": {"$regex": re.escape(search), "$options": "i"}}, {"genre": {"$regex": re.escape(search), "$options": "i"}}]
     total = await db.col("topic_candidates").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = [serialize(c) async for c in db.col("topic_candidates").find(q).sort([("created_at", -1), ("ranking", 1)]).skip(skip).limit(limit)]

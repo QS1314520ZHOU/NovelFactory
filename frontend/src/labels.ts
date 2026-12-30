@@ -77,6 +77,8 @@ export const STATUS_LABELS: LabelMap = {
   healthy: '健康',
   unhealthy: '不健康',
   unknown: '未知',
+  split_in: '拆章后半',
+  split_out: '拆章前半',
 }
 
 export const LEVEL_LABELS: LabelMap = {
@@ -98,6 +100,8 @@ export const RISK_LABELS: LabelMap = {
 
 /** 任务类型（worker 任务 + 模型调用类型） */
 export const TASK_TYPE_LABELS: LabelMap = {
+  probe: '能力探测',
+  health_check: '健康检查',
   write_chapter: '章节生产',
   plan_novel: '整本策划',
   publish_prepare: '发布包准备',
@@ -127,6 +131,8 @@ export const AGENT_LABELS: LabelMap = {
   character_designer: '人物设计',
   plot_planner: '剧情规划',
   writer: '主笔',
+  probe: '能力探测',
+  health_check: '健康检查',
   quality_reviewer: '质量审查',
   originality_reviewer: '原创性审查',
   compliance_reviewer: '合规审查',
@@ -157,6 +163,9 @@ export const LOG_CATEGORY_LABELS: LabelMap = {
   task_failed: '任务失败',
   task_state: '任务状态',
   topic: '选题',
+  auto_continue: '自动续写',
+  chapter_split: '自动拆章',
+  校对修正: '校对修正',
 }
 
 /** 运营指标类型 */
@@ -216,6 +225,9 @@ export const SOURCE_LABELS: LabelMap = {
   draft: '草稿',
   revision: '返工稿',
   final: '定稿',
+  auto_split: '自动拆章',
+  typo_correction: '校对修正',
+  manual_fix: '人工修正',
   'llm+deterministic': '模型审查加规则检查',
   deterministic_only: '仅规则检查',
   manual_csv: '手工导入',

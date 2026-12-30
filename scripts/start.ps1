@@ -36,18 +36,56 @@ function Test-Http([string]$Url, [int]$TimeoutSec = 2) {
     } catch { return $false }
 }
 
+function Test-Health([string]$Url, [int]$TimeoutSec = 2) {
+    # 后端健康必须 HTTP 200 且 JSON data.status == "ok"（401/404/degraded 都不算就绪）
+    try {
+        $headers = @{ "X-NovelFactory-Client" = "start-script" }
+        if ($env:NF_API_TOKEN) { $headers["X-API-Token"] = $env:NF_API_TOKEN }
+        $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec -Headers $headers -ErrorAction Stop
+        if ($r.StatusCode -ne 200) { return $false }
+        $json = $r.Content | ConvertFrom-Json
+        return $json.data.status -eq "ok"
+    } catch { return $false }
+}
+
+function Save-PidFile([string]$PidFile, $Proc) {
+    # 记录 PID + 进程名 + 启动时间，停止时校验身份防 PID 复用误杀
+    $startTicks = ""
+    try { $startTicks = $Proc.StartTime.Ticks } catch {}
+    Set-Content -Path $PidFile -Value "$($Proc.Id)|$($Proc.ProcessName)|$startTicks" -Encoding ascii
+}
+
+function Test-PidIdentity([string]$PidFile) {
+    if (-not (Test-Path $PidFile)) { return $null }
+    $line = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $line) { return $null }
+    $parts = $line -split "\|"
+    $proc = Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue
+    if (-not $proc) { return $null }
+    if ($parts.Count -ge 2 -and $parts[1] -and $proc.ProcessName -ne $parts[1]) {
+        Write-Host "[警告] PID $($parts[0]) 已被其他进程复用（$($proc.ProcessName)），不终止" -ForegroundColor Yellow
+        return $null
+    }
+    if ($parts.Count -ge 3 -and $parts[2]) {
+        try {
+            if ($proc.StartTime.Ticks -ne [int64]$parts[2]) {
+                Write-Host "[警告] PID $($parts[0]) 启动时间不匹配（疑似复用），不终止" -ForegroundColor Yellow
+                return $null
+            }
+        } catch {}
+    }
+    return $proc
+}
+
 function Test-PidAlive([string]$PidFile) {
-    if (-not (Test-Path $PidFile)) { return $false }
-    $procId = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if (-not $procId) { return $false }
-    return [bool](Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue)
+    return [bool](Test-PidIdentity $PidFile)
 }
 
 function Stop-ByPidFile([string]$PidFile) {
     if (-not (Test-Path $PidFile)) { return }
-    $procId = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($procId) {
-        try { & taskkill.exe /PID ([int]$procId) /T /F *> $null } catch {}
+    $proc = Test-PidIdentity $PidFile
+    if ($proc) {
+        try { & taskkill.exe /PID $proc.Id /T /F *> $null } catch {}
     }
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
@@ -57,32 +95,51 @@ Write-Host " Novel Factory · AI 小说生产工厂  一键启动" -ForegroundCo
 Write-Host "============================================================" -ForegroundColor Cyan
 
 # ---------- 1. MongoDB ----------
-$mongoOk = $false
-try {
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    $mongoOk = $tcp.ConnectAsync("127.0.0.1", 27017).Wait(1500) -and $tcp.Connected
-    $tcp.Close()
-} catch { $mongoOk = $false }
-if (-not $mongoOk) {
-    Write-Host "[1/3] MongoDB 未监听 127.0.0.1:27017，尝试启动 Windows 服务 MongoDB ..." -ForegroundColor Yellow
-    try { Start-Service -Name "MongoDB" -ErrorAction Stop } catch { Write-Host "       无法自动启动服务：$($_.Exception.Message)" -ForegroundColor Yellow }
-    Start-Sleep -Seconds 3
+# 解析 NF_MONGODB_URI：远程/云端地址不探测本机、不尝试启动本机服务，
+# 以后端健康检查为准；本机地址按 URI 中的主机/端口探测。
+$MongoHost = "127.0.0.1"; $MongoPort = 27017; $MongoRemote = $false
+if ($env:NF_MONGODB_URI) {
+    if ($env:NF_MONGODB_URI -match "^mongodb\+srv://") {
+        $MongoRemote = $true
+    } elseif ($env:NF_MONGODB_URI -match "^mongodb://(?:[^@/]+@)?([^/:,?]+)(?::(\d+))?") {
+        $MongoHost = $Matches[1]
+        if ($Matches[2]) { $MongoPort = [int]$Matches[2] }
+        if ($MongoHost -notin @("127.0.0.1", "localhost", "::1")) { $MongoRemote = $true }
+    } else {
+        $MongoRemote = $true
+        Write-Host "[1/3] NF_MONGODB_URI 无法解析主机，跳过本机探测，以后端健康检查为准" -ForegroundColor Yellow
+    }
+}
+if ($MongoRemote) {
+    Write-Host "[1/3] MongoDB 为远程地址（NF_MONGODB_URI），跳过本机探测/服务启动，以后端健康检查为准" -ForegroundColor Yellow
+} else {
+    $mongoOk = $false
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
-        $mongoOk = $tcp.ConnectAsync("127.0.0.1", 27017).Wait(1500) -and $tcp.Connected
+        $mongoOk = $tcp.ConnectAsync($MongoHost, $MongoPort).Wait(1500) -and $tcp.Connected
         $tcp.Close()
     } catch { $mongoOk = $false }
+    if (-not $mongoOk) {
+        Write-Host "[1/3] MongoDB 未监听 ${MongoHost}:$MongoPort，尝试启动 Windows 服务 MongoDB ..." -ForegroundColor Yellow
+        try { Start-Service -Name "MongoDB" -ErrorAction Stop } catch { Write-Host "       无法自动启动服务：$($_.Exception.Message)" -ForegroundColor Yellow }
+        Start-Sleep -Seconds 3
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $mongoOk = $tcp.ConnectAsync($MongoHost, $MongoPort).Wait(1500) -and $tcp.Connected
+            $tcp.Close()
+        } catch { $mongoOk = $false }
+    }
+    if (-not $mongoOk) {
+        Write-Host "[错误] MongoDB 不可用，请先启动本机 MongoDB 服务（服务名 MongoDB）后重试。" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[1/3] MongoDB 连接正常 (${MongoHost}:$MongoPort)" -ForegroundColor Green
 }
-if (-not $mongoOk) {
-    Write-Host "[错误] MongoDB 不可用，请先启动本机 MongoDB 服务（服务名 MongoDB）后重试。" -ForegroundColor Red
-    exit 1
-}
-Write-Host "[1/3] MongoDB 连接正常 (127.0.0.1:27017)" -ForegroundColor Green
 
 # ---------- 2. 后端 ----------
 $Python = Resolve-Python
 $HealthUrl = "http://127.0.0.1:$BackendPort/api/health"
-if (Test-Http $HealthUrl 2) {
+if (Test-Health $HealthUrl 2) {
     Write-Host "[2/3] 后端已在运行：http://127.0.0.1:$BackendPort" -ForegroundColor Green
 } else {
     Stop-ByPidFile $BackendPidFile
@@ -90,16 +147,21 @@ if (Test-Http $HealthUrl 2) {
     $errLog = Join-Path $Logs "backend.err.log"
     Write-Host "[2/3] 启动后端（uvicorn ${BackendHost}:$BackendPort）..." -ForegroundColor Cyan
     $env:NF_API_PORT = "$BackendPort"
+    $env:NF_FRONTEND_PORT = "$FrontendPort"
+    if (-not $env:NF_CORS_ORIGINS) {
+        # 自定义端口时 CORS 与前端 origin 对齐（vite 代理目标由 NF_API_PORT 决定）
+        $env:NF_CORS_ORIGINS = "http://127.0.0.1:$FrontendPort,http://localhost:$FrontendPort,http://127.0.0.1:$BackendPort,http://localhost:$BackendPort"
+    }
     $backend = Start-Process -FilePath $Python `
         -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "$BackendHost", "--port", "$BackendPort", "--log-level", "info") `
         -WorkingDirectory (Join-Path $Root "backend") `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
         -WindowStyle Hidden -PassThru
-    Set-Content -Path $BackendPidFile -Value $backend.Id -Encoding ascii
+    Save-PidFile $BackendPidFile $backend
     $ready = $false
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 750
-        if (Test-Http $HealthUrl 2) { $ready = $true; break }
+        if (Test-Health $HealthUrl 2) { $ready = $true; break }
         if ($backend.HasExited) { break }
     }
     if (-not $ready) {
@@ -130,7 +192,16 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
             exit 1
         }
     }
-    if (-not (Test-Path (Join-Path $FrontendDir "dist\index.html"))) {
+    $distIndex = Join-Path $FrontendDir "dist\index.html"
+    if (Test-Path $distIndex) {
+        $distTime = (Get-Item $distIndex).LastWriteTime
+        $newestSrc = Get-ChildItem -Path (Join-Path $FrontendDir "src") -Recurse -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($newestSrc -and $newestSrc.LastWriteTime -gt $distTime) {
+            Write-Host "[警告] 前端 dist 构建产物已过期（源码比 dist 新），后端直出界面可能是旧版；请运行 npm run build 后重启" -ForegroundColor Yellow
+        }
+    }
+    if (-not (Test-Path $distIndex)) {
         Write-Host "[3/3] 构建前端生产包（npm run build）..." -ForegroundColor Cyan
         Push-Location $FrontendDir
         & cmd.exe /c "npm run build" *> (Join-Path $Logs "npm-build.log")
@@ -147,7 +218,7 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
         -WorkingDirectory $FrontendDir `
         -RedirectStandardOutput $fOut -RedirectStandardError $fErr `
         -WindowStyle Hidden -PassThru
-    Set-Content -Path $FrontendPidFile -Value $frontend.Id -Encoding ascii
+    Save-PidFile $FrontendPidFile $frontend
     $fready = $false
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 750

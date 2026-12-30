@@ -27,9 +27,20 @@ const store = reactive({
   async loadProjects() {
     store.projectsLoading = true
     try {
-      const data: any = await get('/api/projects', { page: 1, page_size: 100 })
-      store.projects = data?.items || []
-      store.projectsTotal = data?.total ?? store.projects.length
+      // 分页取全，避免当前项目不在第一页时被误清
+      const items: ProjectItem[] = []
+      let page = 1
+      let total = 0
+      for (;;) {
+        const data: any = await get('/api/projects', { page, page_size: 100 }, { silent: true })
+        const batch: ProjectItem[] = data?.items || []
+        total = data?.total ?? batch.length
+        items.push(...batch)
+        if (!batch.length || items.length >= total) break
+        page += 1
+      }
+      store.projects = items
+      store.projectsTotal = total
       if (store.currentProjectId && !store.projects.some((p) => p._id === store.currentProjectId)) {
         store.currentProjectId = ''
         localStorage.removeItem(STORAGE_KEY)

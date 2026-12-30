@@ -1,12 +1,14 @@
 """任务中心：任务列表、暂停、恢复、重试、取消、状态变更日志、手动调度的通用入口。"""
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
-from ..production import enqueue_task
+from ..production import cancel_split_children, enqueue_task
 from ..utils import now, page_args, paged, serialize, status_cn
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -34,7 +36,7 @@ async def list_tasks(page: int = 1, page_size: int = 15, project_id: str = "", s
     if task_type:
         q["task_type"] = task_type
     if search:
-        q["$or"] = [{"_id": {"$regex": search, "$options": "i"}}, {"error": {"$regex": search, "$options": "i"}}]
+        q["$or"] = [{"_id": {"$regex": re.escape(search), "$options": "i"}}, {"error": {"$regex": re.escape(search), "$options": "i"}}]
     total = await db.col("agent_tasks").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = []
@@ -116,7 +118,14 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，无需恢复")
     updated = {"paused": False, "updated_at": now()}
     if t["status"] == "FAILED":
-        updated.update({"status": "PENDING", "attempts": 0, "cancel_requested": False, "error": None, "finished_at": None})
+        updated.update({"status": "PENDING", "attempts": 0, "cancel_requested": False,
+                        "error": None, "finished_at": None,
+                        "locked_by": None, "execution_token": None,
+                        "lease_expires_at": None})
+    elif t["status"] == "PENDING":
+        # 清陈旧锁/令牌，避免恢复后被旧租约挡住领取
+        updated.update({"locked_by": None, "execution_token": None,
+                        "lease_expires_at": None})
     res = await db.col("agent_tasks").update_one(
         {"_id": task_id, "status": t["status"]}, {"$set": updated})
     if res.matched_count == 0:
@@ -144,7 +153,8 @@ async def retry_task(task_id: str, db: Database = Depends(get_db)):
                             detail="任务仍在执行中（租约有效），不能重试以免重复执行；请先暂停并等待检查点")
     ok_transition = await db.transition_task(t, "PENDING", "人工重试任务（保留检查点）", extra_set={
         "paused": False, "attempts": 0, "cancel_requested": False, "error": None,
-        "locked_by": None, "lease_expires_at": None, "finished_at": None},
+        "locked_by": None, "execution_token": None, "lease_expires_at": None,
+        "finished_at": None},
         expect={"status": t["status"], "locked_by": t.get("locked_by")})
     if not ok_transition:
         raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
@@ -161,8 +171,12 @@ async def cancel_task(task_id: str, db: Database = Depends(get_db)):
     if t["status"] == "PENDING":
         done = await db.transition_task(
             t, "FAILED", "用户取消任务",
-            extra_set={"error": "用户取消任务", "cancel_requested": True},
+            extra_set={"error": "用户取消任务", "cancel_requested": True,
+                       "locked_by": None, "execution_token": None,
+                       "lease_expires_at": None, "finished_at": now()},
             expect={"status": "PENDING"})
+        if done:
+            await cancel_split_children(db, task_id)
         if not done:
             # 刚被 worker 领取：改走标志位，检查点生效
             await db.col("agent_tasks").update_one(

@@ -1,4 +1,21 @@
 import axios, { type AxiosRequestConfig } from 'axios'
+
+/** silent=true 时拦截器不弹窗（轮询请求用，避免失败时反复弹窗） */
+export interface RequestConfig extends AxiosRequestConfig {
+  silent?: boolean
+}
+
+const recentErrors = new Map<string, number>()
+function showErrorOnce(msg: string) {
+  const nowMs = Date.now()
+  const last = recentErrors.get(msg) || 0
+  if (nowMs - last < 3000) return // 同消息 3 秒内只弹一次
+  recentErrors.set(msg, nowMs)
+  if (recentErrors.size > 50) {
+    for (const [k, v] of recentErrors) if (nowMs - v > 3000) recentErrors.delete(k)
+  }
+  ElMessage.error(msg)
+}
 import { ElMessage } from 'element-plus'
 
 /** 统一响应包装：成功 {"success":true,"message":"ok","data":...}；失败为 FastAPI 标准 {"detail": ...} */
@@ -103,24 +120,24 @@ instance.interceptors.response.use(
       else if (resp.status === 401) msg = 'API 令牌不正确或未设置，请在系统配置页填写令牌'
       else msg = `请求失败（HTTP ${resp.status}）`
     }
-    ElMessage.error(msg)
+    if (!(err?.config as RequestConfig | undefined)?.silent) showErrorOnce(msg)
     return Promise.reject(err)
   },
 )
 
-export function get<T = any>(url: string, params?: Record<string, any>, config?: AxiosRequestConfig): Promise<T> {
+export function get<T = any>(url: string, params?: Record<string, any>, config?: RequestConfig): Promise<T> {
   return instance.get(url, { params, ...config }) as Promise<T>
 }
 
-export function post<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<T> {
+export function post<T = any>(url: string, data?: any, config?: RequestConfig): Promise<T> {
   return instance.post(url, data, config) as Promise<T>
 }
 
-export function put<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<T> {
+export function put<T = any>(url: string, data?: any, config?: RequestConfig): Promise<T> {
   return instance.put(url, data, config) as Promise<T>
 }
 
-export function del<T = any>(url: string, config?: AxiosRequestConfig): Promise<T> {
+export function del<T = any>(url: string, config?: RequestConfig): Promise<T> {
   return instance.delete(url, config) as Promise<T>
 }
 
