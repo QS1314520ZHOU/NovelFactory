@@ -641,6 +641,7 @@ import {
   SUBMISSION_STATUS_LABELS,
   WORD_TIER_LABELS,
 } from '../labels'
+import { copyText } from '../clipboard'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
@@ -1361,28 +1362,7 @@ async function saveSubmission() {
 
 /* ---------------- 复制 ---------------- */
 async function copyPlain(text: any, okMsg = '已复制') {
-  const value = String(text || '')
-  if (!value) return ElMessage.warning('暂无可复制内容')
-  try {
-    await navigator.clipboard.writeText(value)
-    ElMessage.success(okMsg)
-  } catch (e) {
-    // 局域网 http 等非安全上下文剪贴板不可用时退回手动选择复制
-    try {
-      const ta = document.createElement('textarea')
-      ta.value = value
-      ta.style.position = 'fixed'
-      ta.style.opacity = '0'
-      document.body.appendChild(ta)
-      ta.select()
-      const ok = document.execCommand('copy')
-      ta.remove()
-      if (ok) ElMessage.success(okMsg)
-      else ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中文本复制')
-    } catch (err) {
-      ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中文本复制')
-    }
-  }
+  await copyText(text, okMsg)
 }
 
 async function copyBody() {

@@ -287,6 +287,7 @@ import { get, post, put } from '../api'
 import { retryFailedChapter } from '../retry'
 import { fmtCost, fmtNum, fmtTime } from '../format'
 import { labelOf, FIELD_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
+import { copyText } from '../clipboard'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
@@ -432,12 +433,7 @@ function addVolume() {
 
 async function copyVolumeName(row: any) {
   const name = (row.title || '').trim() || `第${row.number}卷`
-  try {
-    await navigator.clipboard.writeText(name)
-    ElMessage.success(`卷名「${name}」已复制，可粘贴到番茄后台建卷`)
-  } catch (e) {
-    ElMessage.error('复制失败：浏览器剪贴板不可用')
-  }
+  await copyText(name, `卷名「${name}」已复制，可粘贴到番茄后台建卷`)
 }
 
 async function saveVolumes() {

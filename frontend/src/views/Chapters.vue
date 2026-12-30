@@ -260,6 +260,7 @@ import { retryFailedChapter } from '../retry'
 import { ElMessage } from 'element-plus'
 import { fmtNum, fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, SCORE_LABELS, SEVERITY_LABELS, SOURCE_LABELS, STATUS_LABELS } from '../labels'
+import { copyText } from '../clipboard'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
@@ -401,13 +402,8 @@ async function openChapter(row: any) {
 
 async function copyContent() {
   if (!detail.value?.content) return
-  try {
-    const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
-    await navigator.clipboard.writeText(text)
-    ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
-  } catch (e) {
-    ElMessage.error('复制失败：浏览器剪贴板不可用，请手动选中正文复制')
-  }
+  const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
+  await copyText(text, '正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
 }
 
 async function doCompare() {

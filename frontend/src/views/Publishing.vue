@@ -263,6 +263,7 @@ import { ElMessage } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
 import { fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, STATUS_LABELS } from '../labels'
+import { copyText } from '../clipboard'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
@@ -326,24 +327,20 @@ const jobRecordGroups = computed(() => {
 
 async function copyVolumeName(g: any) {
   const name = (g.title || '').trim() || (g.number ? `第${g.number}卷` : g.name || '')
-  try {
-    await navigator.clipboard.writeText(name)
-    ElMessage.success(`卷名「${name}」已复制，可粘贴到番茄后台建卷`)
-  } catch (e) {
-    ElMessage.error('复制失败：浏览器剪贴板不可用')
-  }
+  await copyText(name, `卷名「${name}」已复制，可粘贴到番茄后台建卷`)
 }
 
 async function copyChapter(row: any) {
   if (!row.chapter_id) return
+  let text = ''
   try {
     const ch: any = await get(`/api/chapters/${row.chapter_id}`)
-    const text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
-    await navigator.clipboard.writeText(text)
-    ElMessage.success('正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
+    text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
   } catch (e) {
-    ElMessage.error('复制失败：浏览器剪贴板不可用，请打开章节详情手动复制正文')
+    /* 拦截器已提示 */
+    return
   }
+  await copyText(text, '正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
 }
 
 function stateTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 'info' {

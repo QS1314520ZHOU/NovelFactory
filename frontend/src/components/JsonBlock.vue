@@ -15,7 +15,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { copyText } from '../clipboard'
 
 const props = defineProps<{ value: any }>()
 
@@ -29,13 +29,9 @@ const text = computed(() => {
 
 const copied = ref(false)
 async function copy() {
-  try {
-    await navigator.clipboard.writeText(text.value)
+  if (await copyText(text.value, '已复制到剪贴板')) {
     copied.value = true
-    ElMessage.success('已复制到剪贴板')
     setTimeout(() => (copied.value = false), 1500)
-  } catch (e) {
-    ElMessage.warning('复制失败，请手动选择文本')
   }
 }
 </script>

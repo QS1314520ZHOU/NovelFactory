@@ -538,6 +538,7 @@ import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { fmtNum, fmtTime, itemsOf } from '../format'
 import { labelOf, ACCESS_TYPE_LABELS, SOURCE_HEALTH_LABELS, SOURCE_KIND_LABELS, STATUS_LABELS, TREND_LABELS } from '../labels'
+import { copyText } from '../clipboard'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
@@ -836,12 +837,7 @@ async function doExport() {
 }
 
 async function copyExport() {
-  try {
-    await navigator.clipboard.writeText(exportRes.value?.csv_text || '')
-    ElMessage.success('已复制')
-  } catch (e) {
-    ElMessage.warning('复制失败，请手动选择文本')
-  }
+  await copyText(exportRes.value?.csv_text || '', '已复制')
 }
 
 function downloadExport() {

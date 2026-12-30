@@ -433,3 +433,15 @@ img, canvas, svg { max-width: 100%; }
   .nf-topbar .el-button--small { padding: 6px 8px; }
   .el-dialog__footer .el-button { min-width: 88px; }
 }
+
+/* 复制兜底弹窗（局域网 http 移动端自动复制失败时手动长按复制） */
+.nf-copy-dialog { width: min(560px, calc(100vw - 32px)); }
+.nf-manual-copy p { margin: 0 0 10px; line-height: 1.6; }
+.nf-manual-copy-text {
+  width: 100%; box-sizing: border-box; resize: vertical;
+  min-height: 180px; max-height: 55dvh; padding: 10px;
+  border: 1px solid var(--el-border-color); border-radius: 8px;
+  font-size: 16px; line-height: 1.6; color: inherit;
+  background: var(--el-fill-color-blank, #fff);
+  -webkit-user-select: text; user-select: text;
+}
