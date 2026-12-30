@@ -44,6 +44,7 @@
                 <el-descriptions-item label="原创说明" :span="2">{{ row.originality_notes || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="评分理由" :span="2">{{ row.rationale || '暂无数据' }}</el-descriptions-item>
                 <el-descriptions-item label="候选来源">{{ row.source || '人工选题' }}</el-descriptions-item>
+                <el-descriptions-item label="生成模型"><ModelBadge :source="row" show-missing /></el-descriptions-item>
                 <el-descriptions-item label="依据榜单">{{ (row.evidence?.rankings || []).join('、') || '—' }}</el-descriptions-item>
               </el-descriptions>
               <div class="nf-card-title mt-12">评分维度</div>
@@ -59,10 +60,11 @@
         <el-table-column label="排名" width="70">
           <template #default="{ row }">{{ row.ranking ?? '—' }}</template>
         </el-table-column>
-        <el-table-column label="标题" min-width="200" show-overflow-tooltip>
+        <el-table-column label="标题" min-width="200">
           <template #default="{ row }">
             <b>{{ row.title }}</b>
             <div class="text-muted">{{ row.genre || '—' }} · 第{{ row.round ?? '?' }}轮 · {{ row.batch_id }}</div>
+            <ModelBadge :source="row" show-missing />
           </template>
         </el-table-column>
         <el-table-column label="总分" width="90" sortable :sort-method="(a: any, b: any) => (a.total_score || 0) - (b.total_score || 0)">
@@ -125,6 +127,9 @@
           <el-table-column label="标题" prop="title" min-width="180" show-overflow-tooltip />
           <el-table-column label="题材" width="120" prop="genre" />
           <el-table-column label="总分" width="90" prop="total_score" />
+          <el-table-column label="生成模型" min-width="200">
+            <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+          </el-table-column>
         </el-table>
         <div class="nf-card-title mt-12">全部候选</div>
         <el-table :data="generateResult.candidates || []" size="small" max-height="300">
@@ -134,6 +139,9 @@
           <el-table-column label="总分" width="90" prop="total_score" />
           <el-table-column label="状态" width="120">
             <template #default="{ row }"><StatusTag :value="row.status" /></template>
+          </el-table-column>
+          <el-table-column label="生成模型" min-width="200">
+            <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
           </el-table-column>
         </el-table>
       </template>
@@ -170,6 +178,7 @@ import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const items = ref<any[]>([])

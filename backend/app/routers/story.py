@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..agents import plot_agent, world_builder_agent
+from ..attribution import ensure_attribution
 from ..db import Database
 from ..deps import get_db, ok
 from ..utils import new_id, now, page_args, paged, serialize
@@ -34,6 +35,21 @@ class BibleUpdate(BaseModel):
 @router.get("/projects/{project_id}/bible")
 async def get_bible(project_id: str, db: Database = Depends(get_db)):
     b = await db.col("story_bibles").find_one({"project_id": project_id})
+    if b:
+        item = serialize(b)
+        if b.get("plan"):
+            item["plan_attribution"] = serialize(await ensure_attribution(
+                db, {**b, "model_attribution": b.get("plan_attribution")},
+                agent="chief_editor", task_type="plan_novel"))
+        if b.get("world_background") or b.get("rules"):
+            item["bible_attribution"] = serialize(await ensure_attribution(
+                db, {**b, "model_attribution": b.get("bible_attribution")},
+                agent="world_builder", task_type="world_building"))
+        if b.get("planned_characters"):
+            item["characters_attribution"] = serialize(await ensure_attribution(
+                db, {**b, "model_attribution": b.get("characters_attribution")},
+                agent="character_designer", task_type="characters"))
+        return ok(item)
     return ok(serialize(b) if b else {"project_id": project_id, "world_background": "", "rules": [], "locations": [],
                                       "organizations": [], "history": [], "unresolved_conflicts": [], "version": 0,
                                       "empty": True})
@@ -70,10 +86,12 @@ async def generate_bible(project_id: str, db: Database = Depends(get_db)):
         wb = await world_builder_agent(db, project, plan)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"世界观生成失败：{str(e)[:200]}")
+    wb_attribution = wb.pop("_model_attribution", None)
     fields = {k: wb.get(k) for k in ("world_background", "power_system", "rules", "locations", "organizations",
                                       "history", "style_guide", "unresolved_conflicts")}
     await db.col("story_bibles").update_one({"project_id": project_id}, {
-        "$set": {**fields, "society": wb.get("society", ""), "version": int(b.get("version", 0)) + 1, "updated_at": now()},
+        "$set": {**fields, "society": wb.get("society", ""), "bible_attribution": wb_attribution,
+                 "version": int(b.get("version", 0)) + 1, "updated_at": now()},
         "$setOnInsert": {"_id": new_id("bible_"), "project_id": project_id, "facts": [], "plan": {},
                          "created_at": now()}}, upsert=True)
     return ok(serialize(await db.col("story_bibles").find_one({"project_id": project_id})), "故事圣经已生成")
@@ -328,7 +346,12 @@ async def list_plans(project_id: str, page: int = 1, page_size: int = 20, status
         q["status"] = status
     total = await db.col("chapter_plans").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = [serialize(p) async for p in db.col("chapter_plans").find(q).sort("chapter_number", 1).skip(skip).limit(limit)]
+    items = []
+    async for plan_doc in db.col("chapter_plans").find(q).sort("chapter_number", 1).skip(skip).limit(limit):
+        item = serialize(plan_doc)
+        item["model_attribution"] = serialize(await ensure_attribution(
+            db, plan_doc, agent="plot_planner", task_type="plot_plan"))
+        items.append(item)
     return ok(paged(items, total, page, page_size))
 
 
@@ -360,6 +383,7 @@ async def generate_plans(project_id: str, payload: PlanGenerateIn, db: Database 
         pp = await plot_agent(db, project, plan, bible, chars, arcs, existing, start_chapter=numbers[0], count=len(numbers))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"章节计划生成失败：{str(e)[:200]}")
+    pp_attribution = pp.pop("_model_attribution", None) if isinstance(pp, dict) else None
     saved = 0
     for p in (pp.get("plans") or [])[:len(numbers)]:
         try:
@@ -373,7 +397,8 @@ async def generate_plans(project_id: str, payload: PlanGenerateIn, db: Database 
             {"$set": {"title": p.get("title", f"第{cn}章"), "goal": p.get("goal", ""), "summary": p.get("summary", ""),
                       "scenes": p.get("scenes", []), "key_events": p.get("key_events", []),
                       "character_focus": p.get("character_focus", []), "foreshadow_actions": p.get("foreshadow_actions", []),
-                      "ending_hook": p.get("ending_hook", ""), "updated_at": now()},
+                      "ending_hook": p.get("ending_hook", ""),
+                      "model_attribution": pp_attribution, "updated_at": now()},
              "$setOnInsert": {"_id": new_id("plan_"), "project_id": project_id, "chapter_number": cn,
                               "status": "planned", "created_at": now()}}, upsert=True)
         saved += 1

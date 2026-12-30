@@ -198,6 +198,8 @@ async def ops_advice(payload: AdviceIn, db: Database = Depends(get_db)):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"运营分析失败：{str(e)[:200]}")
     doc = {"_id": new_id("ops_"), "project_id": payload.project_id, "advice": advice,
+           "model_attribution": advice.pop("_model_attribution", None)
+           if isinstance(advice, dict) else None,
            "based_on_metrics": len(metrics), "cost_summary": cost_summary, "created_at": now()}
     await db.col("ops_reports").insert_one(doc)
     return ok(serialize(doc), "运营分析建议已生成")

@@ -324,6 +324,15 @@ body,
   -webkit-overflow-scrolling: touch;
 }
 
+/* 模型徽标行：移动端换行不挤压 */
+.nf-model-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  max-width: 100%;
+}
+
 .text-muted {
   color: #8a92a6;
   font-size: 12px;

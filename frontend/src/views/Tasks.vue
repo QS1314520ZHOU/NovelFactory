@@ -141,6 +141,12 @@
           <div class="nf-card-title mt-12">智能体运行记录（{{ (detail.runs || []).length }}）</div>
           <el-table :data="detail.runs || []" size="small" max-height="240">
             <el-table-column label="智能体" width="150"><template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template></el-table-column>
+            <el-table-column label="阶段" width="130">
+              <template #default="{ row }">{{ labelOf(STAGE_LABELS, row.stage) }}</template>
+            </el-table-column>
+            <el-table-column label="使用模型" min-width="210">
+              <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+            </el-table-column>
             <el-table-column label="状态" width="110">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
             </el-table-column>
@@ -153,19 +159,38 @@
           </el-table>
           <EmptyHint v-if="!(detail.runs || []).length" text="暂无运行记录" />
 
+          <ModelSummary
+            class="mt-12"
+            title="本任务模型汇总"
+            :summary="detail.model_summary || detail.model_composition"
+            :calls="detail.llm_calls || []"
+          />
+
           <div class="nf-card-title mt-12">模型调用（{{ (detail.llm_calls || []).length }}）</div>
           <el-table :data="detail.llm_calls || []" size="small" max-height="260">
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
-            <el-table-column label="模型" width="150" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.model_display_name || row.model_name || '—' }}</template>
+            <el-table-column label="智能体 / 阶段" min-width="150">
+              <template #default="{ row }">
+                {{ labelOf(AGENT_LABELS, row.agent) }}
+                <div class="text-muted">{{ labelOf(STAGE_LABELS, row.stage || row.task_type) }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="模型" min-width="210">
+              <template #default="{ row }"><ModelBadge :source="row" label="" show-missing /></template>
             </el-table-column>
             <el-table-column label="词元量" width="110">
               <template #default="{ row }">{{ fmtNum(row.total_tokens) }}</template>
             </el-table-column>
             <el-table-column label="成本" width="100">
               <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
+            </el-table-column>
+            <el-table-column label="耗时" width="100">
+              <template #default="{ row }">{{ row.latency_ms ? fmtNum(row.latency_ms) + ' 毫秒' : '—' }}</template>
+            </el-table-column>
+            <el-table-column label="尝试" width="80">
+              <template #default="{ row }">{{ row.attempts ?? row.attempt ?? '—' }}</template>
             </el-table-column>
             <el-table-column label="成功" width="80">
               <template #default="{ row }"><StatusTag :value="row.success" /></template>
@@ -218,6 +243,8 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import ModelSummary from '../components/ModelSummary.vue'
 
 const loading = ref(false)
 const route = useRoute()

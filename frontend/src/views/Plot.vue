@@ -51,6 +51,9 @@
                   {{ row.start_chapter ?? '—' }} ~ {{ row.planned_end_chapter ?? '—' }}
                 </template>
               </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
+              </el-table-column>
               <el-table-column label="操作" width="140" fixed="right">
                 <template #default="{ row }">
                   <el-button size="small" type="primary" text @click="openArc(row)">编辑</el-button>
@@ -91,6 +94,9 @@
               </el-table-column>
               <el-table-column label="状态" width="110">
                 <template #default="{ row }"><StatusTag :value="row.status" /></template>
+              </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
               </el-table-column>
               <el-table-column label="操作" width="90" fixed="right">
                 <template #default="{ row }">
@@ -134,6 +140,9 @@
               <el-table-column label="状态" width="120">
                 <template #default="{ row }"><StatusTag :value="row.status" /></template>
               </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
+              </el-table-column>
               <el-table-column label="操作" width="140" fixed="right">
                 <template #default="{ row }">
                   <el-button size="small" type="primary" text @click="openFs(row)">编辑</el-button>
@@ -161,6 +170,9 @@
               </el-table-column>
               <el-table-column label="详情" min-width="260" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.description || row.detail || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
               </el-table-column>
             </el-table>
             <EmptyHint v-if="!loading && !events.length" text="暂无剧情事件" />
@@ -199,6 +211,9 @@
                 <template #default="{ row }">
                   <el-tag size="small" type="success">{{ (row.foreshadow_changes || []).length }} 条</el-tag>
                 </template>
+              </el-table-column>
+              <el-table-column label="生成模型" min-width="200">
+                <template #default="{ row }"><ModelBadge :source="row" /></template>
               </el-table-column>
               <el-table-column label="查看" width="90">
                 <template #default="{ row }">
@@ -292,7 +307,10 @@
     <!-- 记忆详情 -->
     <el-dialog v-model="memVisible" title="记忆详情" width="820px">
       <template v-if="memCurrent">
-        <div class="nf-card-title">摘要</div>
+        <div class="nf-card-title">
+          <span>摘要</span>
+          <ModelBadge :source="memCurrent" />
+        </div>
         <div class="nf-prose" style="max-height: 160px">{{ memCurrent.summary || '暂无数据' }}</div>
         <div class="nf-card-title mt-12">事实（{{ (memCurrent.facts || []).length }}）</div>
         <JsonBlock :value="memCurrent.facts || []" />
@@ -319,6 +337,7 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const pid = ref('')

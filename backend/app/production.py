@@ -652,7 +652,8 @@ async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: st
                                 chapter_number: int, version_number: int, title: str,
                                 text: str, issues: list[dict], task_id: str | None,
                                 settings: dict, det_issues: list[dict],
-                                protected_terms=None) -> dict:
+                                protected_terms=None,
+                                model_attribution: dict | None = None) -> dict:
     """质量达标后的轻量校对修正：错别字不整章返工、不重跑三路审查。
 
     能唯一定位的 typo 自动替换并落新版本（source=typo_correction，记录
@@ -708,7 +709,9 @@ async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: st
         db, chapter_id, project_id, chapter_number, new_ver_no, title, new_text,
         "typo_correction", task_id,
         extra={"typo_corrections": applied, "typo_unresolved": skipped,
-               "source_version": version_number})
+               "source_version": version_number,
+               "model_attribution": model_attribution,
+               "proofread_by": "质量审查模型提出错别字、系统确定性替换"})
     # 幂等重入：同版本号已有版本但内容不一致（非本修正产生）时不冒充
     if ver.get("content") != new_text:
         return {"applied": [], "version_number": version_number, "version_id": None,
@@ -1018,10 +1021,15 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
             "created_at": now(), "updated_at": now()}},
         upsert=True)
     # 5) 后半章正文版本 + 章节文档（确定性 ID，重复触发复用）
+    _src_ver = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id, "version_number": ver_no},
+        {"model_attribution": 1})
+    _split_attr = (_src_ver or {}).get("model_attribution")
     new_ver = await _add_version(db, new_chapter_id, project_id, new_number, 1,
                                  f"{title}（续）", point["part2"], "auto_split", task_id,
                                  {"split_from_chapter": chapter_number,
-                                  "split_source_version": ver_no},
+                                  "split_source_version": ver_no,
+                                  "model_attribution": _split_attr},
                                  fencing=fencing)
     _existing_new = await db.col("chapters").find_one({"_id": new_chapter_id})
     if _existing_new and _existing_new.get("status") in ARCHIVED_STATUSES:
@@ -1052,7 +1060,8 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
     part1_ver = await _add_version(db, chapter_id, project_id, chapter_number,
                                    part1_ver_no, title, point["part1"], "auto_split",
                                    task_id, {"split_to_chapter": new_number,
-                                             "split_source_version": ver_no},
+                                             "split_source_version": ver_no,
+                                             "model_attribution": _split_attr},
                                    fencing=fencing)
     checkpoint.update({
         "current_content": part1_ver.get("content", point["part1"]),
@@ -1265,6 +1274,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     stage = "draft"
                 elif not checkpoint.get("scene_plan"):
                     sp = await scene_plan_agent(db, ctx, task_id)
+                    if isinstance(sp, dict):
+                        checkpoint["scene_plan_attribution"] = sp.pop(
+                            "_model_attribution", None)
                     checkpoint["scene_plan"] = sp.get("scenes", []) if isinstance(sp, dict) else sp
                     await save()
                 checkpoint["stage"] = "draft"
@@ -1286,6 +1298,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     draft = await writer_agent(db, ctx, scene_plan, task_id)
                     ver = await _add_version(db, chapter_id, project_id, chapter_number, 1,
                                              draft["title"], draft["content"], "draft", task_id,
+                                             {"model_attribution": draft.get("model_attribution"),
+                                              "scene_plan_attribution": checkpoint.get("scene_plan_attribution")},
                                              fencing=_expect())
                     if ver.get("content") != draft["content"]:
                         # v1 被并发其他任务占用：新稿落到最新版之后，不冒充旧稿
@@ -1294,7 +1308,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         ver_no = int(_lv.get("version_number") or 1) + 1
                         ver = await _add_version(db, chapter_id, project_id, chapter_number,
                                                  ver_no, draft["title"], draft["content"],
-                                                 "draft", task_id, fencing=_expect())
+                                                 "draft", task_id,
+                                                 {"model_attribution": draft.get("model_attribution")},
+                                                 fencing=_expect())
                     else:
                         ver_no = 1
                     draft = {**draft, "title": ver.get("title", draft["title"]),
@@ -1362,6 +1378,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                                     checkpoint.get("pending_issues", []), rnd, task_id,
                                                     polish=_is_polish)
                         _ver_extra = {"round": rnd, "polish": _is_polish,
+                                      "model_attribution": draft.get("model_attribution"),
                                       "changes": draft.get("changes", []),
                                       "addressed_issues": checkpoint.get("pending_issues", [])}
                         ver = await _add_version(
@@ -1530,6 +1547,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                                 "llm_total": _prev_rev.get("total", 0),
                                 "issues": [], "summary": _prev_rev.get("summary", ""),
                                 "llm": _prev_rev.get("model") or {}, "_reused": True,
+                                "model_attribution": _prev_rev.get("model_attribution"),
                                 "_prev_issues": _prev_rev.get("issues", [])}
                     return await _leg(quality_review_agent(
                         db, ctx, text, title, task_id=task_id, round_no=round_no,
@@ -1540,6 +1558,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         return {"issues": [], "risk_level": _prev_orig.get("risk_level", "低"),
                                 "similarities": _prev_orig.get("similarities", []),
                                 "summary": _prev_orig.get("summary", ""), "_reused": True,
+                                "model_attribution": _prev_orig.get("model_attribution"),
                                 "_prev_issues": _prev_orig.get("issues", []),
                                 "_prev_passed": _prev_orig.get("passed")}
                     return await _leg(originality_review_agent(
@@ -1552,6 +1571,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         return {"passed": _prev_comp.get("passed"), "violations": [],
                                 "risk_level": _prev_comp.get("risk_level", "低"),
                                 "summary": _prev_comp.get("summary", ""), "_reused": True,
+                                "model_attribution": _prev_comp.get("model_attribution"),
                                 "_prev_violations": _prev_comp.get("violations", [])}
                     return await _leg(compliance_review_agent(
                         db, ctx, text, task_id=task_id, round_no=round_no,
@@ -1610,6 +1630,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "model": {"model_config_id": q["llm"].get("model_config_id"),
                                   "model_name": q["llm"].get("model_name"),
                                   "call_id": q["llm"].get("call_id")},
+                        "model_attribution": q.get("model_attribution"),
                         "created_at": now(),
                     }
                     await _upsert_preserve(db, "reviews", review_doc)
@@ -1659,6 +1680,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "coverage": o.get("coverage") or (_prev_orig or {}).get("coverage"),
                         "notes": "本检测基于 8-gram 片段重合与模型审查，仅用于风险提示，不构成绝对原创证明。",
                         "summary": o.get("summary", ""), "created_at": now(),
+                        "model_attribution": o.get("model_attribution"),
                     }
                     await _upsert_preserve(db, "originality_checks", orig_doc)
 
@@ -1692,6 +1714,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "violations": violations, "prefilter_hits": pre_hits, "summary": c.get("summary", ""),
                         "coverage": c.get("coverage") or (_prev_comp or {}).get("coverage"),
                         "resolution": None, "created_at": now(),
+                        "model_attribution": c.get("model_attribution"),
                     }
                     await _upsert_preserve(db, "compliance_checks", comp_doc,
                                            preserve=("resolution",))
@@ -1954,7 +1977,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         chapter_number=chapter_number, version_number=ver_no,
                         title=title, text=text, issues=issues, task_id=task_id,
                         settings=settings, det_issues=det_issues,
-                        protected_terms=protected)
+                        protected_terms=protected,
+                        model_attribution=(review_doc or {}).get("model_attribution"))
                     if typo_res["applied"]:
                         checkpoint["current_content"] = typo_res["content"]
                         checkpoint["current_version_id"] = typo_res["version_id"]
@@ -2026,6 +2050,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "new_characters": mem.get("new_characters", []),
                         "unresolved_conflicts": mem.get("unresolved_conflicts", []),
                         "coverage": mem.get("coverage"), "created_at": now(),
+                        "model_attribution": mem.get("_model_attribution"),
                     }
                     try:
                         await db.col("story_memories").insert_one(mem_doc)
@@ -2312,7 +2337,8 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     "foreshadow_changes": mem.get("foreshadow_changes", []),
                     "review_ids": [r["_id"] async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)],
                     "model_records": [r async for r in db.col("agent_runs").find({"task_id": task_id}, {
-                        "agent": 1, "model_name": 1, "model_config_id": 1, "call_id": 1, "cost": 1, "created_at": 1})],
+                        "agent": 1, "model_name": 1, "model_config_id": 1, "call_id": 1, "cost": 1,
+                        "model_attribution": 1, "created_at": 1})],
                     "originality_check_id": checkpoint.get("originality_check_id"),
                     "compliance_check_id": checkpoint.get("compliance_check_id"),
                     # 归档时预计算原创性 8-gram 哈希，后续审查按索引取候选

@@ -48,6 +48,9 @@
         <el-table-column label="摘要" min-width="240" show-overflow-tooltip>
           <template #default="{ row }">{{ row.summary || '暂无数据' }}</template>
         </el-table-column>
+        <el-table-column label="审查模型" min-width="210">
+          <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+        </el-table-column>
         <el-table-column label="处理结果" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
             <template v-if="row.resolution">
@@ -84,6 +87,7 @@
               {{ detail.resolution ? labelOf(RESOLUTION_LABELS, detail.resolution.action) : '未处理' }}
             </el-descriptions-item>
             <el-descriptions-item label="摘要" :span="2">{{ detail.summary || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="审查模型" :span="2"><ModelBadge :source="detail" show-missing /></el-descriptions-item>
           </el-descriptions>
 
           <div class="nf-card-title mt-12">违规项（{{ (detail.violations || []).length }}）</div>
@@ -162,6 +166,7 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const items = ref<any[]>([])

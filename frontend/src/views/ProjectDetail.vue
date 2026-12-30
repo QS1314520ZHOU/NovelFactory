@@ -49,6 +49,19 @@
       </div>
 
 
+      <div v-if="hasModelSummary(project) || hasModelSummary(overview) || projectAttributions.length" class="nf-card" style="margin-bottom: 16px">
+        <ModelSummary title="本项目模型构成" :source="hasModelSummary(project) ? project : overview" />
+        <div v-if="projectAttributions.length" class="nf-model-badge-row" :style="hasModelSummary(project) || hasModelSummary(overview) ? 'margin-top: 10px' : ''">
+          <span class="text-muted">内容生成模型</span>
+          <ModelBadge
+            v-for="a in projectAttributions"
+            :key="a.label"
+            :attribution="a.attribution"
+            :label="a.label"
+          />
+        </div>
+      </div>
+
       <div class="nf-card" style="margin-bottom: 16px">
         <div class="nf-card-title">自动续写（默认关闭，有界）</div>
         <el-form label-width="160px" size="default">
@@ -146,7 +159,10 @@
           </div>
           <el-table :data="overview.recent_chapters || []" size="small" @row-click="(r: any) => $router.push('/chapters')" style="cursor: pointer">
             <el-table-column label="章节" min-width="170" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.volume_display_name ? row.volume_display_name + ' · ' : '' }}第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}</template>
+              <template #default="{ row }">
+                {{ row.volume_display_name ? row.volume_display_name + ' · ' : '' }}第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}
+                <div><ModelBadge :source="row" /></div>
+              </template>
             </el-table-column>
             <el-table-column label="状态" width="140">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -292,8 +308,27 @@ import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import ModelSummary from '../components/ModelSummary.vue'
+import { hasAttributionField, hasModelSummary, pickAttribution } from '../modelAttribution'
 
 const route = useRoute()
+const projectAttributions = computed(() => {
+  const defs: { label: string; fields: string[] }[] = [
+    { label: '项目策划', fields: ['plan_attribution'] },
+    { label: '世界观', fields: ['bible_attribution', 'world_attribution'] },
+    { label: '人物', fields: ['characters_attribution', 'character_attribution'] },
+    { label: '章节计划', fields: ['chapter_plans_attribution', 'chapter_plan_attribution'] },
+  ]
+  const out: { label: string; attribution: any }[] = []
+  for (const d of defs) {
+    const src = hasAttributionField(project.value, d.fields) ? project.value : overview.value
+    const attribution = pickAttribution(src, d.fields)
+    if (attribution) out.push({ label: d.label, attribution })
+  }
+  return out
+})
+
 const projectId = computed(() => String(route.params.id || ''))
 
 const loading = ref(false)

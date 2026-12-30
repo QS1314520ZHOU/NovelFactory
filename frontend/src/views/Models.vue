@@ -2,7 +2,7 @@
   <div>
     <PageHeader
       title="模型管理"
-      description="模型配置、能力探测、健康检查与任务类型模型分配；API Key 仅加密保存，界面永不显示明文"
+      description="模型配置、能力探测、健康检查与任务类型模型分配；「配置分配」是预先指定的模型，「实际使用」是真实调用记录，两者分开看；API Key 仅加密保存，界面永不显示明文"
     >
       <template #actions>
         <el-button type="primary" @click="openCreate">新增模型</el-button>
@@ -17,6 +17,10 @@
             <el-table-column label="名称" min-width="150" show-overflow-tooltip>
               <template #default="{ row }">
                 <b>{{ row.name }}</b>
+                <el-tag size="small" :type="row.role === 'backup' ? 'warning' : 'success'" style="margin-left: 6px">
+                  {{ labelOf(MODEL_ROLE_LABELS, row.role || 'primary') }}模型
+                </el-tag>
+                <el-tag v-if="row.is_default" size="small" type="warning" style="margin-left: 4px">默认</el-tag>
                 <div class="text-muted">{{ row._id }}</div>
               </template>
             </el-table-column>
@@ -36,11 +40,6 @@
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="默认" width="70">
-              <template #default="{ row }">
-                <el-tag v-if="row.is_default" size="small" type="warning">默认</el-tag>
-              </template>
-            </el-table-column>
             <el-table-column label="启用" width="80">
               <template #default="{ row }">
                 <el-switch :model-value="row.enabled" @change="toggleEnabled(row)" />
@@ -49,10 +48,28 @@
             <el-table-column label="健康" width="110">
               <template #default="{ row }"><StatusTag :value="row.health_status" /></template>
             </el-table-column>
-            <el-table-column label="调用/成本" width="140">
+            <el-table-column label="配置分配" min-width="190">
               <template #default="{ row }">
-                {{ fmtNum(row.usage?.calls) }} 次<br />
-                <span class="text-muted">{{ fmtCost(row.usage?.cost) }}</span>
+                <template v-if="assignedTasks(row).length">
+                  <el-tag v-for="t in assignedTasks(row)" :key="t" size="small" style="margin: 2px 4px 2px 0">
+                    {{ labelOf(TASK_TYPE_LABELS, t) }}
+                  </el-tag>
+                </template>
+                <span v-else class="text-muted">{{ row.is_default ? '默认模型（未指定任务跟随它）' : '未被分配任务' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="实际使用" min-width="190">
+              <template #default="{ row }">
+                <template v-if="actualUsage(row)">
+                  {{ fmtNum(actualUsage(row).calls) }} 次调用
+                  <span class="text-muted">· {{ fmtCost(actualUsage(row).cost) }}</span>
+                  <div class="text-muted">
+                    最近使用 {{ actualUsage(row).lastUsedAt ? fmtTime(actualUsage(row).lastUsedAt) : '未记录' }}
+                    <span v-if="actualUsage(row).failureRate != null"> · 失败率 {{ actualUsage(row).failureRate.toFixed(1) }}%</span>
+                    <span v-if="actualUsage(row).fallbackCalls"> · 备用切换 {{ fmtNum(actualUsage(row).fallbackCalls) }} 次</span>
+                  </div>
+                </template>
+                <span v-else class="text-muted">暂无实际调用记录</span>
               </template>
             </el-table-column>
             <el-table-column label="上下文/输出" width="130">
@@ -79,16 +96,44 @@
       <el-tab-pane label="任务模型分配" name="assignments">
         <div class="nf-card">
           <div class="nf-card-title">
-            <span>每个任务类型可指定模型，留空表示“跟随默认”</span>
+            <span>配置分配：每个任务类型可指定模型，留空表示“跟随默认”；实际使用以真实调用记录为准，备用切换时两者会不一致</span>
             <el-button size="small" type="primary" :loading="assignSaving" @click="saveAssignments">保存分配</el-button>
           </div>
           <el-table :data="taskTypes" size="small">
             <el-table-column label="任务类型" prop="label" min-width="220" />
-            <el-table-column label="分配模型" min-width="260">
+            <el-table-column label="配置分配模型" min-width="260">
               <template #default="{ row }">
                 <el-select v-model="assignments[row.key]" clearable placeholder="跟随默认" style="width: 100%">
-                  <el-option v-for="m in models" :key="m._id" :label="`${m.name}（${m.model_name}）`" :value="m._id" />
+                  <el-option
+                    v-for="m in models"
+                    :key="m._id"
+                    :label="`${m.name}（${m.model_name}）· ${labelOf(MODEL_ROLE_LABELS, m.role || 'primary')}`"
+                    :value="m._id"
+                  />
                 </el-select>
+                <div v-if="assignedModel(row.key)" class="text-muted" style="margin-top: 4px">
+                  {{ assignedModel(row.key).model_name }} ·
+                  {{ labelOf(MODEL_ROLE_LABELS, assignedModel(row.key).role || 'primary') }}模型
+                  <span v-if="assignedModel(row.key).is_default">· 默认</span>
+                </div>
+                <div v-else class="text-muted" style="margin-top: 4px">跟随默认模型</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="实际使用" min-width="230">
+              <template #default="{ row }">
+                <template v-if="assignmentActual(row.key)">
+                  <ModelBadge
+                    v-if="assignmentActual(row.key).attribution"
+                    :attribution="assignmentActual(row.key).attribution"
+                    label=""
+                  />
+                  <div class="text-muted">
+                    <span v-if="assignmentActual(row.key).calls != null">{{ fmtNum(assignmentActual(row.key).calls) }} 次调用</span>
+                    <span v-if="assignmentActual(row.key).cost != null"> · {{ fmtCost(assignmentActual(row.key).cost) }}</span>
+                    <span v-if="assignmentActual(row.key).lastUsedAt"> · 最近 {{ fmtTime(assignmentActual(row.key).lastUsedAt) }}</span>
+                  </div>
+                </template>
+                <span v-else class="text-muted">暂无实际调用记录</span>
               </template>
             </el-table-column>
           </el-table>
@@ -225,12 +270,13 @@
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { del, get, post, put } from '../api'
-import { fmtCost, fmtNum } from '../format'
-import { labelOf, FIELD_LABELS, PROVIDER_LABELS } from '../labels'
+import { fmtCost, fmtNum, fmtTime } from '../format'
+import { labelOf, FIELD_LABELS, MODEL_ROLE_LABELS, PROVIDER_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
 const tab = ref('models')
@@ -238,6 +284,10 @@ const models = ref<any[]>([])
 const taskTypes = ref<any[]>([])
 const providerTypes = ref<{ value: string; label: string }[]>([])
 const assignments = ref<Record<string, string>>({})
+/** 后端 assignments 原始形状（值可能是模型 id，也可能是含实际使用的对象） */
+const assignmentsRaw = ref<any>({})
+/** 后端 actual_usage 原始形状（按模型或按任务类型，防御式读取） */
+const actualUsageRaw = ref<any>(null)
 const defaultModelId = ref('')
 const assignSaving = ref(false)
 
@@ -261,13 +311,128 @@ async function load() {
     models.value = data?.items || []
     taskTypes.value = data?.task_types || []
     providerTypes.value = data?.provider_types || []
-    assignments.value = { ...(data?.assignments || {}) }
+    assignmentsRaw.value = data?.assignments || {}
+    assignments.value = normalizeAssignments(data?.assignments)
+    actualUsageRaw.value = data?.actual_usage ?? null
     defaultModelId.value = data?.default_model_id || ''
   } catch (e) {
     /* 拦截器已提示 */
   } finally {
     loading.value = false
   }
+}
+
+/** assignments 值防御式归一为模型 id（字符串 / {model_config_id|model_id|id} / {model:{_id}}） */
+function assignmentModelId(v: any): string {
+  if (!v) return ''
+  if (typeof v === 'string') return v
+  return String(v.model_config_id || v.model_id || v.id || v._id || v.model?._id || v.model?.id || '')
+}
+
+function normalizeAssignments(raw: any): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) {
+      const id = assignmentModelId(v)
+      if (id) out[k] = id
+    }
+  }
+  return out
+}
+
+function assignedModel(taskKey: string): any {
+  const id = assignments.value[taskKey]
+  return models.value.find((m: any) => m._id === id) || null
+}
+
+/** 该模型被配置分配到的任务类型 */
+function assignedTasks(model: any): string[] {
+  const fromRow = model?.configured_for || model?.assignments || model?.assigned_task_types || model?.task_types
+  if (Array.isArray(fromRow) && fromRow.length) {
+    return fromRow.map((t: any) => (typeof t === 'string' ? t : t?.task_type || t?.key || '')).filter(Boolean)
+  }
+  return Object.entries(assignments.value)
+    .filter(([, id]) => id === model?._id)
+    .map(([k]) => k)
+}
+
+interface ActualUsage {
+  calls: number | null
+  cost: number | null
+  lastUsedAt: string
+  failureRate: number | null
+  fallbackCalls: number | null
+  attribution: any
+}
+
+function toActualUsage(raw: any): ActualUsage | null {
+  if (!raw || typeof raw !== 'object') return null
+  const num = (v: any) => (v == null || v === '' || isNaN(Number(v)) ? null : Number(v))
+  const calls = num(raw.calls ?? raw.call_count ?? raw.total_calls ?? raw.count)
+  const failed = num(raw.failed_calls ?? raw.failures ?? raw.failed)
+  let failureRate = num(raw.failure_rate ?? raw.fail_rate)
+  if (failureRate != null && failureRate <= 1) failureRate *= 100
+  if (failureRate == null && failed != null && calls) failureRate = (failed / calls) * 100
+  const attribution =
+    raw.model_attribution ||
+    (raw.model_name || raw.model_display_name
+      ? {
+          model_name: raw.model_name,
+          model_display_name: raw.model_display_name,
+          provider_label: raw.provider_label,
+          fallback_used: raw.fallback_used,
+          recorded: raw.recorded,
+        }
+      : null)
+  if (!attribution && (calls == null || calls === 0)) return null
+  return {
+    calls,
+    cost: num(raw.cost ?? raw.total_cost ?? raw.estimated_cost),
+    lastUsedAt: String(raw.last_used_at || raw.last_called_at || raw.latest_at || raw.last_call_at || raw.recent_used_at || ''),
+    failureRate,
+    fallbackCalls: num(raw.fallback_calls ?? raw.fallback_count),
+    attribution,
+  }
+}
+
+/** 每模型实际使用：行内 actual_usage/usage 优先，其次顶层 actual_usage 按 id/模型名查 */
+function actualUsage(model: any): ActualUsage | null {
+  const own = toActualUsage(model?.actual_usage) || toActualUsage(model?.usage)
+  if (own) return own
+  const top = actualUsageRaw.value
+  if (Array.isArray(top)) {
+    const hit = top.find(
+      (x: any) =>
+        x?.model_config_id === model?._id || x?.model_id === model?._id || x?._id === model?._id ||
+        x?.model_name === model?.model_name,
+    )
+    return toActualUsage(hit)
+  }
+  if (top && typeof top === 'object') {
+    return toActualUsage(top[model?._id] || top[model?.model_name] || top.by_model?.[model?.model_name])
+  }
+  return null
+}
+
+/** 每任务类型实际使用：assignments 原始对象内嵌、或顶层 actual_usage 按任务查 */
+function assignmentActual(taskKey: string): ActualUsage | null {
+  const rawAssign = assignmentsRaw.value?.[taskKey]
+  if (rawAssign && typeof rawAssign === 'object') {
+    const hit = toActualUsage(rawAssign.actual_usage) || toActualUsage(rawAssign.usage)
+    if (hit) return hit
+  }
+  const top = actualUsageRaw.value
+  if (Array.isArray(top)) {
+    return toActualUsage(top.find((x: any) => x?.task_type === taskKey || x?.key === taskKey))
+  }
+  if (top && typeof top === 'object') {
+    return (
+      toActualUsage(top[taskKey]) ||
+      toActualUsage(top.by_task_type?.[taskKey]) ||
+      toActualUsage(top.by_task?.[taskKey])
+    )
+  }
+  return null
 }
 
 function baseForm() {

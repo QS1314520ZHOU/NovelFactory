@@ -40,6 +40,9 @@
             <el-table-column label="章节数" width="90">
               <template #default="{ row }">{{ row.chapter_count ?? '—' }}</template>
             </el-table-column>
+            <el-table-column label="元数据模型" min-width="200">
+              <template #default="{ row }"><ModelBadge :source="row" :fields="['meta_attribution', 'model_attribution', 'publishing_attribution']" /></template>
+            </el-table-column>
             <el-table-column label="创建时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -102,6 +105,9 @@
             <el-table-column label="失败原因" min-width="200" show-overflow-tooltip>
               <template #default="{ row }">{{ row.failure_reason || '—' }}</template>
             </el-table-column>
+            <el-table-column label="元数据模型" min-width="200">
+              <template #default="{ row }"><ModelBadge :source="row" :fields="['meta_attribution', 'model_attribution', 'publishing_attribution']" /></template>
+            </el-table-column>
             <el-table-column label="更新时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.updated_at || row.created_at) }}</template>
             </el-table-column>
@@ -145,6 +151,9 @@
             <el-descriptions-item label="状态"><StatusTag :value="jobDetail.status" /></el-descriptions-item>
             <el-descriptions-item label="章节数">{{ (jobDetail.records || []).length }}</el-descriptions-item>
             <el-descriptions-item label="包路径" :span="2">{{ jobDetail.package_path || '尚未生成' }}</el-descriptions-item>
+            <el-descriptions-item label="元数据模型" :span="2">
+              <ModelBadge :source="jobDetail" :fields="['meta_attribution', 'model_attribution', 'publishing_attribution']" show-missing />
+            </el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(jobDetail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="更新时间">{{ fmtTime(jobDetail.updated_at) }}</el-descriptions-item>
           </el-descriptions>
@@ -178,8 +187,11 @@
         <template v-if="pkg">
           <div class="notice-banner">{{ pkg.note || '自动发布不可用，需人工在官方作者后台发布。' }}</div>
           <el-descriptions :column="2" border size="small" style="margin-bottom: 12px">
+            <el-descriptions-item label="元数据生成模型" :span="2">
+              <ModelBadge :source="pkg" :fields="['meta_attribution', 'model_attribution', 'publishing_attribution']" show-missing />
+            </el-descriptions-item>
             <el-descriptions-item label="元数据">
-              <JsonBlock :value="pkg.meta || {}" />
+              <JsonBlock :value="omitAttribution(pkg.meta || {})" />
             </el-descriptions-item>
             <el-descriptions-item label="检查结果">
               <JsonBlock :value="pkg.checks || {}" />
@@ -203,7 +215,21 @@
             </el-table-column>
           </el-table>
           <div class="nf-card-title mt-12">发布清单</div>
-          <JsonBlock :value="pkg.manifest || {}" />
+          <JsonBlock :value="omitAttribution(pkg.manifest || {})" />
+          <template v-if="(pkg.manifest?.chapters || pkg.chapters || []).some((c: any) => c.model_attribution)">
+            <div class="nf-card-title mt-12">各章写作模型</div>
+            <el-table :data="pkg.manifest?.chapters || pkg.chapters || []" size="small" max-height="240">
+              <el-table-column label="章" width="80">
+                <template #default="{ row }">第{{ row.chapter_number ?? '—' }}章</template>
+              </el-table-column>
+              <el-table-column label="标题" min-width="180" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.title || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="写作模型" min-width="210">
+                <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+              </el-table-column>
+            </el-table>
+          </template>
           <div class="nf-card-title mt-12">文件列表（{{ (pkg.files || []).length }}）</div>
           <el-table :data="pkg.files || []" size="small" max-height="220">
             <el-table-column label="路径" prop="path" min-width="300" />
@@ -270,6 +296,8 @@ import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import { omitAttribution } from '../modelAttribution'
 
 const loading = ref(false)
 const tab = ref('jobs')

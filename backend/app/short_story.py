@@ -20,6 +20,7 @@ import re
 from . import checks
 from .agents import QUALITY_DIMS, log_agent_run, parse_plain_chapter, _strip_overlap
 from .db import Database, DuplicateKeyError
+from .attribution import attribution_from_result, merge_attributions, unknown_attribution
 from .llm import LLMError, LLMJsonError, call_json, call_llm
 from .production import (LeaseLost, TaskCancelled, TaskPaused, _det_id,
                          _originality_candidates, _pause_if_requested,
@@ -450,6 +451,8 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
         "submission_quality": story.get("submission_quality"),
         "pass_score": (story.get("submission_quality") or {}).get(
             "pass_score", SHORT_STORY_PASS_SCORE),
+        "meta_attribution": story.get("outline_attribution"),
+        "model_attribution": story.get("outline_attribution"),
         "checklist_text": [
             f"{'✓' if c['passed'] else '✗'} {c['label']}：{c['detail']}"
             for c in checklist],
@@ -876,6 +879,16 @@ def normalize_review_entry(entry: dict) -> dict:
                 "本轮未通过严格审核（旧记录未保存具体原因，"
                 "请结合分数与问题清单查看）")
     out["failure_reasons"] = reasons
+    for leg, agent, tt in (("quality", "quality_reviewer", "quality_review"),
+                           ("originality", "originality_reviewer", "originality_review"),
+                           ("compliance", "compliance_reviewer", "compliance_review")):
+        sub = dict(out.get(leg) or {})
+        if not (sub.get("model_attribution") or {}).get("model_name"):
+            sub["model_attribution"] = unknown_attribution(agent=agent, task_type=tt)
+        out[leg] = sub
+    out["model_attributions"] = {
+        leg: (out.get(leg) or {}).get("model_attribution")
+        for leg in ("quality", "originality", "compliance")}
     return out
 
 
@@ -993,23 +1006,28 @@ async def outline_agent(db: Database, story: dict, task_id: str | None) -> dict:
                         input_summary=f"短故事《{story.get('title')}》五段式大纲",
                         output={"segments": len(parsed.get("outline") or [])},
                         llm=res, extra={"stage": "short_story_outline"})
+    parsed["_model_attribution"] = attribution_from_result(
+        res, agent="plot_planner", task_type="plot_plan",
+        stage="short_story_outline")
     return parsed
 
 
 async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
                               system: str, user: str, story_id: str,
                               task_id: str | None, target_words: int,
-                              temperature: float = 0.9) -> str:
+                              temperature: float = 0.9) -> tuple[str, dict]:
     """分段纯文本调用：截断/字数不足续写拼接（复用 _call_plain_chapter 思路，
     ctx 适配为 story id）。最多续写3次，续写失败保留已有段落交审查判定。"""
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
     content, res = "", {}
+    calls: list[dict] = []
     for attempt in range(2):
         res = await call_llm(db, task_type=task_type, agent="writer",
                              messages=messages, project_id=story_id,
                              task_id=task_id, temperature=temperature,
                              max_tokens=8192)
+        calls.append(res)
         try:
             _t, content = parse_plain_chapter(res["content"], "",
                                               allow_title=False)
@@ -1047,6 +1065,7 @@ async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
                                  messages=cont, project_id=story_id,
                                  task_id=task_id, temperature=temperature,
                                  max_tokens=8192)
+            calls.append(res)
             _t, more = parse_plain_chapter(res["content"], "",
                                            allow_title=False)
         except Exception:
@@ -1055,7 +1074,11 @@ async def _call_plain_segment(db: Database, *, marker: str, task_type: str,
         if not more:
             break
         content = content.rstrip() + "\n\n" + more
-    return normalize_paragraphs(content)
+    attribution = merge_attributions(
+        [attribution_from_result(c, agent="writer", task_type=task_type,
+                                 stage=marker) for c in calls],
+        agent="writer", task_type=task_type, stage=marker)
+    return normalize_paragraphs(content), attribution
 
 
 def _segment_system(marker: str, role: str) -> str:
@@ -1068,7 +1091,7 @@ def _segment_system(marker: str, role: str) -> str:
 
 async def segment_agent(db: Database, story: dict, outline: list[dict],
                         setting_card: dict, index: int, prev_tail: str,
-                        task_id: str | None) -> str:
+                        task_id: str | None) -> tuple[str, dict]:
     seg = outline[index]
     system = _segment_system("short_story_segment", "主笔 Agent")
     user = (
@@ -1085,7 +1108,7 @@ async def segment_agent(db: Database, story: dict, outline: list[dict],
         + (f"\n【上一段结尾（自然衔接，不要重复）】\n{prev_tail[-800:]}"
            if prev_tail else "\n【开篇】第一段直接进入核心困境，不要背景铺陈。")
         + f"\n请写第{index + 1}段完整正文，约{seg['target_words']}字。")
-    content = await _call_plain_segment(
+    content, attribution = await _call_plain_segment(
         db, marker="short_story_segment", task_type="chapter_draft",
         system=system, user=user, story_id=story["_id"], task_id=task_id,
         target_words=int(seg["target_words"]))
@@ -1094,14 +1117,15 @@ async def segment_agent(db: Database, story: dict, outline: list[dict],
                         input_summary=f"短故事第{index + 1}段（{seg['name']}）正文",
                         output={"word_count": count_cjk_words(content)},
                         extra={"stage": "short_story_segment",
-                               "segment_index": index})
-    return content
+                               "segment_index": index,
+                               "model_attribution": attribution})
+    return content, attribution
 
 
 async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
                                setting_card: dict, index: int, segment_text: str,
                                issues: list[dict], round_no: int,
-                               prev_tail: str, task_id: str | None) -> str:
+                               prev_tail: str, task_id: str | None) -> tuple[str, dict]:
     seg = outline[index] if index < len(outline) else {}
     target = max(300, count_cjk_words(segment_text))
     compact = [{"no": i + 1, "type": it.get("type"),
@@ -1123,7 +1147,7 @@ async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
         + safe_json_dumps(compact, ensure_ascii=False)[:6000]
         + f"\n请输出修订后的第{index + 1}段完整正文（不要只给片段），"
           "从第一句完整写起，不得从残句开始。")
-    content = await _call_plain_segment(
+    content, attribution = await _call_plain_segment(
         db, marker="short_story_revise", task_type="chapter_revise",
         system=system, user=user, story_id=story["_id"], task_id=task_id,
         target_words=target, temperature=0.85)
@@ -1132,8 +1156,9 @@ async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
                         input_summary=f"短故事第{round_no}轮返工第{index + 1}段",
                         output={"word_count": count_cjk_words(content)},
                         extra={"stage": "short_story_revise",
-                               "segment_index": index, "round": round_no})
-    return content
+                               "segment_index": index, "round": round_no,
+                               "model_attribution": attribution})
+    return content, attribution
 
 
 # ---- 三路审查专用函数（角色/模型任务类型沿用现有，提示词加短故事标准） ----
@@ -1172,6 +1197,7 @@ async def quality_review_short(db: Database, story: dict, outline: list[dict],
     chunks = _chunks(text)
     weighted = {k: 0.0 for k, _ in QUALITY_DIMS}
     total_weight, all_issues, summaries, last_res = 0, [], [], {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (_review_context(story, outline, setting_card)
                 + (f"\n【分片审查】全文分{len(chunks)}片，本片第{idx + 1}片，"
@@ -1202,6 +1228,7 @@ async def quality_review_short(db: Database, story: dict, outline: list[dict],
                     valid = False
             if valid:
                 parsed = cand
+                ok_calls.append(res)
                 parsed["_issues"] = checks.verify_evidence(chunk_issues, chunk)
                 break
             user += ("\n上一次输出无效（scores/issues 畸形）。请重新输出完整 JSON："
@@ -1225,7 +1252,12 @@ async def quality_review_short(db: Database, story: dict, outline: list[dict],
                         output={"scores": scores, "total": total,
                                 "issues": issues}, llm=last_res)
     return {"scores": scores, "llm_total": total, "issues": issues,
-            "summary": "；".join(summaries), "llm": last_res}
+            "summary": "；".join(summaries), "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="quality_reviewer",
+                                         task_type="quality_review")
+                 for c in ok_calls],
+                agent="quality_reviewer", task_type="quality_review")}
 
 
 async def originality_review_short(db: Database, story: dict,
@@ -1244,6 +1276,7 @@ async def originality_review_short(db: Database, story: dict,
         "\"evidence\":\"逐字引用原文\",\"suggestion\":str}],\"summary\":str}")
     chunks = _chunks(text)
     risks, similarities, all_issues, summaries, last_res = [], [], [], [], {}
+    ok_calls: list[dict] = []
     for idx, chunk in enumerate(chunks):
         user = (_review_context(story, outline, setting_card)
                 + (f"\n【分片审查】全文分{len(chunks)}片，本片第{idx + 1}片。"
@@ -1275,6 +1308,7 @@ async def originality_review_short(db: Database, story: dict,
                          "issues/similarities 为数组，evidence 逐字引用原文。")
                 continue
             parsed = cand
+            ok_calls.append(res)
             parsed["_issues"] = checks.verify_evidence(chunk_issues, chunk)
             break
         if parsed is None:
@@ -1293,7 +1327,12 @@ async def originality_review_short(db: Database, story: dict,
                         output={"risk_level": risk, "issues": issues},
                         llm=last_res)
     return {"risk_level": risk, "similarities": similarities,
-            "issues": issues, "summary": "；".join(summaries), "llm": last_res}
+            "issues": issues, "summary": "；".join(summaries), "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="originality_reviewer",
+                                         task_type="originality_review")
+                 for c in ok_calls],
+                agent="originality_reviewer", task_type="originality_review")}
 
 
 async def compliance_review_short(db: Database, story: dict,
@@ -1312,6 +1351,7 @@ async def compliance_review_short(db: Database, story: dict,
         "\"reason\":str,\"suggestion\":str}],\"summary\":str}")
     chunks = _chunks(text)
     risks, all_violations, summaries, last_res = [], [], [], {}
+    ok_calls: list[dict] = []
     all_passed = True
     for idx, chunk in enumerate(chunks):
         user = (_review_context(story, outline, setting_card)
@@ -1341,6 +1381,7 @@ async def compliance_review_short(db: Database, story: dict,
                 passed, chunk_v = None, []
             if passed is not None:
                 parsed = cand
+                ok_calls.append(res)
                 parsed["_violations"] = checks.verify_evidence(chunk_v, chunk)
                 break
             user += ("\n上一次输出无效。请重新输出：passed 必须是 true/false，"
@@ -1367,7 +1408,12 @@ async def compliance_review_short(db: Database, story: dict,
                                 "violations": violations}, llm=last_res)
     return {"passed": all_passed, "risk_level": risk,
             "violations": violations, "summary": "；".join(summaries),
-            "llm": last_res}
+            "llm": last_res,
+            "model_attribution": merge_attributions(
+                [attribution_from_result(c, agent="compliance_reviewer",
+                                         task_type="compliance_review")
+                 for c in ok_calls],
+                agent="compliance_reviewer", task_type="compliance_review")}
 
 
 # ==================== 生产管线 ====================
@@ -1620,6 +1666,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         await save()
         await check_point()
         raw = await outline_agent(db, story, task_id)
+        outline_attribution = raw.pop("_model_attribution", None)
         snap = story.get("topic_snapshot") or {}
         outline, corrections = normalize_outline(
             raw.get("outline") or raw.get("segments"), target_words,
@@ -1635,10 +1682,12 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 titles.append(t)
         checkpoint.update({"outline": outline, "setting_card": setting_card,
                            "title_candidates": titles,
+                           "outline_attribution": outline_attribution,
                            "outline_corrections": corrections,
                            "stage": "generating"})
         story_updates = {"outline": outline, "setting_card": setting_card,
                          "title_candidates": titles,
+                         "outline_attribution": outline_attribution,
                          "outline_corrections": corrections}
         if raw.get("synopsis") and not story.get("synopsis"):
             story_updates["synopsis"] = str(raw["synopsis"])[:500]
@@ -1673,6 +1722,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         segments = dict(story.get("generation_segments") or {})
     checkpoint["generation_key"] = gen_key
     checkpoint["segments"] = segments
+    segment_attributions = dict(checkpoint.get("segment_attributions") or {})
     if not checkpoint.get("current_content") and not checkpoint.get("round") \
             and not checkpoint.get("rounds_restored"):
         # 新任务断点续跑：沿用故事历史审查轮次/返工计数，避免轮次归零重复
@@ -1697,14 +1747,17 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 "percent": 10 + int(40 * len(segments) / 5),
                 "segment_index": i, "segments_done": len(segments),
                 "segments_total": 5})
-            content = await segment_agent(db, story, outline, setting_card,
-                                          i, prev_tail, task_id)
+            content, seg_attr = await segment_agent(
+                db, story, outline, setting_card, i, prev_tail, task_id)
             segments[key] = content
+            segment_attributions[key] = seg_attr
             prev_tail = content
             checkpoint["segments"] = segments
+            checkpoint["segment_attributions"] = segment_attributions
             checkpoint["stage"] = "generating"
             await save()
             await set_story(generation_segments=segments,
+                            segment_attributions=segment_attributions,
                             generation_key=gen_key,
                             progress={"stage": "generating",
                                       "percent": 10 + int(40 * len(segments) / 5),
@@ -1714,14 +1767,21 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         text = "\n\n".join(normalize_paragraphs(segments[str(i)])
                            for i in range(5))
         ver_no = await _next_version_number(db, story_id)
+        _draft_extra = {
+            "segment_attributions": [segment_attributions.get(str(i))
+                                     for i in range(5)],
+            "model_attribution": merge_attributions(
+                [a for a in segment_attributions.values() if a],
+                agent="writer", task_type="chapter_draft",
+                stage="short_story_segment")}
         ver = await _add_short_version(db, story_id, ver_no,
                                        story.get("title") or "", text,
-                                       "draft", task_id)
+                                       "draft", task_id, _draft_extra)
         if ver.get("content") != text:
             ver_no = await _next_version_number(db, story_id)
             ver = await _add_short_version(db, story_id, ver_no,
                                            story.get("title") or "", text,
-                                           "draft", task_id)
+                                           "draft", task_id, _draft_extra)
         checkpoint.update({"stage": "review", "current_content": ver["content"],
                            "current_title": ver.get("title") or story.get("title"),
                            "current_version_id": ver["_id"],
@@ -1769,11 +1829,14 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                     prev_tail = rev_segments[key]
                     continue
                 await check_point()
-                content = await revise_segment_agent(
+                content, seg_attr = await revise_segment_agent(
                     db, story, outline, setting_card, i, source_parts[i],
                     checkpoint.get("pending_issues") or [], rnd,
                     prev_tail, task_id)
                 rev_segments[key] = content
+                rev_attributions = dict(revision.get("segment_attributions") or {})
+                rev_attributions[key] = seg_attr
+                revision["segment_attributions"] = rev_attributions
                 prev_tail = content
                 revision["segments"] = rev_segments
                 checkpoint["revision"] = revision
@@ -1785,14 +1848,22 @@ async def produce_short_story(db: Database, task: dict) -> dict:
             text = "\n\n".join(normalize_paragraphs(rev_segments[str(i)])
                                for i in range(5))
             ver_no = await _next_version_number(db, story_id)
+            _rev_attrs = revision.get("segment_attributions") or {}
+            _rev_extra = {"round": rnd,
+                          "segment_attributions": [_rev_attrs.get(str(i))
+                                                   for i in range(5)],
+                          "model_attribution": merge_attributions(
+                              [a for a in _rev_attrs.values() if a],
+                              agent="writer", task_type="chapter_revise",
+                              stage="short_story_revise")}
             ver = await _add_short_version(
                 db, story_id, ver_no, story.get("title") or "", text,
-                "revision", task_id, {"round": rnd})
+                "revision", task_id, _rev_extra)
             if ver.get("content") != text:
                 ver_no = await _next_version_number(db, story_id)
                 ver = await _add_short_version(
                     db, story_id, ver_no, story.get("title") or "", text,
-                    "revision", task_id, {"round": rnd})
+                    "revision", task_id, _rev_extra)
             checkpoint.update({
                 "stage": "review", "current_content": ver["content"],
                 "current_version_id": ver["_id"],
@@ -1958,6 +2029,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                         "passed": q_passed, "issues": issues,
                         "deterministic_issues": det_issues,
                         "summary": q["summary"],
+                        "model_attribution": q.get("model_attribution"),
                         "continuity_major_count":
                             q_eval["continuity_major_count"]},
             "originality": {"risk_level": o.get("risk_level"),
@@ -1965,9 +2037,11 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                             "similarities": o.get("similarities", []),
                             "story_similarity": orig["story_similarity"],
                             "chapter_similarity": orig["chapter_similarity"],
+                            "model_attribution": o.get("model_attribution"),
                             "summary": o["summary"]},
             "compliance": {"passed": c_passed,
                            "risk_level": c.get("risk_level"),
+                           "model_attribution": c.get("model_attribution"),
                            "violations": violations, "summary": c["summary"]},
             "metrics": metrics,
             "submission_quality": metrics,
@@ -2137,6 +2211,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                         new_text, "typo_correction", task_id,
                         {"typo_corrections": applied,
                          "typo_unresolved": skipped,
+                         "model_attribution": q.get("model_attribution"),
+                         "proofread_by": "质量审查模型提出错别字、系统确定性替换",
                          "source_version": ver_no})
                     if ver.get("content") == new_text:
                         text = new_text

@@ -51,10 +51,11 @@
       </div>
 
       <el-table :data="items" v-loading="loading" row-key="id">
-        <el-table-column label="标题" min-width="230" show-overflow-tooltip>
+        <el-table-column label="标题" min-width="230">
           <template #default="{ row }">
             <el-link type="primary" @click="openDetail(row)">{{ row.title || '未命名短故事' }}</el-link>
             <div class="text-muted">{{ row.genre || '未定题材' }}<span v-if="(row.tags || []).length"> · {{ (row.tags || []).join('、') }}</span></div>
+            <ModelBadge :source="row" />
             <div v-if="row.synopsis" class="text-muted ss-ellipsis">{{ row.synopsis }}</div>
           </template>
         </el-table-column>
@@ -319,9 +320,19 @@
             </el-descriptions-item>
             <el-descriptions-item label="简介" :span="descColumn">{{ detail.synopsis || '暂无数据' }}</el-descriptions-item>
             <el-descriptions-item label="梗概" :span="descColumn">{{ detail.premise || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="正文模型" :span="descColumn">
+              <ModelBadge :attribution="currentVersionAttribution" :source="detail" show-missing />
+            </el-descriptions-item>
+            <el-descriptions-item label="大纲模型" :span="descColumn">
+              <ModelBadge :source="detail" :fields="['outline_attribution']" label="大纲" show-missing />
+            </el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="更新时间">{{ fmtTime(detail.updated_at) }}</el-descriptions-item>
           </el-descriptions>
+
+          <div v-if="hasModelSummary(detail)" class="nf-card">
+            <ModelSummary title="本篇模型构成" :source="detail" />
+          </div>
 
           <el-alert
             type="info"
@@ -338,6 +349,7 @@
                 <span class="text-muted">
                   {{ contentOf(detail) ? `当前版本 v${currentVersionNo ?? '—'} · ${fmtNum(detail.actual_words)}字` : '尚未生成正文' }}
                 </span>
+                <ModelBadge :attribution="currentVersionAttribution" :source="detail" show-missing />
                 <span class="spacer-flex" />
                 <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
                   复制正文（段间空行、中文引号）
@@ -348,7 +360,10 @@
             </el-tab-pane>
 
             <el-tab-pane label="大纲与设定" name="outline">
-              <div class="nf-card-title">五段大纲</div>
+              <div class="nf-card-title">
+                <span>五段大纲</span>
+                <ModelBadge :source="detail" :fields="['outline_attribution']" label="大纲" show-missing />
+              </div>
               <div class="text-muted" style="margin-bottom: 10px">
                 五段式：困境钩子 / 矛盾升级 / 秘密揭露重大选择 / 冲突爆发核心反转 / 情绪兑现收束。
                 其中开篇困境钩子是创作经验建议，非平台硬性规则。
@@ -366,7 +381,10 @@
               </div>
               <EmptyHint v-else text="暂无大纲，生成后显示五段结构" />
 
-              <div class="nf-card-title mt-12">设定卡</div>
+              <div class="nf-card-title mt-12">
+                <span>设定卡</span>
+                <ModelBadge :source="detail" :fields="['setting_attribution', 'settings_attribution']" label="设定卡" />
+              </div>
               <el-descriptions v-if="settingEntries.length" :column="1" border size="small">
                 <el-descriptions-item v-for="e in settingEntries" :key="e.label" :label="e.label">
                   {{ e.value }}
@@ -389,6 +407,11 @@
                     <span class="text-muted">投稿线 {{ r.passScore }} 分</span>
                     <StatusTag v-if="r.passed != null" :value="r.passed" />
                     <span class="text-muted">{{ fmtTime(r.created_at) }}</span>
+                  </div>
+                  <div class="nf-model-badge-row" style="margin-bottom: 8px">
+                    <ModelBadge :attribution="r.qualityAttribution" label="质量审查" show-missing />
+                    <ModelBadge :attribution="r.originalityAttribution" label="原创性审查" show-missing />
+                    <ModelBadge :attribution="r.complianceAttribution" label="合规审查" show-missing />
                   </div>
                   <div v-if="r.dimensions.length" class="ss-dimensions">
                     <el-tag
@@ -442,6 +465,9 @@
                   <el-table-column label="来源" min-width="130">
                     <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
                   </el-table-column>
+                  <el-table-column label="写作模型" min-width="210">
+                    <template #default="{ row }"><ModelBadge :source="row" show-missing /></template>
+                  </el-table-column>
                   <el-table-column label="时间" width="165">
                     <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
                   </el-table-column>
@@ -460,7 +486,9 @@
               </div>
               <template v-if="previewVersion?.content">
                 <div class="nf-card-title mt-12">
-                  <span>v{{ previewVersion.version ?? previewVersion.version_number }} 预览</span>
+                  <span>v{{ previewVersion.version ?? previewVersion.version_number }} 预览
+                    <ModelBadge :source="previewVersion" show-missing />
+                  </span>
                   <el-button size="small" text @click="previewVersion = null">收起</el-button>
                 </div>
                 <div class="nf-prose">{{ previewVersion.content }}</div>
@@ -492,6 +520,9 @@
                   :title="w"
                 />
                 <el-descriptions :column="descColumn" border size="small" style="margin-bottom: 12px">
+                  <el-descriptions-item label="投稿包元数据模型" :span="descColumn">
+                    <ModelBadge :source="pkg" :fields="['meta_attribution', 'model_attribution', 'publishing_attribution']" label="投稿包元数据" show-missing />
+                  </el-descriptions-item>
                   <el-descriptions-item label="题材">{{ pkg.genre || detail.genre || '—' }}</el-descriptions-item>
                   <el-descriptions-item label="标签">{{ packageTags.join('、') || '—' }}</el-descriptions-item>
                   <el-descriptions-item label="实际字数">
@@ -666,6 +697,9 @@ import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
+import ModelBadge from '../components/ModelBadge.vue'
+import ModelSummary from '../components/ModelSummary.vue'
+import { hasModelSummary, pickAttribution } from '../modelAttribution'
 
 const STATUS_OPTIONS = ['draft', 'queued', 'generating', 'reviewing', 'revising', 'ready', 'failed', 'eliminated']
 const SUBMISSION_OPTIONS = ['not_submitted', 'submitted', 'signed', 'rejected']
@@ -1079,7 +1113,7 @@ const outlineSegments = computed(() => {
   else if (typeof raw === 'string') list = raw.split(/\n{2,}/).filter(Boolean).map((t) => ({ text: t }))
   else if (typeof raw === 'object') {
     list = Object.entries(raw)
-      .filter(([, v]) => v != null && v !== '')
+      .filter(([k, v]) => v != null && v !== '' && k !== 'model_attribution' && !k.endsWith('_attribution'))
       .map(([k, v]) => (typeof v === 'object' ? { title: SETTING_LABELS[k] || k, ...v } : { title: SETTING_LABELS[k] || k, text: v }))
   }
   return list.map((seg: any, i: number) => {
@@ -1098,7 +1132,7 @@ const settingEntries = computed(() => {
   if (!raw || typeof raw !== 'object') return []
   const skip = new Set(['id', '_id', 'short_story_id', 'created_at', 'updated_at', 'version'])
   return Object.entries(raw)
-    .filter(([k, v]) => !skip.has(k) && v != null && v !== '' && !(Array.isArray(v) && !v.length))
+    .filter(([k, v]) => !skip.has(k) && !k.endsWith('_attribution') && v != null && v !== '' && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => ({ label: SETTING_LABELS[k] || k, value: textOf(v) }))
     .filter((e) => e.value)
 })
@@ -1146,6 +1180,13 @@ const reviewsList = computed(() => {
       if (!failureReasons.length) failureReasons.push('本轮未通过严格审核，详见维度分与问题清单')
     }
     return {
+      // 三路审查各自的模型归属（只展示，不进正文/投稿包）
+      qualityAttribution:
+        pickAttribution(r?.quality) || r?.model_attributions?.quality || pickAttribution(r, ['quality_attribution']),
+      originalityAttribution:
+        pickAttribution(r?.originality) || r?.model_attributions?.originality || pickAttribution(r, ['originality_attribution']),
+      complianceAttribution:
+        pickAttribution(r?.compliance) || r?.model_attributions?.compliance || pickAttribution(r, ['compliance_attribution']),
       round: r?.round ?? r?.revision_round ?? null,
       score,
       submissionScore,
@@ -1182,6 +1223,12 @@ const versionsList = computed(() => {
     (a: any, b: any) =>
       Number(b?.version ?? b?.version_number ?? 0) - Number(a?.version ?? a?.version_number ?? 0),
   )
+})
+
+/** 当前版本写作模型：版本归属优先，其次详情级归属（只在元数据区展示） */
+const currentVersionAttribution = computed(() => {
+  const cur = versionsList.value.find((v: any) => isCurrentVersion(v)) || versionsList.value[0]
+  return pickAttribution(cur) || pickAttribution(detail.value)
 })
 
 function isCurrentVersion(row: any): boolean {

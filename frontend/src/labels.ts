@@ -167,6 +167,18 @@ export const TASK_TYPE_LABELS: LabelMap = {
   memory_extract: '记忆提取',
   publishing_meta: '发布元数据',
   ops_analysis: '运营分析',
+  short_story_outline: '短故事大纲',
+  short_story_draft: '短故事正文',
+  short_story_revise: '短故事返工',
+  outline: '大纲策划',
+  setting_card: '设定卡',
+  proofread: '校对',
+  typo_correction: '校对修正',
+  memory: '记忆提取',
+  scene: '场景计划',
+  revise: '返工修订',
+  draft: '正文创作',
+  review: '审查',
 }
 
 /** 智能体角色 */
@@ -187,6 +199,15 @@ export const AGENT_LABELS: LabelMap = {
   memory_manager: '记忆管理',
   publishing_manager: '发布管理',
   ops_analyst: '运营分析',
+  editor: '编辑',
+  reviser: '返工修订',
+  proofreader: '校对',
+  planner: '策划',
+  outliner: '大纲策划',
+  setting_designer: '设定设计',
+  short_story_writer: '短故事主笔',
+  reviewer: '审查',
+  summarizer: '摘要整理',
 }
 
 /** 系统日志分类 */
@@ -252,7 +273,39 @@ export const SOURCE_HEALTH_LABELS: LabelMap = {
 /** 模型服务类型与角色 */
 export const PROVIDER_LABELS: LabelMap = {
   openai_compatible: 'OpenAI 兼容接口',
+  openai: 'OpenAI 接口',
   anthropic: 'Anthropic 原生接口',
+  anthropic_compatible: 'Anthropic 兼容接口',
+  ollama: '本地模型接口',
+  local: '本地模型接口',
+  vllm: '本地推理接口',
+}
+
+/** 思考模式与推理强度 */
+export const THINKING_MODE_LABELS: LabelMap = {
+  auto: '自动',
+  enabled: '开启思考',
+  enable: '开启思考',
+  on: '开启思考',
+  true: '开启思考',
+  disabled: '关闭思考',
+  disable: '关闭思考',
+  off: '关闭思考',
+  none: '关闭思考',
+  false: '关闭思考',
+  default: '服务商默认',
+}
+
+export const REASONING_EFFORT_LABELS: LabelMap = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+  auto: '自动',
+  default: '服务商默认',
 }
 
 export const MODEL_ROLE_LABELS: LabelMap = {
@@ -292,6 +345,20 @@ export const STAGE_LABELS: LabelMap = {
   submission_package: '投稿包准备',
   finalize: '定稿',
   ready: '已就绪',
+  proofread: '校对',
+  proofreading: '校对',
+  typo_correction: '校对修正',
+  quality_review: '质量审查',
+  originality_review: '原创性审查',
+  compliance_review: '合规审查',
+  publishing_meta: '发布元数据',
+  market_report: '市场报告',
+  topic_selection: '选题生成',
+  world_building: '世界观构建',
+  characters: '人物设计',
+  plot_plan: '剧情与章节计划',
+  plan: '策划',
+  bible: '故事圣经',
 }
 
 /** 章节版本来源 / 审查来源 */
