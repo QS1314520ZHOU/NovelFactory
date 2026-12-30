@@ -1673,6 +1673,15 @@ async def produce_short_story(db: Database, task: dict) -> dict:
         segments = dict(story.get("generation_segments") or {})
     checkpoint["generation_key"] = gen_key
     checkpoint["segments"] = segments
+    if not checkpoint.get("current_content") and not checkpoint.get("round") \
+            and not checkpoint.get("rounds_restored"):
+        # 新任务断点续跑：沿用故事历史审查轮次/返工计数，避免轮次归零重复
+        hist = [int(r.get("round") or 0)
+                for r in (story.get("reviews") or [])]
+        if hist:
+            checkpoint["round"] = max(hist)
+            checkpoint["rework_count"] = max(0, max(hist) - 1)
+        checkpoint["rounds_restored"] = True
     if checkpoint.get("stage") in (None, "outline", "generating") \
             and not checkpoint.get("current_content"):
         await set_story(status="generating", stage="generating")
@@ -1795,7 +1804,12 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                             current_version_id=ver["_id"],
                             current_version_number=int(ver["version_number"]),
                             version_count=int(ver["version_number"]),
-                            shingle_hashes=shingle_hashes(ver["content"]))
+                            shingle_hashes=shingle_hashes(ver["content"]),
+                            # 回写分段：新任务续跑时按最新返工稿重组，避免打回初稿
+                            generation_segments={
+                                str(i): rev_segments[str(i)]
+                                for i in range(5)},
+                            generation_key=gen_key)
             await transition("RUNNING", f"第{rnd}轮返工完成，重新进入审查",
                              rework_count=rnd)
             continue
