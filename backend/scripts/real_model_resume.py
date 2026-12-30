@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,10 @@ def main() -> int:
     if prev_task:
         evidence.setdefault("previous_chapter_tasks", []).append(prev_task)
 
-    with httpx.Client(timeout=60) as client:
+    headers = {"X-NovelFactory-Client": "real-model-script"}
+    if os.environ.get("NF_API_TOKEN"):
+        headers["X-API-Token"] = os.environ["NF_API_TOKEN"]
+    with httpx.Client(timeout=60, headers=headers) as client:
         health = _data(client.get(f"{api}/health"))
         evidence["health_resume"] = health
         print("health:", health["status"], health["worker"])

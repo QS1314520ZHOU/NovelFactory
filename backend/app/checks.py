@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 from .utils import (containment, count_cjk_words, duplicate_paragraphs, language_profile,
-                    repeated_sentences, shingles, split_paragraphs)
+                    repeated_sentences, shingle_hashes, shingles, split_paragraphs)
 
 # 仅作初筛的显式违规词表（命中后交由合规 Agent 复核，不自动判定）
 COMPLIANCE_TERMS = [
@@ -15,7 +14,7 @@ COMPLIANCE_TERMS = [
 ]
 
 
-def quality_heuristics(text: str, *, word_count_min: int = 2000) -> dict:
+def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0) -> dict:
     wc = count_cjk_words(text)
     dup_paras = duplicate_paragraphs(text)
     rep_sents = repeated_sentences(text)
@@ -25,6 +24,10 @@ def quality_heuristics(text: str, *, word_count_min: int = 2000) -> dict:
         issues.append({"type": "内容完整性", "severity": "major",
                        "evidence": f"全章仅 {wc} 字（要求不少于 {word_count_min} 字）",
                        "location": "全章", "suggestion": "扩展场景细节与冲突推进，补足篇幅"})
+    if word_count_max and wc > word_count_max:
+        issues.append({"type": "内容完整性", "severity": "major",
+                       "evidence": f"全章 {wc} 字（要求不多于 {word_count_max} 字）",
+                       "location": "全章", "suggestion": "删减冗余描写与重复信息，压缩到字数上限内"})
     for d in dup_paras[:5]:
         issues.append({"type": "重复表达", "severity": "major",
                        "evidence": d["evidence"], "location": f"第{d['duplicate_paragraph']}段（与第{d['first_paragraph']}段重复，相似度 {d['similarity']}）",
@@ -106,7 +109,8 @@ def detect_contradictions(text: str, ctx: dict) -> list[dict]:
         if mentioned and latest not in mentioned:
             # 仅当明确写“第X天”且与最新锚点不一致时提示
             for mm in mentioned:
-                issues.append({"type": "时间线矛盾", "severity": "major",
+                # 仅提示：闪回/倒叙写“第X天”是正常叙事，不单独触发返工
+                issues.append({"type": "时间线矛盾", "severity": "minor",
                                "evidence": f"正文写「第{mm}天」，而前文时间线已推进到「{latest}」",
                                "location": "正文时间描述", "suggestion": "核对时间线，统一为最新时间锚点或补充倒叙说明"})
     return issues
@@ -118,20 +122,36 @@ def compliance_prefilter(text: str) -> list[dict]:
         idx = text.find(term)
         if idx >= 0:
             start = max(0, idx - 20)
-            hits.append({"category": "平台内容要求", "severity": "major",
+            # 初筛只提示（minor），不单独触发隔离；最终以合规 Agent 判定为准
+            hits.append({"category": "平台内容要求", "severity": "minor",
                          "evidence": text[start:idx + len(term) + 20], "reason": f"命中高风险词「{term}」",
                          "suggestion": "请人工复核该情节是否属于违规内容描写，必要时删除或改写"})
     return hits
 
 
-def originality_similarity(text: str, compare_docs: list[dict]) -> dict:
-    """与历史章节/其他项目章节计算 8-gram 片段重合度。"""
-    sh = shingles(text, 8)
+def originality_similarity(text: str, compare_docs: list[dict],
+                           current_hashes: list[int] | None = None) -> dict:
+    """与候选章节计算 8-gram 片段重合度。
+
+    compare_docs 应为按 shingle_hashes 索引筛出的候选（带预计算哈希，
+    不含正文）；无哈希时回退到对 content 现算（兼容旧数据/单测）。
+    """
+    sh = set(current_hashes) if current_hashes is not None else set(shingle_hashes(text, 8))
     results = []
     for d in compare_docs:
-        other = shingles(d.get("content", ""), 8)
-        c = containment(sh, other)
-        j = containment(other, sh)
+        if d.get("overlap_count") is not None:
+            # 聚合层已算交集大小：c=交集/本章，j=交集/对方，与 containment 等价
+            inter = int(d["overlap_count"])
+            c = inter / len(sh) if sh else 0.0
+            j = inter / int(d["hash_count"]) if d.get("hash_count") else 0.0
+        elif d.get("shingle_hashes") is not None:
+            other = set(d["shingle_hashes"])
+            c = containment(sh, other)
+            j = containment(other, sh)
+        else:
+            other = set(shingle_hashes(d.get("content", ""), 8))
+            c = containment(sh, other)
+            j = containment(other, sh)
         results.append({"chapter_id": d.get("chapter_id"), "project_id": d.get("project_id"),
                         "chapter_number": d.get("chapter_number"), "title": d.get("title", ""),
                         "overlap": round(c, 3), "contained_in_other": round(j, 3),
@@ -150,5 +170,24 @@ def merge_issues(*lists: list[dict]) -> list[dict]:
             if key in seen:
                 continue
             seen.add(key)
+            out.append(it)
+    return out
+
+
+_SEVERITY_MAP = {"critical": "critical", "major": "major", "minor": "minor",
+                 "high": "major", "medium": "minor", "low": "minor",
+                 "严重": "critical", "高": "major", "中": "minor", "低": "minor"}
+
+
+def normalize_severity(value) -> str:
+    """模型 severity 输出归一化：大小写/同义词统一，未知按 minor。"""
+    return _SEVERITY_MAP.get(str(value or "").strip().lower(), "minor")
+
+
+def normalize_issues(issues) -> list[dict]:
+    out = []
+    for it in issues or []:
+        if isinstance(it, dict):
+            it = {**it, "severity": normalize_severity(it.get("severity"))}
             out.append(it)
     return out

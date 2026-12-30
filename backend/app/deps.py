@@ -19,9 +19,3 @@ def ok(data=None, message: str = "ok") -> dict:
     return {"success": True, "message": message, "data": data}
 
 
-async def exists_or_404(db: Database, collection: str, doc_id: str, label: str = "记录") -> dict:
-    from fastapi import HTTPException
-    doc = await db.col(collection).find_one({"_id": doc_id})
-    if not doc:
-        raise HTTPException(status_code=404, detail=f"{label}不存在")
-    return doc

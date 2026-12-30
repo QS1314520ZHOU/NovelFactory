@@ -56,15 +56,17 @@ async def test_compliance_veto_quarantine(api):
     # 合规列表接口可按 project/passed 过滤
     lst = data(await client.get(base + "/compliance-checks", params={"project_id": p["id"], "passed": "false"}))
     assert lst["total"] == 1 and lst["items"][0]["chapter_title"] and lst["items"][0]["chapter_status"] == "QUARANTINED"
-    # 合规预筛词命中 + LLM 通过也不能放行（预筛命中本身作为 major 违规）
+    # 口径变化：合规词表初筛降为 minor 提示，不再单独触发隔离；
+    # 合规 Agent 判定通过时放行，但初筛命中必须留痕供人工复核。
     p2 = await planned_project(api, "合规预筛测试")
     STATE.draft_queue = [clean_with_term(1)]
     STATE.compliance_queue = [{"passed": True, "risk_level": "低", "violations": [], "summary": "模型未发现违规"}]
     await produce_and_wait(api, p2["id"], chapter_number=1)
     ch2 = await chapter_by_number(api, p2["id"], 1)
-    assert ch2["status"] == "QUARANTINED", "确定性违规词初筛命中后不得放行"
+    assert ch2["status"] == "PUBLISH_PENDING", "初筛提示不应单独隔离章节"
     hits = ch2["compliance_checks"][0]["prefilter_hits"]
     assert hits and any("制毒" in h["evidence"] for h in hits)
+    assert all(h["severity"] == "minor" for h in hits), "初筛命中应为 minor 提示"
 
 
 def clean_with_term(chapter: int) -> str:

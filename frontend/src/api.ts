@@ -12,6 +12,34 @@ const instance = axios.create({
   timeout: 120000,
 })
 
+export const API_TOKEN_KEY = 'nf_api_token'
+
+export function getApiToken(): string {
+  try {
+    return localStorage.getItem(API_TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setApiToken(token: string): boolean {
+  try {
+    if (token) localStorage.setItem(API_TOKEN_KEY, token)
+    else localStorage.removeItem(API_TOKEN_KEY)
+    return getApiToken() === token
+  } catch {
+    return false
+  }
+}
+
+// 写请求必须带自定义头（防跨站驱动本地 API）；后端设置 NF_API_TOKEN 时带令牌
+instance.interceptors.request.use((cfg) => {
+  cfg.headers.set('X-NovelFactory-Client', 'web')
+  const token = getApiToken()
+  if (token) cfg.headers.set('X-API-Token', token)
+  return cfg
+})
+
 function formatDetail(detail: any): string {
   if (detail == null) return ''
   if (typeof detail === 'string') return detail
@@ -54,19 +82,24 @@ instance.interceptors.response.use(
     if ((res.config as any).responseType === 'blob') return res.data
     return aliasId(res.data?.data)
   },
-  (err) => {
+  async (err) => {
     const resp = err?.response
     const data = resp?.data
     let msg = ''
     if (data && typeof data !== 'string' && !(data instanceof Blob)) {
       msg = formatDetail(data.detail) || data.message || ''
     } else if (data instanceof Blob) {
-      // blob 错误体：尝试读取 JSON 文本
-      msg = ''
+      try {
+        const parsed = JSON.parse(await data.text())
+        msg = formatDetail(parsed.detail) || parsed.message || ''
+      } catch {
+        msg = ''
+      }
     }
     if (!msg) {
       if (err?.code === 'ECONNABORTED') msg = '请求超时，请稍后重试'
       else if (!resp) msg = '无法连接服务器，请确认后端已启动'
+      else if (resp.status === 401) msg = 'API 令牌不正确或未设置，请在系统配置页填写令牌'
       else msg = `请求失败（HTTP ${resp.status}）`
     }
     ElMessage.error(msg)

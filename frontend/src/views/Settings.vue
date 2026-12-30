@@ -56,6 +56,12 @@
             <el-form-item label="word_count_min">
               <el-input-number v-model="values.word_count_min" :min="0" :max="100000" />
             </el-form-item>
+            <el-form-item label="word_count_max">
+              <el-input-number v-model="values.word_count_max" :min="0" :max="100000" />
+            </el-form-item>
+            <el-form-item label="rework_word_count_min">
+              <el-input-number v-model="values.rework_word_count_min" :min="0" :max="100000" />
+            </el-form-item>
             <el-form-item label="originality_internal_threshold">
               <el-input-number v-model="values.originality_internal_threshold" :min="0" :max="1" :step="0.05" />
             </el-form-item>
@@ -127,6 +133,20 @@
       </div>
 
       <div class="nf-card">
+        <div class="nf-card-title">API 访问令牌（本机浏览器保存）</div>
+        <el-form label-width="200px" size="default">
+          <el-form-item label="X-API-Token">
+            <el-input v-model="apiToken" type="password" show-password clearable
+                      placeholder="后端设置了 NF_API_TOKEN 时在此填写；未设置可留空"
+                      style="max-width: 480px" />
+            <el-button type="primary" style="margin-left: 8px" @click="saveToken">保存令牌</el-button>
+            <el-button @click="clearToken">清除</el-button>
+          </el-form-item>
+        </el-form>
+        <div class="text-muted">令牌只保存在本机浏览器 localStorage，随请求以 X-API-Token 头发送；不会上传到其他地方。</div>
+      </div>
+
+      <div class="nf-card">
         <div class="nf-card-title">全部配置项（只读快照）</div>
         <JsonBlock :value="settingsRaw" />
       </div>
@@ -137,7 +157,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { get, post, put } from '../api'
+import { get, post, put, getApiToken, setApiToken } from '../api'
 import { fmtTime } from '../format'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyHint from '../components/EmptyHint.vue'
@@ -157,6 +177,8 @@ const values = reactive<Record<string, any>>({
   max_rework_rounds: 3,
   quality_pass_score: 85,
   word_count_min: 2000,
+  word_count_max: 6000,
+  rework_word_count_min: 1200,
   originality_internal_threshold: 0.55,
   originality_cross_threshold: 0.55,
   global_cost_limit: 0,
@@ -167,6 +189,21 @@ const values = reactive<Record<string, any>>({
   initial_plan_chapters: 0,
   backup_interval_minutes: 360,
 })
+
+const apiToken = ref(getApiToken())
+function saveToken() {
+  if (setApiToken(apiToken.value.trim())) {
+    ElMessage.success('API 令牌已保存到本机浏览器')
+    load()
+  } else {
+    ElMessage.error('令牌保存失败：浏览器本地存储不可用')
+  }
+}
+function clearToken() {
+  apiToken.value = ''
+  if (setApiToken('')) ElMessage.success('API 令牌已清除')
+  else ElMessage.error('令牌清除失败：浏览器本地存储不可用')
+}
 
 const backups = ref<any[]>([])
 const backupLoading = ref(false)

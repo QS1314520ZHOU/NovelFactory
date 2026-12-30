@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import config  # noqa: E402
 from app.db import Database  # noqa: E402
+from app.netguard import validate_model_base_url  # noqa: E402
 from app.security import encrypt_secret  # noqa: E402
 from app.utils import new_id, now  # noqa: E402
 
@@ -41,6 +42,7 @@ def read_opencode_key() -> str:
 async def main() -> None:
     key = read_opencode_key()
     base_url = os.environ.get("NF_MODEL_BASE_URL", "https://api.xiaomimimo.com/v1")
+    validate_model_base_url(base_url, resolve_dns=True)
     flash = os.environ.get("NF_FLASH_MODEL", "mimo-v2.6-flash")
     pro = os.environ.get("NF_PRO_MODEL", "mimo-v2.6-pro")
     db = Database(config.MONGODB_URI, config.DB_NAME)

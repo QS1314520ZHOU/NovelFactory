@@ -1,6 +1,7 @@
 # 03 · API 接口清单
 
 - 基础地址：`http://127.0.0.1:8010/api`（Swagger 文档：`/docs`，OpenAPI JSON：`/openapi.json`）
+- 访问控制：CORS 仅白名单来源（本机 5173/8010，可用 `NF_CORS_ORIGINS` 扩展）；带非白名单 `Origin` 的请求 403；写请求（POST/PUT/DELETE 等）必须带自定义头 `X-NovelFactory-Client`（任意值，前端与脚本已同步），否则 403；设置环境变量 `NF_API_TOKEN` 后，所有 `/api` 请求还须带 `X-API-Token: <令牌>` 或 `Authorization: Bearer <令牌>`，否则 401（前端在「系统配置」页保存令牌）。
 - 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 FastAPI 标准 `{"detail": "..."}`（422 校验错误时 `detail` 为数组）。
 - 分页参数：`page` / `page_size`（上限 100），分页响应：`{items, total, page, page_size, pages}`。
 - 所有项目级数据都以 `project_id` 过滤；所有写操作都会记录系统日志（任务状态流转另写 `task_logs`）。

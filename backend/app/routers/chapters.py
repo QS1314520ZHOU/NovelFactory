@@ -27,7 +27,7 @@ async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = ""
     total = await db.col("chapters").count_documents(q)
     skip, limit = page_args(page, page_size)
     items = []
-    async for c in db.col("chapters").find(q, {"content": 0}).sort([("project_id", 1), ("chapter_number", 1)]).skip(skip).limit(limit):
+    async for c in db.col("chapters").find(q, {"content": 0, "shingle_hashes": 0}).sort([("project_id", 1), ("chapter_number", 1)]).skip(skip).limit(limit):
         item = serialize(c)
         item["has_content"] = True
         items.append(item)
@@ -38,7 +38,7 @@ async def list_chapters(page: int = 1, page_size: int = 12, project_id: str = ""
 
 @router.get("/chapters/{chapter_id}")
 async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
-    c = await db.col("chapters").find_one({"_id": chapter_id})
+    c = await db.col("chapters").find_one({"_id": chapter_id}, {"shingle_hashes": 0})
     if not c:
         raise HTTPException(status_code=404, detail="章节不存在")
     data = serialize(c)
@@ -210,9 +210,11 @@ async def resolve_compliance(check_id: str, payload: ResolveIn, db: Database = D
     r = await db.col("compliance_checks").find_one({"_id": check_id})
     if not r:
         raise HTTPException(status_code=404, detail="合规检查记录不存在")
-    await db.col("compliance_checks").update_one({"_id": check_id}, {"$set": {
+    res = await db.col("compliance_checks").update_one({"_id": check_id}, {"$set": {
         "resolution": {"note": payload.resolution, "action": payload.action, "resolved_at": now()},
         "updated_at": now()}})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="合规检查记录不存在")
     await db.log("compliance", f"记录合规问题处理结果：{payload.action} - {payload.resolution[:80]}",
                  project_id=r.get("project_id"), check_id=check_id)
     return ok(serialize(await db.col("compliance_checks").find_one({"_id": check_id})), "处理结果已记录")

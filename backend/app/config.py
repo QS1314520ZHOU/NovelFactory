@@ -22,6 +22,20 @@ DB_NAME = os.environ.get("NF_DB_NAME", "novel_factory")
 API_HOST = os.environ.get("NF_API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("NF_API_PORT", "8010"))
 
+# 安全：CORS 白名单（逗号分隔可用 NF_CORS_ORIGINS 扩展/覆盖）；
+# NF_API_TOKEN 设置后所有 /api 请求必须带 X-API-Token（或 Authorization: Bearer）。
+_DEFAULT_CORS_ORIGINS = [
+    "http://127.0.0.1:5173", "http://localhost:5173",
+    "http://127.0.0.1:8010", "http://localhost:8010",
+]
+CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get(
+    "NF_CORS_ORIGINS", ",".join(_DEFAULT_CORS_ORIGINS)).split(",") if o.strip() and o.strip() != "*"]
+
+
+def api_token() -> str:
+    """每次请求时读环境变量，便于测试与热轮换；未设置返回空串（不启用令牌）。"""
+    return os.environ.get("NF_API_TOKEN", "").strip()
+
 # 默认业务参数（可在系统配置中覆盖）
 DEFAULT_SETTINGS: dict = {
     "worker_concurrency": 2,
@@ -36,7 +50,7 @@ DEFAULT_SETTINGS: dict = {
     "originality_internal_threshold": 0.55,
     "originality_cross_threshold": 0.55,
     "global_cost_limit": 0.0,          # 0 表示不限制
-    "max_llm_calls_per_task": 30,
+    "max_llm_calls_per_task": 60,
     "auto_publish_enabled": False,     # 没有平台正式授权时强制为 False
     "publish_mode": "manual_export",
     "backup_interval_minutes": 360,

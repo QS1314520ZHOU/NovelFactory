@@ -104,7 +104,9 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
             raise HTTPException(status_code=409, detail="已存在同名小说项目")
     if updates:
         updates["updated_at"] = now()
-        await db.col("projects").update_one({"_id": project_id}, {"$set": updates})
+        res = await db.col("projects").update_one({"_id": project_id}, {"$set": updates})
+        if res.matched_count == 0:
+            raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("projects").find_one({"_id": project_id})), "项目已更新")
 
 

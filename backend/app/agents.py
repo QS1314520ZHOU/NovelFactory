@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
-from . import checks
-from .context import build_chapter_context, context_as_prompt
+from .checks import normalize_issues
+from .context import context_as_prompt
 from .db import Database
-from .llm import LLMJsonError, call_json
-from .utils import count_cjk_words, iso, new_id, now, safe_json_dumps
+from .llm import LLMJsonError, call_json, call_llm
+from .utils import count_cjk_words, new_id, now, parse_json_loose, safe_json_dumps
 
 COMMON_RULES = (
     "你是中文网络小说生产系统 Novel Factory 的专业 Agent。必须只输出合法 JSON（不要 Markdown 代码围栏、不要额外解释）。"
@@ -363,52 +364,173 @@ async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict
     return res["parsed"]
 
 
-WRITER_RULES = (
-    "写作要求：1) 必须写成完整的小说正文（场景、动作、对话、细节），禁止写成剧情梗概或大纲式叙述；"
-    "2) 不得用空洞抒情、反复总结情绪、滥用心理独白凑字数；3) 不同人物说话方式必须符合其身份与语言风格；"
-    "4) 不得重复上一章已经表达的信息，不得机械使用相同开头结尾；5) 不得修改既定世界观规则与人物当前状态"
-    "（人物状态以上下文“人物当前状态”为准，例如重伤/昏迷/死亡的人物不能无解释地正常行动）；"
-    "6) 每个场景必须有冲突或信息变化；7) 与本章计划一致并自然衔接上一章结尾；"
-    "8) 正文 2500-4000 字，使用中文全角标点，段落之间用 \\n\\n 分隔。"
+def _writer_rules(word_min: int, word_max: int) -> str:
+    return (
+        "写作要求：1) 必须写成完整的小说正文（场景、动作、对话、细节），禁止写成剧情梗概或大纲式叙述；"
+        "2) 不得用空洞抒情、反复总结情绪、滥用心理独白凑字数；3) 不同人物说话方式必须符合其身份与语言风格；"
+        "4) 不得重复上一章已经表达的信息，不得机械使用相同开头结尾；5) 不得修改既定世界观规则与人物当前状态"
+        "（人物状态以上下文“人物当前状态”为准，例如重伤/昏迷/死亡的人物不能无解释地正常行动）；"
+        "6) 每个场景必须有冲突或信息变化；7) 与本章计划一致并自然衔接上一章结尾；"
+        f"8) 正文 {word_min}-{word_max} 字，使用中文全角标点，段落之间用空行分隔。"
+    )
+
+
+PLAIN_TEXT_RULES = (
+    "输出格式（纯文本，不要 JSON、不要 Markdown 代码围栏、不要任何解释）："
+    "第一行写章节标题，格式为「标题：<标题>」；第二行起是小说正文。"
 )
 
 
+def parse_plain_chapter(raw: str, fallback_title: str,
+                        allow_title: bool = True) -> tuple[str, str]:
+    """解析纯文本正文：首行「标题：xxx」+ 正文。兼容模型仍返回 JSON 的情况。
+
+    以 { 开头但解析不出字符串 content 视为模型输出失败（抛 ValueError），
+    不把原始 JSON 当正文。短首行不再猜标题，避免吞掉短开篇段。
+    """
+    text = (raw or "").lstrip("\ufeff").strip()
+    # 剥离围栏（含前置解释语 + 围栏、语言名带连字符）
+    m = re.search(r"```[a-zA-Z][\w-]*\s*\n(.*?)\n?```\s*$", text, re.S)
+    if m:
+        text = m.group(1).strip()
+    elif text.startswith("```"):
+        text = re.sub(r"^```[\w-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    if text.startswith("{"):
+        try:
+            parsed = parse_json_loose(text)
+        except Exception as e:
+            raise ValueError(f"模型输出疑似截断 JSON，拒绝当正文：{e}") from e
+        if isinstance(parsed, dict) and isinstance(parsed.get("content"), str) \
+                and parsed["content"].strip():
+            return (str(parsed.get("title") or fallback_title)[:60],
+                    parsed["content"].strip())
+        raise ValueError("模型输出 JSON 但无有效 content，拒绝当正文")
+    lines = text.splitlines()
+    title = fallback_title
+    if allow_title and lines:
+        first = lines[0].strip().lstrip("#").strip()
+        m = re.match(r"^(?:标题|题目)\s*[:：]\s*(.+)$", first)
+        if m:
+            title = m.group(1).strip()[:60] or fallback_title
+            lines = lines[1:]
+    content = "\n".join(lines).strip()
+    return title, content
+
+
+def _strip_overlap(content: str, more: str) -> str:
+    """续写去重：找已有正文后缀与续写前缀的最长重叠（>=20 字）并去掉。"""
+    max_k = min(len(content), len(more), 2000)
+    for k in range(max_k, 19, -1):
+        if content.endswith(more[:k]):
+            return more[k:].lstrip()
+    return more
+
+
+async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user: str,
+                              ctx: dict, task_id: str | None, temperature: float,
+                              word_min: int, fallback_title: str,
+                              word_max: int = 0) -> tuple[str, str, dict]:
+    """纯文本正文调用：截断或字数不足时续写拼接，不整章重来。最多续写 3 次。
+
+    解析失败/空正文重试一次；续写失败保留已有草稿交审查判定，不整章丢弃。
+    """
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    title, content, res = fallback_title, "", {}
+    for attempt in range(2):
+        res = await call_llm(db, task_type=task_type, agent="writer", messages=messages,
+                             project_id=ctx["project_id"], task_id=task_id,
+                             temperature=temperature, max_tokens=8192)
+        try:
+            title, content = parse_plain_chapter(res["content"], fallback_title)
+        except ValueError:
+            content = ""
+        if content:
+            break
+        if attempt == 0:
+            messages = messages + [{"role": "user", "content": (
+                "上一次输出格式不对或为空。请严格按纯文本格式重新输出完整正文："
+                "第一行「标题：<标题>」，第二行起正文，不要 JSON、不要围栏、不要解释。")}]
+    if not content:
+        raise LLMJsonError("模型未返回有效正文（空内容或截断 JSON）")
+    continuations = 0
+    while continuations < 3:
+        words = count_cjk_words(content)
+        truncated = res.get("finish_reason") == "length"
+        if words >= word_min and not (truncated and (not word_max or words < word_max)):
+            break
+        if word_max and words >= word_max:
+            break
+        continuations += 1
+        remaining = max(300, (word_max or word_min + 1500) - words)
+        cont_messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": (
+                "下面是本章已经写好的正文结尾部分，正文尚未写完（被截断或篇幅不足）。\n"
+                f"【已写正文结尾】\n{content[-3000:]}\n"
+                f"请从断点处自然续写，把本章写完整（全章目标 {word_min}"
+                + (f"-{word_max}" if word_max else "") + " 字），"
+                "只输出续写的正文纯文本，不要重复已写内容，不要标题，不要 JSON，不要解释。")},
+        ]
+        try:
+            res = await call_llm(db, task_type=task_type, agent="writer",
+                                 messages=cont_messages, project_id=ctx["project_id"],
+                                 task_id=task_id, temperature=temperature,
+                                 max_tokens=min(8192, max(1024, remaining * 2)))
+            _t, more = parse_plain_chapter(res["content"], title, allow_title=False)
+        except Exception:
+            break  # 续写失败保留已有草稿，交审查判定字数/完整性
+        more = _strip_overlap(content.rstrip(), more.strip())
+        if not more:
+            break
+        content = content.rstrip() + "\n\n" + more
+    return title, content, res
+
+
 async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str | None) -> dict:
-    system = S("chapter_draft", "主笔 Agent，负责根据故事圣经与场景计划创作章节正文", '{"title":str,"content":str}', WRITER_RULES)
+    settings = await db.get_settings()
+    word_min = int(settings.get("word_count_min", 2000) or 2000)
+    word_max = int(settings.get("word_count_max", 6000) or 6000)
+    system = (f"【任务:chapter_draft】你是中文网络小说生产系统 Novel Factory 的主笔 Agent，"
+              "负责根据故事圣经与场景计划创作章节正文。所有内容必须原创，禁止照搬任何已有作品。"
+              + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
     user = (context_as_prompt(ctx) + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
             + f"\n请创作第 {ctx['chapter_number']} 章完整正文。")
-    res = await call_json(db, task_type="chapter_draft", agent="writer", system=system, user=user,
-                          project_id=ctx["project_id"], task_id=task_id, temperature=0.9, max_tokens=8192)
-    parsed = res["parsed"]
-    content = str(parsed.get("content", "")).strip()
+    title, content, res = await _call_plain_chapter(
+        db, task_type="chapter_draft", system=system, user=user, ctx=ctx, task_id=task_id,
+        temperature=0.9, word_min=word_min, word_max=word_max,
+        fallback_title=f"第{ctx['chapter_number']}章")
     if not content:
         raise LLMJsonError("主笔 Agent 返回了空正文")
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
-                        input_summary=f"第{ctx['chapter_number']}章正文草稿", output={"title": parsed.get("title"),
+                        input_summary=f"第{ctx['chapter_number']}章正文草稿", output={"title": title,
                         "word_count": count_cjk_words(content)}, llm=res, extra={"stage": "draft"})
-    return {"title": str(parsed.get("title") or f"第{ctx['chapter_number']}章")[:60], "content": content,
-            "llm": res}
+    return {"title": title, "content": content, "llm": res}
 
 
 async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict], round_no: int,
                         task_id: str | None) -> dict:
-    system = S("revise_chapter", "主笔 Agent 的返工阶段，根据审稿意见逐条修复问题并输出完整修订正文",
-        '{"title":str,"content":str,"changes":[{"issue":str,"fix":str}]}',
-        WRITER_RULES + " 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点。")
+    settings = await db.get_settings()
+    rework_min = int(settings.get("rework_word_count_min", 1200) or 1200)
+    word_max = int(settings.get("word_count_max", 6000) or 6000)
+    system = (f"【任务:revise_chapter】你是中文网络小说生产系统 Novel Factory 的主笔 Agent（返工阶段），"
+              "根据审稿意见逐条修复问题并输出完整修订正文。所有内容必须原创。"
+              + PLAIN_TEXT_RULES + _writer_rules(rework_min, word_max)
+              + f" 必须逐条解决审稿意见中列出的问题，尤其是 critical/major 问题，同时保留原有优点；"
+                f"修订后正文不得少于 {rework_min} 字（rework_word_count_min）。")
     user = (context_as_prompt(ctx) + f"\n【当前草稿】\n{draft[-6000:]}\n【审稿意见（第{round_no}轮返工）】\n"
             + safe_json_dumps(issues, ensure_ascii=False)[:4000] + "\n请输出修订后的完整正文（不要只给修改片段）。")
-    res = await call_json(db, task_type="chapter_revise", agent="writer", system=system, user=user,
-                          project_id=ctx["project_id"], task_id=task_id, temperature=0.85, max_tokens=8192)
-    parsed = res["parsed"]
-    content = str(parsed.get("content", "")).strip()
+    fallback = (ctx.get("chapter_plan") or {}).get("title") or f"第{ctx['chapter_number']}章"
+    title, content, res = await _call_plain_chapter(
+        db, task_type="chapter_revise", system=system, user=user, ctx=ctx, task_id=task_id,
+        temperature=0.85, word_min=rework_min, word_max=word_max, fallback_title=fallback)
     if not content:
         raise LLMJsonError("返工 Agent 返回了空正文")
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
                         input_summary=f"第{ctx['chapter_number']}章第{round_no}轮返工", output={
-                            "title": parsed.get("title"), "word_count": count_cjk_words(content),
-                            "changes": parsed.get("changes", [])}, llm=res, extra={"stage": "revision", "round": round_no})
-    return {"title": str(parsed.get("title") or ctx.get("chapter_plan", {}).get("title") or f"第{ctx['chapter_number']}章")[:60],
-            "content": content, "changes": parsed.get("changes", []), "llm": res}
+                            "title": title, "word_count": count_cjk_words(content),
+                            "changes": []}, llm=res, extra={"stage": "revision", "round": round_no})
+    return {"title": title, "content": content, "changes": [], "llm": res}
 
 
 # ============ 质量审查 ============
@@ -439,10 +561,9 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         except Exception:
             scores[key] = 0.0
     total = round(sum(scores.values()) / len(QUALITY_DIMS), 1)
-    issues = [i for i in (parsed.get("issues") or []) if isinstance(i, dict)]
+    issues = normalize_issues(parsed.get("issues"))
     for it in issues:
         it.setdefault("type", "其他")
-        it.setdefault("severity", "minor")
         it.setdefault("evidence", "")
         it.setdefault("location", "")
         it.setdefault("suggestion", "")
@@ -459,13 +580,13 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
         '{"risk_level":"低|中|高","similarities":[{"source":str,"evidence":str,"similarity":str}],'
         '"issues":[{"type":str,"severity":"critical|major|minor","evidence":str,"suggestion":str}],"summary":str}',
         "检测结果不是绝对原创证明，不得声称绝对原创；不得以规避平台 AI 检测为目标。")
-    user = (context_as_prompt(ctx) + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
+    user = (context_as_prompt(ctx, profile="slim") + f"\n【待检章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
             f"【系统相似度初筛（8-gram 片段重合）】{safe_json_dumps(compare_docs[:6], ensure_ascii=False)[:1500]}\n"
             f"【已知来源引用记录】{safe_json_dumps((sources or [])[:10], ensure_ascii=False)[:800]}\n请输出原创性审查 JSON。")
     res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
                           user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
     parsed = res["parsed"]
-    issues = [i for i in (parsed.get("issues") or []) if isinstance(i, dict)]
+    issues = normalize_issues(parsed.get("issues"))
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="originality_reviewer",
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 原创性审查",
                         output={"risk_level": parsed.get("risk_level"), "issues": issues}, llm=res)
@@ -474,18 +595,22 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
 
 
 async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
-                                  round_no: int, version_number: int) -> dict:
+                                  round_no: int, version_number: int,
+                                  prefilter_hits: list[dict] | None = None) -> dict:
     system = S("compliance_review", "合规审查 Agent，独立执行且一票否决：法律法规、平台内容要求、未成年人保护、版权与人物侵权",
         '{"passed":bool,"risk_level":"无|低|中|高",'
         '"violations":[{"category":"法律法规|平台内容要求|未成年人保护|版权侵权|人物侵权|其他",'
         '"severity":"critical|major|minor","evidence":"引用原文","reason":str,"suggestion":str}],"summary":str}',
         "存在任何 critical 或 major 违规时必须 passed=false。依据中国法律法规与番茄小说平台通用内容规范审查；"
         "对无法确定的问题标注为 minor 并建议人工复核。")
-    user = (context_as_prompt(ctx) + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n请输出合规审查 JSON。")
+    user = (context_as_prompt(ctx, profile="slim") + f"\n【待审章节 v{version_number} 第{round_no}轮】\n{text[:8000]}\n"
+            + (f"【系统初筛命中（须逐条核实并表态，命中不等于违规）】"
+               f"{safe_json_dumps(prefilter_hits, ensure_ascii=False)[:1500]}\n" if prefilter_hits else "")
+            + "请输出合规审查 JSON。")
     res = await call_json(db, task_type="compliance_review", agent="compliance_reviewer", system=system,
                           user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000)
     parsed = res["parsed"]
-    violations = [v for v in (parsed.get("violations") or []) if isinstance(v, dict)]
+    violations = normalize_issues(parsed.get("violations"))
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="compliance_reviewer",
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 合规审查",
                         output={"passed": parsed.get("passed"), "violations": violations}, llm=res)

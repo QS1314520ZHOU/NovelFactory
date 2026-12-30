@@ -412,14 +412,12 @@ async def test_08_cost_accounting(api):
     await run_worker(api)
     t = data(await client.get(base + "/tasks", params={"project_id": p2["id"]}))["items"][0]
     assert t["status"] == "FAILED" and "费用上限" in (t.get("error") or "")
-    # 超限前的第一次调用被允许（当时累计花费仍低于上限），该次调用使项目花费越线；
-    # 越线之后的调用必须全部被预算检查拒绝，不再产生新的模型调用记录。
+    # 口径变化：调用前按提示长度 + max_tokens 预估费用，预估已超限时第一次调用
+    # 就被拒绝（旧口径允许第一次调用越线后才拦），不产生任何模型调用记录与花费。
     after = await db.col("model_usage").count_documents({})
-    assert after - before == 1, f"预算越线后仍产生了额外模型调用：{after - before}"
-    new_calls = [u async for u in db.col("model_usage").find({}).sort("created_at", -1).limit(1)]
-    assert new_calls[0]["project_id"] == p2["id"]
+    assert after - before == 0, f"预算预估超限后仍产生了模型调用：{after - before}"
     proj_cost = sum([u["cost"] async for u in db.col("model_usage").find({"project_id": p2["id"], "success": True})])
-    assert proj_cost > 0.000001
+    assert proj_cost == 0
 
 
 # ==================== 测试9：发布保护 ====================

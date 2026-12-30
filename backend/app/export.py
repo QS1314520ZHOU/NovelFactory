@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-import shutil
 import zipfile
 from pathlib import Path
 
 from . import config
 from .db import Database
-from .utils import iso, now, safe_json_dumps, serialize, write_text_lf
+from .utils import iso, new_id, now, safe_json_dumps, serialize, write_text_lf
 
 
 async def export_project(db: Database, project_id: str) -> dict:
@@ -17,9 +16,7 @@ async def export_project(db: Database, project_id: str) -> dict:
         raise ValueError("项目不存在")
     stamp = now().strftime("%Y%m%d_%H%M%S")
     safe_name = "".join(ch for ch in (project.get("name") or project_id) if ch not in '\\/:*?"<>|')[:30] or project_id
-    out_dir = config.EXPORT_DIR / f"{safe_name}_{project_id[:8]}_{stamp}"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    out_dir = config.EXPORT_DIR / f"{safe_name}_{project_id[:8]}_{stamp}_{new_id()[:8]}"
     (out_dir / "chapters").mkdir(parents=True)
     (out_dir / "story_bible").mkdir()
 

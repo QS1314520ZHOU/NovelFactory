@@ -10,20 +10,36 @@ from pathlib import Path
 
 from . import checks, config
 from .agents import publishing_meta_agent
-from .db import Database
+from .db import Database, DuplicateKeyError
 from .utils import iso, new_id, now, parse_dt, safe_json_dumps, write_text_lf
 
 NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
                         "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
 
 
+async def _ensure_queue_record(db: Database, project_id: str, job_id: str,
+                               chapter_id: str) -> None:
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    await db.col("publishing_records").update_one(
+        {"job_id": job_id, "chapter_id": chapter_id},
+        {"$setOnInsert": {
+            "_id": new_id("pubrec_"), "project_id": project_id, "job_id": job_id,
+            "chapter_id": chapter_id,
+            "chapter_number": (chapter or {}).get("chapter_number"),
+            "chapter_title": (chapter or {}).get("title"),
+            "platform": "fanqie", "mode": "manual_export", "status": "PUBLISH_PENDING",
+            "published_at": None, "result": None, "failure_reason": None,
+            "note": NO_AUTO_PUBLISH_NOTE, "created_at": now(), "updated_at": now()}},
+        upsert=True)
+
+
 async def add_chapter_to_publish_queue(db: Database, project: dict, chapter_id: str, task_id: str | None = None) -> dict:
-    """章节定稿后进入发布准备队列（幂等）。"""
+    """章节定稿后进入发布准备队列（幂等，半成品自动补齐 record）。"""
     key = f"queue:{chapter_id}"
     existing = await db.col("publishing_jobs").find_one({"project_id": project["_id"], "idempotency_key": key})
     if existing:
+        await _ensure_queue_record(db, project["_id"], existing["_id"], chapter_id)
         return existing
-    chapter = await db.col("chapters").find_one({"_id": chapter_id})
     job = {
         "_id": new_id("pubjob_"), "project_id": project["_id"], "chapter_ids": [chapter_id],
         "job_type": "chapter_queue", "status": "PUBLISH_PENDING", "mode": "manual_export",
@@ -32,16 +48,14 @@ async def add_chapter_to_publish_queue(db: Database, project: dict, chapter_id: 
     }
     try:
         await db.col("publishing_jobs").insert_one(job)
-    except Exception:
-        return await db.col("publishing_jobs").find_one({"project_id": project["_id"], "idempotency_key": key})
-    await db.col("publishing_records").update_one(
-        {"job_id": job["_id"], "chapter_id": chapter_id},
-        {"$setOnInsert": {
-            "_id": new_id("pubrec_"), "project_id": project["_id"], "job_id": job["_id"], "chapter_id": chapter_id,
-            "chapter_number": (chapter or {}).get("chapter_number"), "chapter_title": (chapter or {}).get("title"),
-            "platform": "fanqie", "mode": "manual_export", "status": "PUBLISH_PENDING", "published_at": None,
-            "result": None, "failure_reason": None, "note": NO_AUTO_PUBLISH_NOTE, "created_at": now(),
-            "updated_at": now()}}, upsert=True)
+    except DuplicateKeyError:
+        existing = await db.col("publishing_jobs").find_one(
+            {"project_id": project["_id"], "idempotency_key": key})
+        if not existing:
+            raise
+        await _ensure_queue_record(db, project["_id"], existing["_id"], chapter_id)
+        return existing
+    await _ensure_queue_record(db, project["_id"], job["_id"], chapter_id)
     return job
 
 
@@ -89,6 +103,13 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     key = "job:" + ",".join(sorted(c["_id"] for c in chapters))
     existing = await db.col("publishing_jobs").find_one({"project_id": project_id, "idempotency_key": key})
     if existing and existing.get("package_path") and Path(existing["package_path"]).exists():
+        # 半成品补齐：records 与章节状态（不降级已发布）
+        for c in chapters:
+            await _ensure_queue_record(db, project_id, existing["_id"], c["_id"])
+            await db.col("chapters").update_one(
+                {"_id": c["_id"], "status": "ARCHIVED"},
+                {"$set": {"status": "PUBLISH_PENDING", "publish_status": "PUBLISH_PENDING",
+                          "publish_job_id": existing["_id"], "updated_at": now()}})
         return existing
 
     checks_result: dict = {"title": [], "description": {}, "format": [], "duplicate": {}, "compliance": []}
@@ -120,8 +141,9 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     max_sim = 0.0
     if len(chapters) > 1:
         import itertools
+        shingle_sets = {c["_id"]: checks.shingles(c.get("content", ""), 8) for c in chapters}
         for a, b in itertools.combinations(chapters, 2):
-            sim = checks.containment(checks.shingles(a.get("content", ""), 8), checks.shingles(b.get("content", ""), 8))
+            sim = checks.containment(shingle_sets[a["_id"]], shingle_sets[b["_id"]])
             max_sim = max(max_sim, sim)
             if sim >= 0.5:
                 errors.append(f"第{a['chapter_number']}章与第{b['chapter_number']}章内容高度重复（{sim:.2f}）")
@@ -194,14 +216,15 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     await db.col("publishing_jobs").replace_one({"_id": job_id}, job_doc, upsert=True)
     for c in chapters:
         await db.col("publishing_records").update_one(
-            {"job_id": job_id, "chapter_id": c["_id"]},
+            {"job_id": job_id, "chapter_id": c["_id"], "status": {"$ne": "PUBLISHED"}},
             {"$set": {"chapter_number": c["chapter_number"], "chapter_title": c.get("title"),
                       "project_id": project_id, "platform": "fanqie", "mode": "manual_export",
                       "status": "PUBLISH_PENDING", "note": NO_AUTO_PUBLISH_NOTE, "updated_at": now()},
              "$setOnInsert": {"_id": new_id("pubrec_"), "job_id": job_id, "chapter_id": c["_id"],
                               "published_at": None, "result": None, "failure_reason": None, "created_at": now()}},
             upsert=True)
-        await db.col("chapters").update_one({"_id": c["_id"]}, {"$set": {
+        await db.col("chapters").update_one(
+            {"_id": c["_id"], "status": {"$ne": "PUBLISHED"}}, {"$set": {
             "publish_status": "PUBLISH_PENDING", "publish_job_id": job_id,
             "status": "PUBLISH_PENDING" if c.get("status") == "ARCHIVED" else c.get("status"), "updated_at": now()}})
     await db.log("publishing", f"生成发布包（{len(chapters)}章），状态 PUBLISH_PENDING，等待人工发布",
@@ -210,15 +233,20 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
 
 
 def zip_package(job: dict) -> Path:
-    pkg = Path(job.get("package_path") or "")
+    pkg = Path(job.get("package_path") or "").resolve()
+    base = config.PACKAGE_DIR.resolve()
+    if base not in pkg.parents and pkg != base:
+        raise ValueError("发布包路径不合法")
     if not pkg.exists():
         raise ValueError("发布包目录不存在，请先生成发布包")
     zip_path = pkg.with_suffix(".zip")
     if not zip_path.exists():
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        tmp = zip_path.with_suffix(f".zip.tmp{new_id()[:6]}")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in pkg.rglob("*"):
                 if f.is_file():
                     zf.write(f, f.relative_to(pkg.parent))
+        tmp.replace(zip_path)
     return zip_path
 
 
@@ -229,9 +257,12 @@ async def mark_published(db: Database, record_id: str, payload: dict) -> dict:
     if rec.get("status") == "PUBLISHED":
         raise ValueError("该记录已标记为已发布，不能重复发布")
     when = parse_dt(payload.get("published_at")) or now()
-    await db.col("publishing_records").update_one({"_id": record_id}, {"$set": {
+    res = await db.col("publishing_records").update_one(
+        {"_id": record_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
         "status": "PUBLISHED", "published_at": when, "result": payload.get("result") or "人工在官方作者后台发布成功",
         "failure_reason": None, "external_url": payload.get("url"), "updated_at": now()}})
+    if res.matched_count == 0:
+        raise ValueError("该记录已标记为已发布，不能重复发布")
     chapter = await db.col("chapters").find_one({"_id": rec["chapter_id"]})
     if chapter and chapter.get("status") in ("PUBLISH_PENDING", "ARCHIVED", "PUBLISHED"):
         await db.col("chapters").update_one({"_id": rec["chapter_id"]}, {"$set": {
@@ -255,10 +286,16 @@ async def mark_publish_failed(db: Database, record_id: str, payload: dict) -> di
     rec = await db.col("publishing_records").find_one({"_id": record_id})
     if not rec:
         raise ValueError("发布记录不存在")
-    await db.col("publishing_records").update_one({"_id": record_id}, {"$set": {
+    if rec.get("status") == "PUBLISHED":
+        raise ValueError("已发布记录不能标记为发布失败")
+    res = await db.col("publishing_records").update_one(
+        {"_id": record_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
         "status": "FAILED", "failure_reason": payload.get("failure_reason") or "未说明的发布失败原因",
         "result": payload.get("result"), "updated_at": now()}})
-    await db.col("chapters").update_one({"_id": rec["chapter_id"]}, {"$set": {
+    if res.matched_count == 0:
+        raise ValueError("已发布记录不能标记为发布失败")
+    await db.col("chapters").update_one(
+        {"_id": rec["chapter_id"], "status": {"$ne": "PUBLISHED"}}, {"$set": {
         "publish_status": "FAILED", "updated_at": now()}})
     await db.log("publishing", f"记录发布失败：第{rec.get('chapter_number')}章 {payload.get('failure_reason', '')}",
                  level="WARNING", project_id=rec["project_id"], record_id=record_id)

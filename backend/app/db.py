@@ -1,7 +1,10 @@
 """MongoDB 访问层：独立数据库 novel_factory，索引创建，日志与配置辅助。"""
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -9,6 +12,7 @@ from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
 
 from . import config
+from .security import redact
 from .utils import new_id, now
 
 logger = logging.getLogger("novelfactory.db")
@@ -64,6 +68,8 @@ class Database:
         self.db_name = db_name
         self.db = self.client[db_name]
         self._settings_cache: dict | None = None
+        self._settings_cache_at: float = 0.0
+        self.index_errors: list[str] = []
 
     def col(self, name: str):
         return _CollectionProxy(self.db[name])
@@ -88,8 +94,15 @@ class Database:
         async def idx(col: str, keys: list[tuple[str, int]], **kw):
             try:
                 await self.db[col].create_index(keys, **kw)
-            except Exception as e:  # 已存在同名不同参数索引时忽略
+            except Exception as e:
+                if kw.get("unique"):
+                    # 唯一约束建不出来 = 防重复不变量不成立，必须显式失败而非静默降级
+                    self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
+                    raise RuntimeError(
+                        f"唯一索引创建失败 {col}.{kw.get('name')}：{e}。"
+                        "请先清理存量重复数据再启动。") from e
                 logger.warning("create_index %s %s failed: %s", col, keys, e)
+                self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
 
         await idx("projects", [("name", ASCENDING)], unique=True, name="uq_project_name")
         await idx("projects", [("status", ASCENDING), ("updated_at", DESCENDING)], name="ix_project_status")
@@ -110,6 +123,8 @@ class Database:
         await idx("chapters", [("project_id", ASCENDING), ("chapter_number", ASCENDING)], unique=True,
                   name="uq_chapter_project_number")
         await idx("chapters", [("project_id", ASCENDING), ("status", ASCENDING)], name="ix_chapter_status")
+        # 原创性候选检索：归档时预计算 8-gram 哈希，多键索引按 $in 取候选
+        await idx("chapters", [("shingle_hashes", ASCENDING)], name="ix_chapter_shingle")
         await idx("chapter_versions", [("chapter_id", ASCENDING), ("version_number", ASCENDING)], unique=True,
                   name="uq_version_chapter_number")
         await idx("chapter_versions", [("project_id", ASCENDING), ("chapter_number", ASCENDING)], name="ix_version_project_chapter")
@@ -142,13 +157,18 @@ class Database:
         await idx("model_usage", [("call_id", ASCENDING)], unique=True, name="uq_usage_call")
         await idx("model_usage", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_usage_project_time")
         await idx("model_usage", [("model_config_id", ASCENDING), ("created_at", DESCENDING)], name="ix_usage_model_time")
+        await idx("model_usage", [("task_id", ASCENDING)], name="ix_usage_task")
         await idx("system_logs", [("created_at", DESCENDING)], name="ix_log_time")
         await idx("system_logs", [("category", ASCENDING), ("created_at", DESCENDING)], name="ix_log_category")
         await idx("task_logs", [("task_id", ASCENDING), ("created_at", ASCENDING)], name="ix_task_log_task")
+        await idx("ops_reports", [("project_id", ASCENDING), ("created_at", DESCENDING)], name="ix_ops_report_project")
 
     async def get_settings(self, refresh: bool = False) -> dict:
-        if self._settings_cache is not None and not refresh:
-            return dict(self._settings_cache)
+        # 缓存 30 秒过期：多进程/直改库也能 eventually 看到新值
+        if (self._settings_cache is not None and not refresh
+                and time.monotonic() - self._settings_cache_at < 30):
+            return {**self._settings_cache,
+                    "model_assignments": dict(self._settings_cache.get("model_assignments") or {})}
         merged = dict(config.DEFAULT_SETTINGS)
         merged["model_assignments"] = {}
         try:
@@ -156,31 +176,43 @@ class Database:
                 if doc["_id"] in merged:
                     merged[doc["_id"]] = doc.get("value")
         except Exception:
-            pass
-        # 未获平台正式授权时强制关闭自动发布
+            # 读取失败不写缓存，避免启动时 DB 抖动把默认值钉死
+            logger.exception("read system_settings failed, using defaults without caching")
+            merged["auto_publish_enabled"] = False
+            return merged
         merged["auto_publish_enabled"] = False
         self._settings_cache = merged
-        return dict(merged)
+        self._settings_cache_at = time.monotonic()
+        return {**merged, "model_assignments": dict(merged.get("model_assignments") or {})}
 
     async def set_setting(self, key: str, value: Any) -> None:
         await self.db["system_settings"].update_one(
             {"_id": key}, {"$set": {"value": value, "updated_at": now()}}, upsert=True)
         self._settings_cache = None
+        self._settings_cache_at = 0.0
 
     async def log(self, category: str, message: str, level: str = "INFO",
                   project_id: str | None = None, **meta) -> None:
+        safe_meta = {k: (redact(v) if isinstance(v, str) else v) for k, v in (meta or {}).items()}
         try:
             await self.db["system_logs"].insert_one({
-                "_id": new_id("log_"), "category": category, "level": level, "message": message,
-                "project_id": project_id, "meta": meta or {}, "created_at": now(),
+                "_id": new_id("log_"), "category": category, "level": level,
+                "message": redact(str(message)),
+                "project_id": project_id, "meta": safe_meta, "created_at": now(),
             })
         except Exception:
             logger.exception("write system log failed")
 
     async def transition_task(self, task: dict | None, to_status: str, reason: str = "",
                               task_id: str | None = None, project_id: str | None = None,
-                              extra_set: dict | None = None) -> None:
-        """记录任务状态机变更：更新 agent_tasks 并写入 task_logs / system_logs。"""
+                              extra_set: dict | None = None,
+                              expect: dict | None = None) -> bool:
+        """记录任务状态机变更：更新 agent_tasks 并写入 task_logs / system_logs。
+
+        expect 非空时做 CAS：仅当任务仍满足 expect 条件才流转（如租约回收时
+        校验 status+lease_expires_at 未被其他 worker 改动），不满足返回 False
+        且不写日志，防多 worker 重复回收/覆盖。
+        """
         tid = task_id or (task or {}).get("_id")
         pid = project_id or (task or {}).get("project_id")
         from_status = (task or {}).get("status")
@@ -189,38 +221,81 @@ class Database:
         if extra_set:
             update.update(extra_set)
         if tid:
-            await self.db["agent_tasks"].update_one({"_id": tid}, {"$set": update})
+            query = {"_id": tid, **(expect or {})}
+            res = await self.db["agent_tasks"].update_one(query, {"$set": update})
+            if expect and res.matched_count == 0:
+                return False
         await self.db["task_logs"].insert_one({
             "_id": new_id("tlog_"), "task_id": tid, "project_id": pid, "from_status": from_status,
             "to_status": to_status, "reason": reason, "created_at": timestamp,
         })
         await self.log("task_state", f"任务状态 {from_status} -> {to_status}: {reason or '-'}",
                        project_id=pid, task_id=tid, from_status=from_status, to_status=to_status)
+        return True
 
     async def close(self) -> None:
         await self.client.close()
 
 
+_backup_lock = asyncio.Lock()
+
+
 async def backup_database(db: Database) -> dict:
-    """导出全部非系统集合为 JSON 备份文件（重要数据定期备份）。"""
+    """流式导出全部集合为 JSON 备份（逐条写，不全量载入内存；不含 api_key_enc）。
+
+    原子落名：先写临时文件再 os.replace；进程内锁防手动/定时备份互踩；
+    datetime 以 {"$date": iso} 标记，恢复时可转回 datetime（见部署手册）。
+    """
     import json
+    from datetime import datetime as _dt
     from .utils import iso
-    stamp = now().strftime("%Y%m%d_%H%M%S")
-    path = config.BACKUP_DIR / f"novel_factory_{stamp}.json"
-    payload = {"db": db.db_name, "created_at": iso(now()), "collections": {}}
-    total = 0
-    for name in COLLECTIONS:
-        docs = []
-        async for doc in db.db[name].find({}):
-            docs.append(doc)
-        payload["collections"][name] = docs
-        total += len(docs)
-    # 不备份密钥字段的明文（密文可备份，但为降低风险剔除 api_key_enc）
-    for m in payload["collections"].get("model_configs", []):
-        m.pop("api_key_enc", None)
-    path.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-    return {"file": str(path), "collections": len(COLLECTIONS), "documents": total,
-            "size_bytes": path.stat().st_size, "created_at": iso(now())}
+
+    def _default(o):
+        if isinstance(o, _dt):
+            return {"$date": iso(o)}
+        return str(o)
+
+    async with _backup_lock:
+        stamp = now().strftime("%Y%m%d_%H%M%S")
+        path = config.BACKUP_DIR / f"novel_factory_{stamp}_{new_id()[:8]}.json"
+        tmp = path.with_suffix(".json.tmp")
+        total = 0
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                buf: list[str] = []
+
+                async def flush():
+                    if buf:
+                        chunk = "".join(buf)
+                        buf.clear()
+                        await asyncio.to_thread(fh.write, chunk)
+
+                buf.append('{"db": ' + json.dumps(db.db_name) + ', "created_at": '
+                           + json.dumps(iso(now())) + ', "collections": {')
+                for ci, name in enumerate(COLLECTIONS):
+                    if ci:
+                        buf.append(", ")
+                    buf.append(json.dumps(name) + ": [")
+                    first = True
+                    async for doc in db.db[name].find({}):
+                        if name == "model_configs":
+                            doc.pop("api_key_enc", None)
+                        if not first:
+                            buf.append(", ")
+                        first = False
+                        buf.append(json.dumps(doc, ensure_ascii=False, default=_default))
+                        total += 1
+                        if len(buf) >= 200:
+                            await flush()
+                    buf.append("]")
+                buf.append("}}")
+                await flush()
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return {"file": str(path), "collections": len(COLLECTIONS), "documents": total,
+                "size_bytes": path.stat().st_size, "created_at": iso(now())}
 
 
 __all__ = ["Database", "COLLECTIONS", "TASK_STATES", "backup_database", "DuplicateKeyError", "timedelta"]

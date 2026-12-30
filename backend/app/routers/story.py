@@ -162,7 +162,9 @@ async def update_character(character_id: str, payload: CharacterUpdate, db: Data
     if "current_state" in updates:
         updates["current_state"] = {**(c.get("current_state") or {}), **updates["current_state"]}
     updates.update({"version": int(c.get("version", 1)) + 1, "updated_at": now()})
-    await db.col("characters").update_one({"_id": character_id}, {"$set": updates})
+    res = await db.col("characters").update_one({"_id": character_id}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("characters").find_one({"_id": character_id})), "人物已更新")
 
 
@@ -224,7 +226,9 @@ async def update_relation(relation_id: str, payload: RelationUpdate, db: Databas
         raise HTTPException(status_code=409, detail="该人物关系已存在")
     if updates:
         updates["updated_at"] = now()
-        await db.col("character_relations").update_one({"_id": relation_id}, {"$set": updates})
+        res = await db.col("character_relations").update_one({"_id": relation_id}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("character_relations").find_one({"_id": relation_id})), "人物关系已更新")
 
 
@@ -283,7 +287,9 @@ async def update_arc(arc_id: str, payload: ArcUpdate, db: Database = Depends(get
     updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
     if updates:
         updates["updated_at"] = now()
-        await db.col("plot_arcs").update_one({"_id": arc_id}, {"$set": updates})
+        res = await db.col("plot_arcs").update_one({"_id": arc_id}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("plot_arcs").find_one({"_id": arc_id})), "剧情线已更新")
 
 
@@ -382,7 +388,9 @@ async def update_plan(plan_id: str, payload: PlanUpdate, db: Database = Depends(
         raise HTTPException(status_code=404, detail="章节计划不存在")
     updates = _clean(payload.model_dump(exclude_unset=True))
     updates["updated_at"] = now()
-    await db.col("chapter_plans").update_one({"_id": plan_id}, {"$set": updates})
+    res = await db.col("chapter_plans").update_one({"_id": plan_id}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("chapter_plans").find_one({"_id": plan_id})), "章节计划已更新")
 
 
@@ -429,7 +437,9 @@ async def update_foreshadow(foreshadow_id: str, payload: ForeshadowUpdate, db: D
         raise HTTPException(status_code=404, detail="伏笔不存在")
     updates = _clean(payload.model_dump(exclude_unset=True))
     updates["updated_at"] = now()
-    await db.col("foreshadows").update_one({"_id": foreshadow_id}, {"$set": updates})
+    res = await db.col("foreshadows").update_one({"_id": foreshadow_id}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="记录不存在")
     return ok(serialize(await db.col("foreshadows").find_one({"_id": foreshadow_id})), "伏笔已更新")
 
 

@@ -3,14 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import random
+import re
 import time
 from typing import Any
 
 import httpx
 
+from urllib.parse import urlparse
+
 from .db import Database
+from .netguard import is_loopback_host, validate_model_base_url
 from .security import decrypt_secret, redact
 from .utils import iso, money, new_id, now, parse_json_loose
+
+logger = logging.getLogger("novelfactory.llm")
 
 
 class LLMError(Exception):
@@ -25,13 +33,26 @@ class LLMJsonError(LLMError):
     pass
 
 
+class CallLimitExceeded(LLMError):
+    """单任务 LLM 调用次数达到 max_llm_calls_per_task 上限。"""
+
+
+def _client_kwargs(base_url: str, timeout: float) -> dict:
+    # 回环地址（本机 Ollama/mock）不走环境代理，避免 NO_PROXY 配置异常时本地调用全挂
+    host = urlparse(base_url or "").hostname or ""
+    return {"timeout": timeout, "trust_env": not is_loopback_host(host)}
+
+
 def _finish_reason(raw: Any) -> str | None:
     if not isinstance(raw, dict):
         return None
     choices = raw.get("choices") or []
     if choices and isinstance(choices[0], dict):
-        return choices[0].get("finish_reason")
-    return raw.get("stop_reason")
+        fr = choices[0].get("finish_reason")
+    else:
+        fr = raw.get("stop_reason")
+    # Anthropic 截断值 max_tokens 归一化为 length，续写/截断判定统一
+    return "length" if fr == "max_tokens" else fr
 
 
 def _api_key(cfg: dict) -> str:
@@ -52,8 +73,12 @@ async def resolve_chain(db: Database, task_type: str, project_id: str | None = N
     usable = []
     for c in configs:
         try:
+            # 每次组链都做 DNS 校验，防存量配置/域名解析漂移到内网
+            await asyncio.to_thread(validate_model_base_url, c.get("base_url") or "",
+                                    resolve_dns=True)
             c["_plain_key"] = _api_key(c)
-        except Exception:
+        except Exception as e:
+            logger.warning("model %s skipped in chain: %s", c.get("name"), redact(str(e))[:200])
             continue
         if c["_plain_key"]:
             usable.append(c)
@@ -86,7 +111,12 @@ async def resolve_chain(db: Database, task_type: str, project_id: str | None = N
     return chain
 
 
-async def _check_budget(db: Database, project_id: str | None) -> None:
+async def _check_budget(db: Database, project_id: str | None, estimate_cost: float = 0.0) -> None:
+    """调用前预算检查：已花费 + 本次预估（按提示长度与 max_tokens 粗估）。
+
+    并发下仍可能有小幅超支（多个调用同时通过检查），任务级
+    max_llm_calls_per_task 是兜底；单价未配置（0）时金额上限不生效。
+    """
     settings = await db.get_settings()
     global_limit = float(settings.get("global_cost_limit") or 0)
     if global_limit > 0:
@@ -94,8 +124,9 @@ async def _check_budget(db: Database, project_id: str | None) -> None:
             {"$match": {"success": True}},
             {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
         spent = agg[0]["cost"] if agg else 0.0
-        if spent >= global_limit:
-            raise BudgetExceeded(f"已达到全局费用上限（已花费 {spent:.4f} / 上限 {global_limit}）")
+        if spent + estimate_cost > global_limit:
+            raise BudgetExceeded(
+                f"已达到全局费用上限（已花费 {spent:.4f} + 本次预估 {estimate_cost:.4f} / 上限 {global_limit}）")
     if project_id:
         proj = await db.col("projects").find_one({"_id": project_id}, {"cost_limit": 1})
         limit = float((proj or {}).get("cost_limit") or 0)
@@ -104,23 +135,26 @@ async def _check_budget(db: Database, project_id: str | None) -> None:
                 {"$match": {"project_id": project_id, "success": True}},
                 {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
             spent = agg[0]["cost"] if agg else 0.0
-            if spent >= limit:
-                raise BudgetExceeded(f"项目已达到费用上限（已花费 {spent:.4f} / 上限 {limit}）")
+            if spent + estimate_cost > limit:
+                raise BudgetExceeded(
+                    f"项目已达到费用上限（已花费 {spent:.4f} + 本次预估 {estimate_cost:.4f} / 上限 {limit}）")
 
 
 async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperature: float,
                       max_tokens: int, json_mode: bool, tools: list[dict] | None,
                       timeout: float) -> tuple[str, dict, dict]:
+    validate_model_base_url(cfg.get("base_url") or "")
     provider = cfg.get("provider_type", "openai_compatible")
     base = (cfg.get("base_url") or "").rstrip("/")
     model = cfg.get("model_name") or ""
     supports_json = bool((cfg.get("capabilities") or {}).get("supports_json_mode"))
     headers = {"Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(**_client_kwargs(base, timeout)) as client:
         if provider == "anthropic":
             system_parts = [m["content"] for m in messages if m.get("role") == "system"]
             conv = [{"role": m["role"], "content": m["content"]} for m in messages if m.get("role") != "system"]
-            body = {"model": model, "max_tokens": max_tokens, "temperature": temperature,
+            body = {"model": model, "max_tokens": max_tokens,
+                    "temperature": min(1.0, max(0.0, temperature)),
                     "messages": conv, "system": "\n".join(system_parts)}
             if tools:
                 body["tools"] = [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
@@ -129,11 +163,19 @@ async def _do_request(cfg: dict, api_key: str, messages: list[dict], *, temperat
             url = base + "/v1/messages" if not base.endswith("/v1") else base + "/messages"
             r = await client.post(url, json=body, headers=headers)
             if r.status_code >= 400:
-                raise LLMError(f"HTTP {r.status_code}: {redact(r.text[:300], [api_key])}")
+                ra = r.headers.get("retry-after")
+                raise LLMError(f"HTTP {r.status_code}: {redact(r.text[:300], [api_key])}"
+                               + (f" retry_after={ra}" if ra else ""))
             data = r.json()
             content = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+            tool_uses = [b for b in data.get("content", []) if b.get("type") == "tool_use"]
+            if not content and tool_uses:
+                content = json.dumps({"tool_calls": tool_uses}, ensure_ascii=False)
             u = data.get("usage", {})
-            usage = {"prompt_tokens": int(u.get("input_tokens", 0)), "completion_tokens": int(u.get("output_tokens", 0))}
+            usage = {"prompt_tokens": int(u.get("input_tokens", 0))
+                     + int(u.get("cache_creation_input_tokens", 0))
+                     + int(u.get("cache_read_input_tokens", 0)),
+                     "completion_tokens": int(u.get("output_tokens", 0))}
             return content, usage, data
         # OpenAI 兼容（OpenAI / Qwen / MiMo / 其他）
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
@@ -167,7 +209,7 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
                      agent: str, task_type: str, cfg: dict, success: bool, prompt_tokens: int,
                      completion_tokens: int, latency_ms: int, error: str | None = None,
                      fallback_from: str | None = None, attempt: int = 1) -> dict:
-    cost = _cost(cfg, prompt_tokens, completion_tokens) if success else 0.0
+    cost = _cost(cfg, prompt_tokens, completion_tokens)
     rec = {
         "_id": call_id, "call_id": call_id, "project_id": project_id, "task_id": task_id,
         "agent": agent, "task_type": task_type, "model_config_id": cfg.get("_id"),
@@ -182,6 +224,38 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
     return rec
 
 
+async def _log_usage_safe(db: Database, **kw) -> dict:
+    """落账失败只告警，不误触发模型重试/切换（避免重复计费）。"""
+    try:
+        return await _log_usage(db, **kw)
+    except Exception:
+        logger.exception("log model usage failed")
+        cfg = kw.get("cfg") or {}
+        return {"cost": _cost(cfg, kw.get("prompt_tokens", 0), kw.get("completion_tokens", 0))}
+
+
+_call_reservations: dict[str, dict] = {}
+
+
+async def _reserve_call(task_id: str | None, limit: int, db: Database) -> bool:
+    """进程内原子预留一次调用额度（含并行审查），防并发超限。"""
+    if not task_id or limit <= 0:
+        return True
+    slot = _call_reservations.setdefault(task_id, {"lock": asyncio.Lock(), "inflight": 0})
+    async with slot["lock"]:
+        used = await db.col("model_usage").count_documents({"task_id": task_id})
+        if used + slot["inflight"] >= limit:
+            return False
+        slot["inflight"] += 1
+        return True
+
+
+def _release_call(task_id: str | None) -> None:
+    if task_id and task_id in _call_reservations:
+        slot = _call_reservations[task_id]
+        slot["inflight"] = max(0, slot["inflight"] - 1)
+
+
 async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[dict],
                    project_id: str | None = None, task_id: str | None = None,
                    json_mode: bool = False, temperature: float | None = None,
@@ -189,13 +263,21 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                    max_models: int = 3, tools: list[dict] | None = None) -> dict:
     """调用模型并自动重试/切换备用模型。返回 content 与调用元数据。"""
     settings = await db.get_settings()
-    await _check_budget(db, project_id)
     if temperature is None:
         temperature = float(settings.get("default_temperature", 0.8))
     if max_tokens is None:
         max_tokens = int(settings.get("default_max_tokens", 4096))
     chain = await resolve_chain(db, task_type, project_id, model_id)
     chain = chain[:max(1, max_models)]
+    # 本次费用预估：提示字符/2 近似 token + max_tokens 输出上限，按首选模型单价
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    if tools:
+        prompt_chars += len(json.dumps(tools, ensure_ascii=False))
+    # 中文约 1 字/token 以上，按 chars/1 估；取链上最贵模型（软上限，见文档）
+    estimate = max((_cost(c, prompt_chars, int(max_tokens)) for c in chain), default=0.0)
+    await _check_budget(db, project_id, estimate_cost=estimate)
+    # 单任务调用上限（含失败尝试）：按 model_usage 已记录次数计数
+    call_limit = int(settings.get("max_llm_calls_per_task") or 0)
     errors: list[str] = []
     fallback_from: str | None = None
     for cfg in chain:
@@ -205,6 +287,9 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
         model_max = int(cfg.get("max_output_tokens") or 0)
         use_max_tokens = min(int(max_tokens), model_max) if model_max > 0 else int(max_tokens)
         for attempt in range(max_retries + 1):
+            if not await _reserve_call(task_id, call_limit, db):
+                raise CallLimitExceeded(
+                    f"单任务 LLM 调用已达上限 {call_limit} 次（max_llm_calls_per_task），停止继续调用")
             call_id = new_id("call_")
             started = time.perf_counter()
             try:
@@ -216,7 +301,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                 if not (content or "").strip() and not tools:
                     raise LLMError(f"模型返回空内容（finish_reason={fr}，可能达到最大输出长度）")
                 latency = int((time.perf_counter() - started) * 1000)
-                rec = await _log_usage(db, call_id=call_id, project_id=project_id, task_id=task_id,
+                rec = await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id,
                                        agent=agent, task_type=task_type, cfg=cfg, success=True,
                                        prompt_tokens=usage["prompt_tokens"], completion_tokens=usage["completion_tokens"],
                                        latency_ms=latency, fallback_from=fallback_from, attempt=attempt + 1)
@@ -226,14 +311,14 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                         "fallback_from": fallback_from, "attempts": attempt + 1, "finish_reason": fr}
             except asyncio.TimeoutError:
                 err = f"调用超时（>{timeout}s）"
-                await _log_usage(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
+                await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
                                  task_type=task_type, cfg=cfg, success=False, prompt_tokens=0, completion_tokens=0,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
                                  fallback_from=fallback_from, attempt=attempt + 1)
                 errors.append(f"{cfg.get('name')}: {err}")
             except Exception as e:  # noqa: BLE001
-                err = redact(str(e), [api_key])[:300]
-                await _log_usage(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
+                err = redact(str(e), [api_key])[:300] or f"{type(e).__name__}（无错误信息）"
+                await _log_usage_safe(db, call_id=call_id, project_id=project_id, task_id=task_id, agent=agent,
                                  task_type=task_type, cfg=cfg, success=False, prompt_tokens=0, completion_tokens=0,
                                  latency_ms=int((time.perf_counter() - started) * 1000), error=err,
                                  fallback_from=fallback_from, attempt=attempt + 1)
@@ -241,7 +326,12 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                 # 鉴权/参数类错误与空内容（疑似输出长度耗尽）无需重试同一模型，直接切换备用模型
                 if "HTTP 401" in err or "HTTP 403" in err or "HTTP 404" in err or "HTTP 400" in err or "空内容" in err:
                     break
-            await asyncio.sleep(0.05 * (attempt + 1))
+            finally:
+                _release_call(task_id)
+            if attempt < max_retries:
+                m = re.search(r"retry_after=(\d+(?:\.\d+)?)", " ".join(errors[-1:]))
+                delay = min(10.0, float(m.group(1))) if m else min(2.0, 0.3 * (2 ** attempt))
+                await asyncio.sleep(delay + random.uniform(0, 0.2))
         fallback_from = cfg["_id"]
         await db.log("model_fallback", f"模型 {cfg.get('name')} 调用失败，切换备用模型", level="WARNING",
                      project_id=project_id, failed_model=cfg.get("name"), task_type=task_type)
@@ -251,7 +341,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
 async def call_json(db: Database, *, task_type: str, agent: str, system: str, user: str,
                     project_id: str | None = None, task_id: str | None = None,
                     temperature: float | None = None, max_tokens: int | None = None,
-                    model_id: str | None = None, expect: type | None = None,
+                    model_id: str | None = None, expect: type | None = dict,
                     max_parse_retries: int = 1, tools: list[dict] | None = None) -> dict:
     """要求模型输出 JSON 并解析。解析失败时在同一模型链上重试（附带修复提示）。"""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -294,6 +384,13 @@ async def call_json(db: Database, *, task_type: str, agent: str, system: str, us
 async def probe_model(db: Database, cfg: dict) -> dict:
     """实际能力检测：连通性 / JSON 模式 / 工具调用 / 流式，不假定所有模型一致。"""
     api_key = _api_key(cfg)
+    try:
+        await asyncio.to_thread(validate_model_base_url, cfg.get("base_url") or "",
+                                resolve_dns=True)
+    except Exception as e:
+        return {"supports_json_mode": False, "supports_tool_calls": False,
+                "supports_streaming": False, "reachable": False, "latency_ms": None,
+                "error": f"base_url 校验失败：{e}"}
     result: dict[str, Any] = {"supports_json_mode": False, "supports_tool_calls": False,
                               "supports_streaming": False, "reachable": False, "latency_ms": None, "error": None}
     started = time.perf_counter()
@@ -350,7 +447,7 @@ async def probe_model(db: Database, cfg: dict) -> dict:
             base = (cfg.get("base_url") or "").rstrip("/")
             body = {"model": cfg.get("model_name"), "messages": [{"role": "user", "content": "数到3"}],
                     "max_tokens": 10, "stream": True}
-            async with httpx.AsyncClient(timeout=20) as client:
+            async with httpx.AsyncClient(**_client_kwargs(base, 20)) as client:
                 async with client.stream("POST", base + "/chat/completions", json=body,
                                          headers={"Authorization": f"Bearer {api_key}"}) as r:
                     if r.status_code < 400:
@@ -381,9 +478,12 @@ async def health_check(db: Database, cfg: dict) -> dict:
     ok = False
     err = None
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        await asyncio.to_thread(validate_model_base_url, cfg.get("base_url") or "",
+                                resolve_dns=True)
+        async with httpx.AsyncClient(**_client_kwargs(base, 15)) as client:
             if cfg.get("provider_type") == "anthropic":
-                r = await client.post(base + "/v1/messages", headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                url = base + "/messages" if base.endswith("/v1") else base + "/v1/messages"
+                r = await client.post(url, headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
                                       json={"model": cfg.get("model_name"), "max_tokens": 4,
                                             "messages": [{"role": "user", "content": "hi"}]})
             else:

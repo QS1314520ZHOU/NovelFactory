@@ -2,7 +2,7 @@
 
 面向番茄小说平台的本地可部署 AI 小说生产系统：多项目隔离、多模型接入与主备切换、14 个专业 Agent 协作、10 维验收保障、20 个中文前端页面。后端 Python 3.12 + FastAPI + MongoDB，前端 Vue 3 + TypeScript + Vite + Element Plus + ECharts。
 
-> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（29 个集合、73 个索引），不影响机器上其它已有数据库。
+> 当前版本已在 Windows 11 本机完成真实运行验证：后端 `http://127.0.0.1:8010`，前端 `http://127.0.0.1:5173`（构建产物存在时也可直接通过后端 8010 访问界面），MongoDB 使用独立库 `novel_factory`（29 个集合、76 个索引），不影响机器上其它已有数据库。
 
 ---
 
@@ -67,10 +67,11 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pip install
 - **选题**：每轮 10 个原创候选，量化评分排序，前 3 名进入策划，可人工勾选/采用并绑定项目。
 - **章节生产状态机**：`start → context → scene_plan → draft → review ↔ revising → memory → archive → publish_prep → done`，每个阶段持久化 checkpoint；任务状态 `PENDING/RUNNING/REVIEWING/REVISING/APPROVED/ARCHIVED/PUBLISH_PENDING/PUBLISHED/FAILED/QUARANTINED`，每次状态流转写入 `task_logs`。
 - **质量审查**：6 维度（满分 100），85 分通过；合并 LLM 审稿意见与确定性检查（字数、重复段落/句子、开头结尾雷同、人物状态矛盾、时间线锚点）；存在 critical/major 问题时返工，最多 3 轮，仍不通过置为 `FAILED` 并进入人工异常队列。
-- **原创性审查**：章节内重复段落/句子、章节间 n-gram 相似度、跨项目相似度检测，超阈值即返工。
-- **合规审查一票否决**：确定性违规词初筛 + LLM 审查；不通过立即 `QUARANTINED` 隔离、不返工、不进入发布队列，需人工处理并留痕。
+- **原创性审查**：章节内重复段落/句子、章节间 n-gram 相似度、跨项目相似度检测，超阈值即返工。归档时预计算 8-gram 片段哈希落库（`chapters.shingle_hashes`，带多键索引），审查时只取有片段重合的候选章节比对，不再每轮全量加载全部正文；存量已归档章节在首次审查时懒回填哈希。阈值与判定口径不变。
+- **合规审查一票否决**：确定性违规词初筛（minor 提示、留痕供人工复核，不单独触发隔离）+ LLM 合规审查；以合规 Agent 判定为准，不通过立即 `QUARANTINED` 隔离、不返工、不进入发布队列，需人工处理并留痕。质量/原创性/合规三路审查并行执行，合规/原创使用精简上下文；任一路异常时其余两路结果仍落库，错误如实写入任务。
 - **记忆一致性**：每章提取摘要、事实、人物状态变化、时间线、伏笔变化写入 `story_memories`；人物 `current_state`/`version` 按章更新（同章多次变化只递增一次版本）；下一章上下文强制注入人物位置/状态/时间线/未回收伏笔，保证前后一致。
-- **可靠性与成本**：任务租约 + 心跳续租、超时回收、原子领取、幂等键防重复章节与重复发布、按项目并发限制、模型超时重试与主备切换（每次调用含失败均记入 `model_usage`）、全局与项目费用上限、单任务最大 LLM 调用次数防无限递归与反复返工、定时/手动 JSON 备份、项目完整导出（Markdown + JSON + manifest + zip）、日志脱敏不泄露 API Key。
+- **正文生成**：主笔/返工输出纯文本（首行 `标题：…`，其余为正文；兼容模型仍返回 JSON），不再要求整章 JSON 长输出；`finish_reason=length` 截断或字数不足时自动续写拼接（非流式落盘）。字数范围由 `word_count_min`/`word_count_max` 控制，返工下限由 `rework_word_count_min` 控制，均进入提示与确定性检查。
+- **可靠性与成本**：任务租约 + 心跳续租、超时回收、原子领取、幂等键防重复章节与重复发布、worker 真并发（`worker_concurrency` 全局 + `project_concurrency` 单项目同时生效，空闲退避减少轮询）、断点恢复幂等（draft/revising 版本复用、memory 重入不重复插事件/facts/人物版本、archive 恢复可续跑）、模型超时重试与主备切换（每次调用含失败均记入 `model_usage`）、全局与项目费用上限（调用前按提示长度与 `max_tokens` 预估，并发下仍可能小幅超支，由单任务调用上限兜底；单价为 0 时金额上限不生效）、单任务最大 LLM 调用次数 `max_llm_calls_per_task` 按任务计数强制、单任务超时 `task_timeout_seconds` 强制（超时置 `FAILED` 并释放锁）、定时/手动 JSON 备份（流式写出）、项目完整导出（Markdown + JSON + manifest + zip）、日志脱敏不泄露 API Key。
 - **发布保护**：未获番茄小说平台正式授权，自动发布一律拒绝（`409` + 说明），系统仅生成发布包并使记录停留在 `PUBLISH_PENDING`，需人工在官方作者后台发布后回填结果（`mark-published` / `mark-failed`）。
 - **20 个中文前端页面**：系统总览、项目列表、项目详情、市场研究、题材选题、故事圣经、人物、剧情、章节（正文/版本对比/审稿意见）、Agent、任务中心（暂停/恢复/重试/取消/自动刷新）、质量审查、原创性审查、合规审查、发布管理、运营分析、模型管理、成本管理、系统配置、日志中心。所有页面读取真实后端接口，支持分页/搜索/筛选，无数据时显示“未知/暂无数据”，不编造业务指标。
 - **市场研究**：公开来源管理、CSV 手工导入导出（幂等去重）、仅采集 robots.txt 允许的公开页面（禁止即 403 并记录日志）、批次趋势对比、竞争分析、生成市场报告。
@@ -86,7 +87,7 @@ D:\NovelFactory
 │  ├─ app/
 │  │  ├─ main.py            FastAPI 入口、lifespan（worker + 定时备份）、静态托管 frontend/dist
 │  │  ├─ config.py          路径/环境变量/默认配置/14 个 Agent 角色
-│  │  ├─ db.py              MongoDB 访问层、29 集合、44 个业务索引、任务状态流转、备份
+│  │  ├─ db.py              MongoDB 访问层、29 集合、47 个业务索引、任务状态流转、备份
 │  │  ├─ security.py        Fernet 密钥加密、掩码、日志脱敏
 │  │  ├─ llm.py             模型链解析、调用日志、重试/主备切换、预算、能力探测、健康检查
 │  │  ├─ context.py         章节上下文组装（人物状态/时间线/记忆/伏笔/前情）
@@ -95,10 +96,11 @@ D:\NovelFactory
 │  │  ├─ production.py      章节生产状态机、checkpoint、版本归档、任务入队
 │  │  ├─ publishing.py      发布队列、发布包生成、人工回填、自动发布拒绝
 │  │  ├─ export.py          项目完整导出（Markdown/JSON/manifest/zip）
-│  │  ├─ worker.py          任务 worker：租约/心跳/回收/原子领取/并发控制/多种 handler
+│  │  ├─ worker.py          任务 worker：租约/心跳/回收/原子领取/真并发任务池/任务超时/多种 handler
+│  │  ├─ netguard.py        出站地址校验：市场采集 SSRF 防护、模型 base_url 校验
 │  │  └─ routers/           projects, market, topics, story, chapters, tasks, publishing, operations, system
 │  ├─ scripts/              import_opencode_key.py（可选本地凭据导入）、real_model_e2e.py（真实模型端到端验证）
-│  ├─ tests/                mock_llm.py、conftest.py、helpers.py、test_acceptance.py、test_extended.py
+│  ├─ tests/                mock_llm.py、conftest.py、helpers.py、test_acceptance.py、test_extended.py、test_p0_p1.py
 │  └─ requirements.txt
 ├─ frontend/                Vue 3 + TS + Vite + Element Plus + ECharts（20 个页面）
 ├─ scripts/                 start.ps1 / stop.ps1 / start.bat / stop.bat
@@ -120,6 +122,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe -m pytest test
 
 - `tests/test_acceptance.py`：10 项验收测试（多项目隔离、模型切换、章节生产、记忆一致性、剧情矛盾、自动返工、断点恢复、成本统计、发布保护、完整导出）。
 - `tests/test_extended.py`：8 组扩展测试（合规隔离、任务控制与幂等、模型管理与密钥保护、任务/项目级模型切换、市场研究全链路、运营真实数据、设定/人物/剧情管理 API、系统管理/总览/日志/备份）。
+- `tests/test_p0_p1.py`：P0/P1 回归测试（纯文本解析与续写、worker 真并发与任务超时、原创性候选比对与懒回填、自定义头/Origin/令牌/SSRF/模型地址校验、archive 恢复与 memory 重入幂等、草稿版本崩溃复用、上下文预算、并行审查一路失败、单任务调用上限、初筛/时间线降级）。
 
 最近一次完整运行结果见 `docs/04-八阶段交付与验收测试报告.md`。
 
@@ -149,6 +152,11 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 | `NF_BACKUP_DISABLED` | 未设置 | 设为 `1` 关闭定时备份（测试用） |
 | `NF_PYTHON` | 自动探测 Python 3.12 | 启动脚本使用的 Python 解释器 |
 | `NF_API_PORT` / `NF_FRONTEND_PORT` | `8010` / `5173` | 启动/停止脚本使用的端口 |
+| `NF_API_TOKEN` | 未设置 | 设置后所有 `/api`（及 `/docs`）须带 `X-API-Token` 或 Bearer 令牌 |
+| `NF_CORS_ORIGINS` | 本机 5173/8010 | 逗号分隔的 CORS/Origin 白名单（`*` 不生效） |
+| `NF_ALLOW_PRIVATE_MODEL_URL` | 未设置 | 设为 `1` 允许模型 base_url 指向局域网私网地址 |
+| `NF_MARKET_COLLECT_ALLOW_HOSTS` | 未设置 | 市场采集精确放行 host:port（本地联调用） |
+| `NF_OPENCODE_DB` / `NF_MODEL_BASE_URL` / `NF_FLASH_MODEL` / `NF_PRO_MODEL` | 见脚本 | `import_opencode_key.py` 导入脚本参数 |
 
 系统业务参数（返工轮数、通过分数、字数上下限、原创性阈值、全局费用上限、单任务最大 LLM 调用数、并发数、租约、备份间隔、默认模型、任务模型分配等）可在「系统配置」页面热更新并立即对新任务生效。`auto_publish_enabled` 固定为 `false`、`publish_mode` 固定为 `manual_export`，接口拒绝任何开启尝试。
 
@@ -158,9 +166,11 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 
 - **密钥**：API Key 使用 Fernet 加密存入 `model_configs.api_key_enc`；对外接口只返回 `has_api_key` 与掩码 `api_key_mask`（如 `sk-****39vq`）；系统日志、任务日志、模型调用日志、错误信息均经过脱敏；备份文件不包含 `api_key_enc` 字段；`.gitignore` 排除 `data/` 与 `*.key`。
 - **数据隔离**：所有业务集合均带 `project_id`；项目名唯一；跨项目查询均按 `project_id` 过滤（见验收测试 `test_01`）。
-- **不可变归档**：`chapter_versions` 版本不可修改，归档 Markdown 以独占模式 `x` 写入 `data/archives/{project_id}/chapter_%04d_v%d.md`，绝不覆盖已归档正文（Windows 下统一 LF 换行）。
-- **备份**：`POST /api/system/backups` 生成 JSON 备份（不含密钥字段），定时任务按 `backup_interval_minutes` 自动执行；路径 `data/backups/novel_factory_<时间>.json`；恢复方式见 `docs/05-部署运维手册.md`。
+- **不可变归档**：`chapter_versions` 版本不可修改，归档 Markdown 以临时文件+原子 rename 写入（半成品自动修复） `data/archives/{project_id}/chapter_%04d_v%d.md`，绝不覆盖已归档正文（Windows 下统一 LF 换行）。
+- **备份**：`POST /api/system/backups` 生成 JSON 备份（不含密钥字段），定时任务按 `backup_interval_minutes` 自动执行；路径 `data/backups/novel_factory_<时间>_<随机>.json`（原子落名，datetime 以 `{"$date": iso}` 标记）；恢复方式见 `docs/05-部署运维手册.md`。
 - **已有数据保护**：仅使用独立库 `novel_factory`；测试使用 `novel_factory_test`；不修改机器上其它任何数据库。
+- **本地 API 防护**：CORS 仅白名单来源（本机 5173/8010，可用 `NF_CORS_ORIGINS` 扩展）；带非白名单 `Origin` 的 `/api` 请求直接 403；写请求及有写盘副作用的 GET（导出/下载）必须带自定义头 `X-NovelFactory-Client`（前端与脚本已同步），防止浏览器跨站简单请求驱动本地 API。设置 `NF_API_TOKEN` 后所有 `/api` 还须带令牌。未设置令牌时仍是本机信任模型，不要把后端端口暴露到局域网/公网。
+- **出站请求防护**：市场采集只允许公网 http/https，拒绝回环/私网/链路本地/保留地址，重定向逐跳校验，响应大小设上限（页面 2MB、robots 512KB）；DNS 解析后逐个 IP 校验，仍存在 DNS rebinding 的 TOCTOU 残余风险。模型 `base_url` 允许回环（本机 Ollama/mock，意味着本机进程可被后端调用，请只配置可信本机服务），非回环私网默认拒绝，确需局域网推理机时显式设置 `NF_ALLOW_PRIVATE_MODEL_URL=1`。
 
 ---
 
@@ -171,7 +181,7 @@ C:\Users\29342\AppData\Local\Programs\Python\Python312\python.exe scripts\real_m
 3. **真实模型计费单价**：本机小米 MiMo 模型的 `input_cost_per_1k` / `output_cost_per_1k` 默认配置为 `0`（未在代码中硬编码官方价格），Token 会真实统计但成本金额为 0；请按官方计费标准在「模型管理」中填写后，成本统计与项目费用上限即按真实单价生效。
 4. **运营数据来源**：阅读/留存/收益等指标必须由用户从作者后台导出 CSV 后导入，系统不自动抓取平台后台数据，未导入指标显示“未知”。
 5. **前端构建**：`frontend/dist` 已在本地构建用于后端静态托管；源码在 `frontend/`，可按需重新 `npm run build`。
-6. **真实模型端到端验证现状**：小米 MiMo 真实模型已完成能力探测、自动策划（`APPROVED`）、第 1 章草稿（3826 字 v1）与质量/原创性/合规三路审查（质量 78.7 分未通过→正确进入返工）。但在真实模型返工（`chapter_revise`）阶段，Flash/Pro 在 `max_tokens=6000/8192` 下均返回空内容（`finish_reason=length`），第 1 章未能完成到归档/发布准备；验证项目 `proj_28377dcbe72e41ddb021350c89a24e20` 的第 1 章任务已暂停并保留 `revising` 检查点（`paused=true`）。返工、记忆、归档、发布保护、导出等完整流程目前由 18 项自动化测试在独立测试库 + 本地 mock 模型上验证通过。详见 `docs/06-真实模型端到端验证报告.md`。
+6. **真实模型端到端验证现状**：小米 MiMo 真实模型已完成能力探测、自动策划（`APPROVED`）、第 1 章草稿（3826 字 v1）与质量/原创性/合规三路审查（质量 78.7 分未通过→正确进入返工）。但在真实模型返工（`chapter_revise`）阶段，Flash/Pro 在 `max_tokens=6000/8192` 下均返回空内容（`finish_reason=length`），第 1 章未能完成到归档/发布准备；验证项目 `proj_28377dcbe72e41ddb021350c89a24e20` 的第 1 章任务已暂停并保留 `revising` 检查点（`paused=true`）。返工、记忆、归档、发布保护、导出等完整流程目前由自动化测试在独立测试库 + 本地 mock 模型上验证通过。此后正文/返工已改为纯文本输出 + 截断续写以解决该问题，但**尚未重新做真实模型联调验证**，不得视为已在真实模型上跑通。详见 `docs/06-真实模型端到端验证报告.md`。
 7. **单机部署**：当前面向 Windows 本机单实例部署，未提供 Docker/Kubernetes 编排与多机分布式 worker；MongoDB 使用本机已安装的 Windows 服务。
 
 ---

@@ -108,8 +108,11 @@ async def api(db, mock_server):
     worker = Worker(db, worker_id="test-worker")
     app.state.db = db
     app.state.worker = worker
+    # 市场采集 SSRF 防护默认拒绝回环；测试精确放行本地 mock 站点 host:port
+    os.environ["NF_MARKET_COLLECT_ALLOW_HOSTS"] = f"127.0.0.1:{mock_server['port']}"
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver",
+                                 headers={"X-NovelFactory-Client": "test"}) as client:
         yield {"client": client, "db": db, "worker": worker, "api": "http://testserver/api",
                "mock_base": mock_server["base_url"].rsplit("/v1", 1)[0], "mock_server": mock_server}
         await worker.stop()

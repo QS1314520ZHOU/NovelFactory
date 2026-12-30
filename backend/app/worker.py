@@ -16,6 +16,20 @@ from .utils import new_id, now
 
 logger = logging.getLogger("novelfactory.worker")
 ACTIVE_STATES = ["RUNNING", "REVIEWING", "REVISING"]
+# write_chapter 在 APPROVED/ARCHIVED 时执行尚未结束（memory/archive/publish_prep），
+# 同样计入并发、可回收；plan_novel 的 APPROVED 是终态，不在此列。
+EXECUTING_QUERY = {"$or": [
+    {"status": {"$in": ACTIVE_STATES}},
+    {"status": {"$in": ["APPROVED", "ARCHIVED"]}, "task_type": "write_chapter"},
+]}
+
+
+def is_executing(task: dict | None) -> bool:
+    if not task:
+        return False
+    if task.get("status") in ACTIVE_STATES:
+        return True
+    return task.get("status") in ("APPROVED", "ARCHIVED") and task.get("task_type") == "write_chapter"
 
 
 class Worker:
@@ -25,28 +39,42 @@ class Worker:
         self._loop_task: asyncio.Task | None = None
         self._stopping = False
         self.last_tick_at = None
+        self._active: set[asyncio.Task] = set()  # 真并发任务池
+        self._timing_out: set[str] = set()
 
     # ---------- 租约回收（断点恢复） ----------
     async def recover_stale(self) -> int:
         now_dt = now()
         recovered = 0
         stale = [t async for t in self.db.col("agent_tasks").find({
-            "status": {"$in": ACTIVE_STATES}, "lease_expires_at": {"$lt": now_dt}})]
+            "$and": [EXECUTING_QUERY,
+                     {"$or": [{"lease_expires_at": {"$lt": now_dt}},
+                              {"lease_expires_at": None, "locked_by": None}]}]})]
         for t in stale:
+            # CAS：仅当状态与租约仍是查到的旧值才回收，防多 worker 重复回收
+            expect = {"status": t.get("status"), "lease_expires_at": t.get("lease_expires_at")}
+            if t.get("cancel_requested"):
+                await self.db.transition_task(t, "FAILED", "用户取消任务（租约回收时确认）", extra_set={
+                    "locked_by": None, "lease_expires_at": None, "error": "用户取消任务",
+                    "finished_at": now()}, expect=expect)
+                continue
             if int(t.get("attempts", 0)) >= int(t.get("max_attempts", 3)):
-                await self.db.transition_task(t, "FAILED", "任务租约超时且已达到最大尝试次数", extra_set={
+                ok = await self.db.transition_task(t, "FAILED", "任务租约超时且已达到最大尝试次数", extra_set={
                     "locked_by": None, "lease_expires_at": None, "error": "执行中断且超过最大尝试次数",
-                    "finished_at": now()})
+                    "finished_at": now()}, expect=expect)
+                if not ok:
+                    continue
                 if t.get("task_type") == "write_chapter":
                     await self.db.col("chapters").update_one(
                         {"project_id": t.get("project_id"), "chapter_number": (t.get("payload") or {}).get("chapter_number"),
                          "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
                         {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
             else:
-                await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
+                ok = await self.db.transition_task(t, "PENDING", "检测到执行中断（租约超时），回收任务并从断点恢复", extra_set={
                     "locked_by": None, "lease_expires_at": None,
-                    "resume_count": int(t.get("resume_count", 0)) + 1})
-                recovered += 1
+                    "resume_count": int(t.get("resume_count", 0)) + 1}, expect=expect)
+                if ok:
+                    recovered += 1
         return recovered
 
     # ---------- 领取任务（带全局/项目并发控制） ----------
@@ -59,31 +87,53 @@ class Worker:
         lease = int(settings.get("task_lease_seconds", 300))
         now_dt = now()
         active = [t async for t in self.db.col("agent_tasks").find(
-            {"status": {"$in": ACTIVE_STATES}, "locked_by": {"$ne": None}})]
+            {**EXECUTING_QUERY, "locked_by": {"$ne": None}})]
         if len(active) >= global_limit:
             return None
         per_project = Counter(t.get("project_id") for t in active)
-        cursor = self.db.col("agent_tasks").find({
+        # 项目并发已满的项目直接在查询层排除，避免队首全是同一项目时饿死其他项目
+        full_projects = [pid for pid, n in per_project.items()
+                         if pid is not None and n >= project_limit]
+        query: dict = {
             "status": "PENDING", "paused": False, "cancel_requested": False,
             "$or": [{"lease_expires_at": None}, {"lease_expires_at": {"$lt": now_dt}}],
-        }).sort([("priority", DESCENDING), ("created_at", ASCENDING)]).limit(30)
+        }
+        if full_projects:
+            query["project_id"] = {"$nin": full_projects}
+        cursor = self.db.col("agent_tasks").find(query).sort(
+            [("priority", DESCENDING), ("created_at", ASCENDING)]).limit(200)
         async for cand in cursor:
             pid = cand.get("project_id")
             if pid is not None and per_project.get(pid, 0) >= project_limit:
                 continue
             updated = await self.db.col("agent_tasks").find_one_and_update(
-                {"_id": cand["_id"], "status": "PENDING", "paused": False},
+                {"_id": cand["_id"], "status": "PENDING", "paused": False,
+                 "cancel_requested": False},
                 {"$set": {"status": "RUNNING", "locked_by": self.worker_id,
                           "lease_expires_at": now() + timedelta(seconds=lease),
                           "started_at": cand.get("started_at") or now(), "updated_at": now()},
                  "$inc": {"attempts": 1}},
                 return_document=ReturnDocument.AFTER)
             if updated:
-                await self.db.col("task_logs").insert_one({
-                    "_id": new_id("tlog_"), "task_id": updated["_id"], "project_id": pid,
-                    "from_status": "PENDING", "to_status": "RUNNING",
-                    "reason": f"worker {self.worker_id} 领取任务" + ("（断点恢复）" if (updated.get("checkpoint") or {}).get("stage") not in (None, "start") else ""),
-                    "created_at": now()})
+                # 多进程竞态兜底：领取后复查并发上限，超限释放回 PENDING
+                recount = [t async for t in self.db.col("agent_tasks").find(
+                    {**EXECUTING_QUERY, "locked_by": {"$ne": None}}, {"project_id": 1})]
+                proj_n = sum(1 for t in recount if t.get("project_id") == pid) if pid else 0
+                if len(recount) > global_limit or (pid and proj_n > project_limit):
+                    await self.db.col("agent_tasks").update_one(
+                        {"_id": updated["_id"], "locked_by": self.worker_id, "status": "RUNNING"},
+                        {"$set": {"status": "PENDING", "locked_by": None,
+                                  "lease_expires_at": None, "updated_at": now()},
+                         "$inc": {"attempts": -1}})
+                    return None
+                try:
+                    await self.db.col("task_logs").insert_one({
+                        "_id": new_id("tlog_"), "task_id": updated["_id"], "project_id": pid,
+                        "from_status": "PENDING", "to_status": "RUNNING",
+                        "reason": f"worker {self.worker_id} 领取任务" + ("（断点恢复）" if (updated.get("checkpoint") or {}).get("stage") not in (None, "start") else ""),
+                        "created_at": now()})
+                except Exception:  # 日志失败不影响已领取任务执行
+                    logger.exception("write claim task_log failed")
                 per_project[pid] += 1
                 return updated
         return None
@@ -93,10 +143,47 @@ class Worker:
             settings = await self.db.get_settings()
             lease = int(settings.get("task_lease_seconds", 300))
             await asyncio.sleep(max(1, lease / 3))
-            await self.db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {
-                "lease_expires_at": now() + timedelta(seconds=lease), "last_heartbeat": now()}})
+            res = await self.db.col("agent_tasks").update_one(
+                {"_id": task_id, "locked_by": self.worker_id}, {"$set": {
+                    "lease_expires_at": now() + timedelta(seconds=lease), "last_heartbeat": now()}})
+            if res.matched_count == 0:
+                return  # 锁已被回收/转移，不再续租
 
     async def execute(self, task: dict) -> dict:
+        """执行单个任务，强制 task_timeout_seconds（超时 FAILED 并释放锁）。"""
+        try:
+            settings = await self.db.get_settings()
+        except Exception:
+            settings = {}
+        timeout = int(settings.get("task_timeout_seconds") or 0)
+        if timeout > 0:
+            self._timing_out.add(task["_id"])
+            try:
+                return await asyncio.wait_for(self._execute_inner(task), timeout=timeout)
+            except asyncio.TimeoutError:
+                task_id = task["_id"]
+                fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+                if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id):
+                    await self.db.transition_task(
+                        fresh, "FAILED", f"任务执行超时（>{timeout}s，task_timeout_seconds）",
+                        extra_set={"error": f"任务执行超时（>{timeout}s）", "finished_at": now(),
+                                   "locked_by": None, "lease_expires_at": None},
+                        expect={"locked_by": fresh.get("locked_by")})
+                if task.get("task_type") == "write_chapter":
+                    await self.db.col("chapters").update_one(
+                        {"project_id": task.get("project_id"),
+                         "chapter_number": (task.get("payload") or {}).get("chapter_number"),
+                         "status": {"$nin": ["ARCHIVED", "PUBLISH_PENDING", "PUBLISHED", "QUARANTINED"]}},
+                        {"$set": {"status": "FAILED", "publish_status": "blocked", "updated_at": now()}})
+                await self.db.col("agent_tasks").update_one(
+                    {"_id": task_id, "locked_by": self.worker_id},
+                    {"$set": {"locked_by": None, "lease_expires_at": None, "updated_at": now()}})
+                return {"failed": True, "error": f"任务执行超时（>{timeout}s）"}
+            finally:
+                self._timing_out.discard(task["_id"])
+        return await self._execute_inner(task)
+
+    async def _execute_inner(self, task: dict) -> dict:
         task_id = task["_id"]
         task_type = task["task_type"]
         project_id = task.get("project_id")
@@ -112,9 +199,13 @@ class Worker:
                 try:
                     result = await agents.plan_novel(self.db, project_id, task_id=task_id,
                                                      plan_chapters=(task.get("payload") or {}).get("plan_chapters"))
-                    await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result)
+                    await self._check_pause_cancel(task_id)
+                    await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result,
+                                                      locked_by=self.worker_id)
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
                     await self.db.transition_task(fresh, "APPROVED", "小说策划完成（总编/世界观/人物/剧情/章节计划）")
+                except (production.TaskPaused, production.TaskCancelled, production.LeaseLost):
+                    raise
                 except Exception as e:  # noqa: BLE001
                     # 策划不是合规隔离对象，失败回滚为可重试
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
@@ -125,10 +216,14 @@ class Worker:
                 payload = task.get("payload") or {}
                 try:
                     job = await prepare_publish_job(self.db, project_id, payload.get("chapter_ids"), task_id=task_id)
+                    await self._check_pause_cancel(task_id)
                     result = {"job_id": job["_id"], "status": job["status"]}
-                    await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result)
+                    await production._save_checkpoint(self.db, task_id, {"stage": "done"}, result=result,
+                                                      locked_by=self.worker_id)
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
                     await self.db.transition_task(fresh, "PUBLISH_PENDING", "发布包已生成，等待人工发布")
+                except (production.TaskPaused, production.TaskCancelled, production.LeaseLost):
+                    raise
                 except Exception as e:  # noqa: BLE001
                     fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
                     await self.db.transition_task(fresh, "FAILED", f"发布准备失败：{redact(str(e))[:200]}",
@@ -138,13 +233,45 @@ class Worker:
                 raise ValueError(f"未知任务类型：{task_type}")
             await self._update_usage(task_id, project_id)
             return result
+        except production.TaskPaused:
+            fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+            if fresh and is_executing(fresh):
+                await self.db.transition_task(fresh, "PENDING", "用户暂停，已保留断点",
+                                              extra_set={"locked_by": None, "lease_expires_at": None},
+                                              expect={"locked_by": self.worker_id})
+            return {"paused": True}
+        except production.TaskCancelled:
+            fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+            if fresh and is_executing(fresh):
+                await self.db.transition_task(fresh, "FAILED", "用户取消任务",
+                                              extra_set={"error": "用户取消任务", "finished_at": now(),
+                                                         "locked_by": None, "lease_expires_at": None},
+                                              expect={"locked_by": self.worker_id})
+            return {"cancelled": True}
+        except production.LeaseLost:
+            logger.warning("task %s lease lost, aborting stale execution", task_id)
+            return {"failed": True, "error": "任务租约已转移，旧执行体中止"}
+        except asyncio.CancelledError:
+            # 停机取消：任务回 PENDING 保留断点（超时取消由 execute 层置 FAILED）
+            if self._stopping:
+                try:
+                    fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+                    if fresh and is_executing(fresh) and fresh.get("locked_by") == self.worker_id:
+                        await self.db.transition_task(
+                            fresh, "PENDING", "worker 停机，任务保留断点待恢复",
+                            extra_set={"locked_by": None, "lease_expires_at": None},
+                            expect={"locked_by": self.worker_id})
+                except Exception:
+                    logger.exception("reset task on shutdown failed")
+            raise
         except Exception as e:  # noqa: BLE001
             err = redact(str(e))[:800]
             logger.exception("task %s failed", task_id)
             fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
-            if fresh and fresh.get("status") in ACTIVE_STATES:
+            if fresh and is_executing(fresh) and fresh.get("locked_by") in (None, self.worker_id):
                 await self.db.transition_task(fresh, "FAILED", f"执行异常：{err[:200]}", extra_set={
-                    "error": err, "finished_at": now()})
+                    "error": err, "finished_at": now(), "locked_by": None,
+                    "lease_expires_at": None}, expect={"locked_by": fresh.get("locked_by")})
             if task_type == "write_chapter":
                 await self.db.col("chapters").update_one(
                     {"project_id": project_id, "chapter_number": (task.get("payload") or {}).get("chapter_number"),
@@ -156,8 +283,25 @@ class Worker:
             return {"failed": True, "error": err}
         finally:
             hb.cancel()
-            await self.db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {
-                "locked_by": None, "lease_expires_at": None, "updated_at": now()}})
+            try:
+                await hb
+            except (asyncio.CancelledError, Exception):
+                pass
+            # 只清自己的锁，不覆盖已转移给其他 worker 的锁
+            await self.db.col("agent_tasks").update_one(
+                {"_id": task_id, "locked_by": self.worker_id}, {"$set": {
+                    "locked_by": None, "lease_expires_at": None, "updated_at": now()}})
+
+    async def _check_pause_cancel(self, task_id: str) -> None:
+        fresh = await self.db.col("agent_tasks").find_one({"_id": task_id})
+        if not fresh:
+            return
+        if fresh.get("locked_by") not in (None, self.worker_id):
+            raise production.LeaseLost("任务租约已转移")
+        if fresh.get("cancel_requested"):
+            raise production.TaskCancelled("用户取消任务")
+        if fresh.get("paused"):
+            raise production.TaskPaused("用户暂停任务")
 
     async def _update_usage(self, task_id: str, project_id: str | None) -> None:
         agg = await self.db.col("model_usage").aggregate([
@@ -186,11 +330,43 @@ class Worker:
         return processed
 
     async def _loop(self) -> None:
+        """真并发任务池：同时执行至多 worker_concurrency 个任务。
+
+        claim_one 在领取时已把任务置 RUNNING 并计入 DB 活跃数，
+        全局/项目并发上限由 claim 层保证；空闲时指数退避减少轮询查库。
+        """
+        idle_sleep = 0.2
+        last_recover = 0.0
+        import time as _time
         while not self._stopping:
             try:
                 self.last_tick_at = now()
-                n = await self.run_once()
-                await asyncio.sleep(0.2 if n else 0.6)
+                if _time.monotonic() - last_recover > 5:
+                    await self.recover_stale()
+                    last_recover = _time.monotonic()
+                settings = await self.db.get_settings()
+                global_limit = max(1, int(settings.get("worker_concurrency", 2)))
+                claimed = 0
+                while len(self._active) < global_limit and not self._stopping:
+                    task = await self.claim_one()
+                    if not task:
+                        break
+                    claimed += 1
+                    fut = asyncio.create_task(self.execute(task))
+                    self._active.add(fut)
+
+                    def _done(f, _self=self):
+                        _self._active.discard(f)
+                        if not f.cancelled() and f.exception() is not None:
+                            logger.exception("worker task crashed", exc_info=f.exception())
+
+                    fut.add_done_callback(_done)
+                if claimed or self._active:
+                    idle_sleep = 0.2
+                    await asyncio.sleep(0.2)
+                else:
+                    await asyncio.sleep(idle_sleep)
+                    idle_sleep = min(2.0, idle_sleep * 1.5)
             except asyncio.CancelledError:
                 break
             except Exception:  # noqa: BLE001
@@ -211,3 +387,8 @@ class Worker:
             except (asyncio.CancelledError, Exception):
                 pass
             self._loop_task = None
+        if self._active:
+            for fut in list(self._active):
+                fut.cancel()
+            await asyncio.gather(*self._active, return_exceptions=True)
+            self._active.clear()

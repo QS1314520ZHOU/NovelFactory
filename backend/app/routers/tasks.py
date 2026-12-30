@@ -11,8 +11,8 @@ from ..utils import now, page_args, paged, serialize
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 ACTIVE = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]
-# 可暂停/取消的“进行中”状态：APPROVED/ARCHIVED/PUBLISH_PENDING 已由 worker 处理完毕，等待后续发布流程
-IN_PROGRESS = ["PENDING", "RUNNING", "REVIEWING", "REVISING"]
+# 可暂停/取消的“进行中”状态；write_chapter 的 APPROVED/ARCHIVED 执行未结束，同样可暂停/取消
+IN_PROGRESS = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED"]
 
 
 class TaskCreate(BaseModel):
@@ -93,7 +93,11 @@ async def pause_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可暂停（仅进行中的任务可暂停）")
     if t.get("paused"):
         return ok(serialize(t), "任务已处于暂停状态")
-    await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {"paused": True, "updated_at": now()}})
+    res = await db.col("agent_tasks").update_one(
+        {"_id": task_id, "status": {"$in": IN_PROGRESS}},
+        {"$set": {"paused": True, "updated_at": now()}})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=409, detail="任务状态已变化，无法暂停")
     if t["status"] == "PENDING":
         await db.log("task", "任务已暂停（PENDING）", project_id=t.get("project_id"), task_id=task_id)
     else:
@@ -108,14 +112,19 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=404, detail="任务不存在")
     if t["status"] == "QUARANTINED":
         raise HTTPException(status_code=409, detail="合规隔离的任务不能恢复，请人工处理合规问题")
+    if t["status"] not in ("FAILED", "PENDING") and not t.get("paused"):
+        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 无需恢复")
     updated = {"paused": False, "updated_at": now()}
-    if t["status"] == "FAILED" and t.get("error") == "用户取消任务":
+    if t["status"] == "FAILED":
         updated.update({"status": "PENDING", "attempts": 0, "cancel_requested": False, "error": None, "finished_at": None})
-    await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": updated})
+    res = await db.col("agent_tasks").update_one(
+        {"_id": task_id, "status": t["status"]}, {"$set": updated})
+    if res.matched_count == 0:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     if updated.get("status") == "PENDING":
         await db.col("task_logs").insert_one({"_id": "tlog_" + __import__("uuid").uuid4().hex, "task_id": task_id,
                                               "project_id": t.get("project_id"), "from_status": t["status"],
-                                              "to_status": "PENDING", "reason": "恢复已取消任务", "created_at": now()})
+                                              "to_status": "PENDING", "reason": "恢复任务，从断点继续", "created_at": now()})
     await db.log("task", "任务已恢复", project_id=t.get("project_id"), task_id=task_id)
     return ok(serialize(await db.col("agent_tasks").find_one({"_id": task_id})), "任务已恢复，将从断点继续")
 
@@ -127,11 +136,18 @@ async def retry_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=404, detail="任务不存在")
     if t["status"] == "QUARANTINED":
         raise HTTPException(status_code=409, detail="合规隔离的任务不能重试")
-    if t["status"] in ACTIVE and not t.get("paused"):
-        raise HTTPException(status_code=409, detail="任务仍在进行中，无需重试")
-    await db.transition_task(t, "PENDING", "人工重试任务（保留检查点）", extra_set={
+    if t["status"] in ("PUBLISH_PENDING", "PUBLISHED"):
+        raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可重试")
+    lease = t.get("lease_expires_at")
+    if t.get("locked_by") and lease and lease > now():
+        raise HTTPException(status_code=409,
+                            detail="任务仍在执行中（租约有效），不能重试以免重复执行；请先暂停并等待检查点")
+    ok_transition = await db.transition_task(t, "PENDING", "人工重试任务（保留检查点）", extra_set={
         "paused": False, "attempts": 0, "cancel_requested": False, "error": None,
-        "locked_by": None, "lease_expires_at": None, "finished_at": None})
+        "locked_by": None, "lease_expires_at": None, "finished_at": None},
+        expect={"status": t["status"], "locked_by": t.get("locked_by")})
+    if not ok_transition:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     return ok(serialize(await db.col("agent_tasks").find_one({"_id": task_id})), "任务已重置为 PENDING，将从断点继续")
 
 
@@ -140,10 +156,22 @@ async def cancel_task(task_id: str, db: Database = Depends(get_db)):
     t = await db.col("agent_tasks").find_one({"_id": task_id})
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if t["status"] not in IN_PROGRESS and t["status"] != "PUBLISH_PENDING":
+    if t["status"] not in IN_PROGRESS:
         raise HTTPException(status_code=409, detail=f"当前状态 {t['status']} 不可取消")
     if t["status"] == "PENDING":
-        await db.transition_task(t, "FAILED", "用户取消任务", extra_set={"error": "用户取消任务", "cancel_requested": True})
+        done = await db.transition_task(
+            t, "FAILED", "用户取消任务",
+            extra_set={"error": "用户取消任务", "cancel_requested": True},
+            expect={"status": "PENDING"})
+        if not done:
+            # 刚被 worker 领取：改走标志位，检查点生效
+            await db.col("agent_tasks").update_one(
+                {"_id": task_id, "status": {"$in": IN_PROGRESS}},
+                {"$set": {"cancel_requested": True, "updated_at": now()}})
     else:
-        await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {"cancel_requested": True, "updated_at": now()}})
+        res = await db.col("agent_tasks").update_one(
+            {"_id": task_id, "status": {"$in": IN_PROGRESS}},
+            {"$set": {"cancel_requested": True, "updated_at": now()}})
+        if res.matched_count == 0:
+            raise HTTPException(status_code=409, detail="任务状态已变化，无法取消")
     return ok(serialize(await db.col("agent_tasks").find_one({"_id": task_id})), "取消请求已记录")

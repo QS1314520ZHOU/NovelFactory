@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -76,7 +77,10 @@ def main() -> int:
     project_name = args.name or f"真实模型端到端验证-{started_at.strftime('%Y%m%d-%H%M%S')}"
     evidence: dict = {"started_at": started_at.isoformat(), "api": api, "project_name": project_name}
 
-    with httpx.Client(timeout=60) as client:
+    headers = {"X-NovelFactory-Client": "real-model-script"}
+    if os.environ.get("NF_API_TOKEN"):
+        headers["X-API-Token"] = os.environ["NF_API_TOKEN"]
+    with httpx.Client(timeout=60, headers=headers) as client:
         health = _data(client.get(f"{api}/health"))
         evidence["health"] = health
         print("health:", health["status"], "db:", health["db"])

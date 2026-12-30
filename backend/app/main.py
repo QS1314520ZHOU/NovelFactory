@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -66,7 +66,51 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Novel Factory API", version="1.0.0", description="AI 小说创作工厂后端接口", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-NovelFactory-Client", "X-API-Token", "Authorization"])
+
+
+@app.middleware("http")
+async def api_guard(request: Request, call_next):
+    """防浏览器跨站驱动本地 API + 可选令牌鉴权。
+
+    - Origin 存在且不在 CORS 白名单 -> 403（其他网站的 JS 读不到也驱动不了）。
+    - 写请求（非 GET/HEAD/OPTIONS）必须带自定义头 X-NovelFactory-Client，
+      跨站简单请求带不了自定义头，预检又被 CORS 白名单挡住。
+    - 设置 NF_API_TOKEN 后，所有 /api 请求必须带 X-API-Token 或 Bearer 令牌。
+    """
+    path = request.url.path
+    if path in ("/docs", "/redoc", "/openapi.json"):
+        token = config.api_token()
+        if token:
+            supplied = request.headers.get("x-api-token") or ""
+            auth = request.headers.get("authorization") or ""
+            if auth.lower().startswith("bearer "):
+                supplied = supplied or auth[7:].strip()
+            if not hmac.compare_digest(supplied.encode(), token.encode()):
+                return JSONResponse(status_code=401, content={"detail": "缺少或错误的 API 令牌（X-API-Token）"})
+        return await call_next(request)
+    if path.startswith("/api"):
+        origin = request.headers.get("origin")
+        if origin and origin not in config.CORS_ORIGINS:
+            return JSONResponse(status_code=403, content={"detail": "Origin 不在允许列表中"})
+        token = config.api_token()
+        if token and request.method != "OPTIONS":
+            supplied = request.headers.get("x-api-token") or ""
+            auth = request.headers.get("authorization") or ""
+            if auth.lower().startswith("bearer "):
+                supplied = supplied or auth[7:].strip()
+            if not hmac.compare_digest(supplied.encode(), token.encode()):
+                return JSONResponse(status_code=401, content={"detail": "缺少或错误的 API 令牌（X-API-Token）"})
+        # GET 导出/下载有写盘副作用，同样要求自定义头，防跨站 <img> 驱动
+        side_effect_get = path.endswith("/export") or path.endswith("/download")
+        if request.method not in ("GET", "HEAD", "OPTIONS") or side_effect_get:
+            if not request.headers.get("x-novelfactory-client"):
+                return JSONResponse(status_code=403, content={
+                    "detail": "写请求必须带 X-NovelFactory-Client 请求头（防跨站驱动本地 API）"})
+    return await call_next(request)
 
 
 @app.exception_handler(Exception)

@@ -77,7 +77,9 @@ async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)
             updated += 1
         else:
             await db.col("performance_metrics").insert_one({
-                "_id": new_id("metric_"), **doc_filter, **set_doc, "imported_at": now()})
+                "_id": new_id("metric_"),
+                **{k: v for k, v in doc_filter.items() if k != "extra.chapter_number"},
+                **set_doc, "imported_at": now()})
             inserted += 1
     await db.log("operations", f"导入运营数据：新增 {inserted}，更新 {updated}，来源 {payload.source}",
                  project_id=payload.project_id)

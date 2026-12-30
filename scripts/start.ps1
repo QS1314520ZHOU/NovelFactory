@@ -10,6 +10,7 @@ $Logs = Join-Path $Data "logs"
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 
 $BackendPort = if ($env:NF_API_PORT) { [int]$env:NF_API_PORT } else { 8010 }
+$BackendHost = if ($env:NF_API_HOST) { $env:NF_API_HOST } else { "127.0.0.1" }
 $FrontendPort = if ($env:NF_FRONTEND_PORT) { [int]$env:NF_FRONTEND_PORT } else { 5173 }
 $BackendPidFile = Join-Path $Data "backend.pid"
 $FrontendPidFile = Join-Path $Data "frontend.pid"
@@ -28,7 +29,9 @@ function Resolve-Python {
 
 function Test-Http([string]$Url, [int]$TimeoutSec = 2) {
     try {
-        $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $headers = @{ "X-NovelFactory-Client" = "start-script" }
+        if ($env:NF_API_TOKEN) { $headers["X-API-Token"] = $env:NF_API_TOKEN }
+        $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec -Headers $headers -ErrorAction Stop
         return $r.StatusCode -ge 200 -and $r.StatusCode -lt 500
     } catch { return $false }
 }
@@ -85,10 +88,10 @@ if (Test-Http $HealthUrl 2) {
     Stop-ByPidFile $BackendPidFile
     $outLog = Join-Path $Logs "backend.out.log"
     $errLog = Join-Path $Logs "backend.err.log"
-    Write-Host "[2/3] 启动后端（uvicorn 127.0.0.1:$BackendPort）..." -ForegroundColor Cyan
+    Write-Host "[2/3] 启动后端（uvicorn ${BackendHost}:$BackendPort）..." -ForegroundColor Cyan
     $env:NF_API_PORT = "$BackendPort"
     $backend = Start-Process -FilePath $Python `
-        -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort", "--log-level", "info") `
+        -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "$BackendHost", "--port", "$BackendPort", "--log-level", "info") `
         -WorkingDirectory (Join-Path $Root "backend") `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
         -WindowStyle Hidden -PassThru

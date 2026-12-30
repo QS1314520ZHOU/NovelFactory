@@ -46,6 +46,8 @@ def serialize(doc: Any) -> Any:
     if isinstance(doc, dict):
         out = {}
         for k, v in doc.items():
+            if k in ("shingle_hashes", "shingle_backfilled", "applied_memory_ids"):
+                continue  # 内部字段不下发（哈希数组每章可达上百 KB）
             key = "id" if k == "_id" else k
             out[key] = serialize(v)
         return out
@@ -130,10 +132,19 @@ def shingles(text: str, k: int = 8) -> set[str]:
     return {n[i:i + k] for i in range(len(n) - k + 1)}
 
 
-def jaccard(a: set, b: set) -> float:
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+def shingle_hashes(text: str, k: int = 8) -> list[int]:
+    """8-gram 的 64 位哈希集合（排序后落库），用于原创性候选检索。
+
+    归档时预计算并存入 chapters.shingle_hashes（多键索引），审查时用
+    $in 命中的候选章节比对，不再全量加载全部章节正文。
+    """
+    import hashlib
+    out = set()
+    for s in shingles(text, k):
+        digest = hashlib.sha1(s.encode("utf-8")).digest()
+        out.add(int.from_bytes(digest[:8], "big", signed=True))
+    return sorted(out)
+
 
 
 def containment(a: set, b: set) -> float:
@@ -239,9 +250,6 @@ def to_csv_text(rows: list[dict], columns: list[str]) -> str:
         w.writerow(flat)
     return buf.getvalue()
 
-
-def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    return max(lo, min(hi, v))
 
 
 def money(v: float) -> float:

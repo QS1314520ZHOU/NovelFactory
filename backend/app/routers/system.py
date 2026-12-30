@@ -1,6 +1,8 @@
 """系统总览、Agent 管理、模型管理、成本管理、系统配置、日志中心、备份与健康检查。"""
 from __future__ import annotations
 
+import asyncio
+
 from datetime import timedelta
 from typing import Any
 
@@ -10,7 +12,8 @@ from pydantic import BaseModel, Field
 from .. import config
 from ..db import Database, backup_database
 from ..deps import get_db, get_worker, ok
-from ..llm import LLMError, health_check, probe_model
+from ..llm import health_check, probe_model
+from ..netguard import validate_model_base_url
 from ..security import encrypt_secret, mask_key
 from ..utils import iso, new_id, now, page_args, paged, serialize
 from ..worker import Worker
@@ -53,6 +56,7 @@ async def health(db: Database = Depends(get_db), worker: Worker = Depends(get_wo
                "worker": {"running": bool(worker._loop_task and not worker._loop_task.done()),
                           "last_tick_at": iso(worker.last_tick_at)},
                "auto_publish_available": False, "publish_mode": "manual_export",
+               "index_errors": db.index_errors,
                "time": iso(now()), "version": "1.0.0"})
 
 
@@ -253,8 +257,11 @@ async def create_model(payload: ModelIn, db: Database = Depends(get_db)):
     api_key = data.pop("api_key", "")
     if not api_key:
         raise HTTPException(status_code=400, detail="必须填写 API Key（将以加密形式保存，不会明文返回或写入日志）")
-    if not data["base_url"].startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="base_url 必须以 http:// 或 https:// 开头")
+    try:
+        # 回环允许（本机 Ollama/mock）；非回环私网默认拒绝，NF_ALLOW_PRIVATE_MODEL_URL=1 放行
+        await asyncio.to_thread(validate_model_base_url, data["base_url"], resolve_dns=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     doc = {"_id": new_id("model_"), **data, "api_key_enc": encrypt_secret(api_key),
            "capabilities": {"checked_at": None}, "health_status": "unknown", "health_checked_at": None,
            "created_at": now(), "updated_at": now()}
@@ -315,6 +322,11 @@ async def update_model(model_id: str, payload: ModelUpdate, db: Database = Depen
     clear_key = data.pop("clear_api_key", False)
     is_default = data.pop("is_default", None)
     updates = {k: v for k, v in data.items() if v is not None}
+    if "base_url" in updates:
+        try:
+            await asyncio.to_thread(validate_model_base_url, updates["base_url"], resolve_dns=True)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if "name" in updates and updates["name"] != m["name"]:
         if await db.col("model_configs").find_one({"name": updates["name"]}):
             raise HTTPException(status_code=409, detail="模型配置名称已存在")
@@ -326,7 +338,9 @@ async def update_model(model_id: str, payload: ModelUpdate, db: Database = Depen
         updates["capabilities"] = {**(m.get("capabilities") or {}), "stale": True} if any(
             k in updates for k in ("base_url", "model_name", "provider_type")) else m.get("capabilities") or {}
         updates["updated_at"] = now()
-        await db.col("model_configs").update_one({"_id": model_id}, {"$set": updates})
+        res = await db.col("model_configs").update_one({"_id": model_id}, {"$set": updates})
+        if res.matched_count == 0:
+            raise HTTPException(status_code=404, detail="模型配置不存在")
     if is_default is True:
         await _make_default(db, model_id)
     elif is_default is False:
@@ -377,6 +391,7 @@ async def model_health(model_id: str, db: Database = Depends(get_db)):
 # ==================== 成本管理 ====================
 @router.get("/costs/summary")
 async def costs_summary(project_id: str = "", days: int = 30, db: Database = Depends(get_db)):
+    days = max(0, min(days, 365))
     q: dict = {}
     if project_id:
         q["project_id"] = project_id
@@ -516,14 +531,32 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("quality_pass_score 需在 50-100 之间")
                 if k in ("task_lease_seconds", "task_timeout_seconds") and not 10 <= iv <= 7200:
                     raise ValueError(f"{k} 需在 10-7200 之间")
+                if k in ("word_count_min", "rework_word_count_min") and not 100 <= iv <= 20000:
+                    raise ValueError(f"{k} 需在 100-20000 之间")
+                if k == "word_count_max" and not 500 <= iv <= 30000:
+                    raise ValueError("word_count_max 需在 500-30000 之间")
+                if k == "max_llm_calls_per_task" and not 1 <= iv <= 500:
+                    raise ValueError("max_llm_calls_per_task 需在 1-500 之间")
+                if k == "default_max_tokens" and not 256 <= iv <= 128000:
+                    raise ValueError("default_max_tokens 需在 256-128000 之间")
+                if k == "backup_interval_minutes" and not 30 <= iv <= 10080:
+                    raise ValueError("backup_interval_minutes 需在 30-10080 之间")
                 out[k] = iv
             elif isinstance(default, float):
                 fv = float(v)
                 if fv < 0:
                     raise ValueError(f"{k} 不能为负数")
+                if k in ("originality_internal_threshold",
+                         "originality_cross_threshold") and fv > 1:
+                    raise ValueError(f"{k} 需在 0-1 之间")
+                if k == "default_temperature" and fv > 2:
+                    raise ValueError("default_temperature 需在 0-2 之间")
                 out[k] = fv
         except (TypeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=f"配置项 {k} 无效：{e}")
+    merged = {**settings, **out}
+    if int(merged.get("word_count_max") or 0) < int(merged.get("word_count_min") or 0):
+        raise HTTPException(status_code=400, detail="word_count_max 不能小于 word_count_min")
     return out
 
 
