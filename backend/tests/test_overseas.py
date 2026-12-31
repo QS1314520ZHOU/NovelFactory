@@ -36,7 +36,7 @@ async def test_collect_mock_failure_trace_and_heat(api):
     await db.col("overseas_sources").update_many(
         {}, {"$set": {"enabled": False}})
     await db.col("overseas_sources").update_many(
-        {"seed_key": {"$in": ["kdp_romance", "dreame_ranking"]}},
+        {"seed_key": {"$in": ["wattpad_romance", "dreame_ranking"]}},
         {"$set": {"enabled": True}})
 
     async def fetcher(url):
@@ -67,12 +67,16 @@ async def test_create_work_adapt_and_isolation(api):
         assert "never" in kw["system"] and "translate" in kw["system"]
         return {"parsed": {
                     "title_candidates": ["Married to the Billionaire"],
+                    "title_cn": "嫁给亿万富翁（中文暂定）",
+                    "summary_cn": "女主为救家族签下契约婚姻，却在假戏中动了真心。",
                     "subtitle": "A contract marriage romance",
                     "blurb": "She signed the contract to save her family.",
                     "characters": [{"name": "Elena Hart", "role": "heroine"}],
                     "setting": "Manhattan",
                     "chapters": [{"number": 1, "title": "The Contract",
-                                  "beat": "She signs", "hook": "条款埋雷",
+                                  "beat": "She signs",
+                                  "summary_cn": "女主签下契约，条款里埋着陷阱。",
+                                  "hook": "条款埋雷",
                                   "paywall": False}]},
                 "model_name": "test-model", "model_display_name": "测试模型",
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20}}
@@ -84,6 +88,11 @@ async def test_create_work_adapt_and_isolation(api):
     assert work["outline"]["generated_by"] == "llm"
     assert work["outline_attribution"]["model_name"] == "test-model"
     assert work["source_title"] == "豪门契约妻"
+    assert work["title_cn"] == "嫁给亿万富翁（中文暂定）"
+    assert "契约婚姻" in work["summary_cn"]
+    assert work["status_cn"] == "英文大纲完成，尚未生成正文"
+    assert [s["state"] for s in work["progress"]] == [
+        "done", "current", "todo", "todo"]
     # 数据隔离：不建长篇章节、不回写中文项目
     assert await db.col("chapters").count_documents({}) == 0
     proj = await db.col("projects").find_one({"_id": "proj_cn_1"})
@@ -191,3 +200,134 @@ async def test_overseas_api_flow(api):
     r = await client.post("/api/overseas/works", json={
         "trope_key": "not_a_trope"})
     assert r.status_code == 400
+
+
+async def test_source_migration_replaces_dead_presets(api):
+    """存量旧 KDP/Webnovel 预置行自动删除，新源补齐，自建源不动。"""
+    db = api["db"]
+    await db.col("system_settings").insert_one({"_id": ov.SEED_MARKER_ID})
+    for key in ov.RETIRED_SEED_KEYS:
+        await db.col("overseas_sources").insert_one({
+            "_id": f"ovsrc_seed_{key}", "seed_key": key, "name": "旧源",
+            "platform": "KDP", "url": "https://example.com/old",
+            "enabled": True, "is_preset": True, "health_status": "异常",
+            "last_error": "HTTP 非 200", "last_entry_count": 0})
+    await db.col("overseas_sources").insert_one({
+        "_id": "ovsrc_custom", "seed_key": "kdp_romance", "name": "自建源",
+        "platform": "KDP", "url": "https://example.com/custom",
+        "enabled": True, "is_preset": False, "health_status": "未采集",
+        "last_error": "", "last_entry_count": 0})
+    await ov.ensure_preset_sources(db)
+    keys = {s["seed_key"] async for s in db.col("overseas_sources").find({})}
+    assert not (set(ov.RETIRED_SEED_KEYS) & keys - {"kdp_romance"})
+    assert {p["seed_key"] for p in ov.PRESET_SOURCES} <= keys
+    custom = await db.col("overseas_sources").find_one({"_id": "ovsrc_custom"})
+    assert custom is not None
+    # 迁移只跑一次：停用的新源不复活
+    await db.col("overseas_sources").update_one(
+        {"seed_key": "wattpad_romance"}, {"$set": {"enabled": False}})
+    assert await ov.ensure_preset_sources(db) == 0
+    row = await db.col("overseas_sources").find_one(
+        {"seed_key": "wattpad_romance"})
+    assert row["enabled"] is False
+
+
+def test_apple_books_json_parse():
+    """Apple Books 官方榜单 JSON（name/artistName/genres）可解析。"""
+    import json as _json
+
+    from app.market_auto import parse_ranking_html
+    payload = {"feed": {"title": "Top Paid", "results": [
+        {"name": "The Billionaire's Contract Marriage",
+         "artistName": "Jane Doe", "url": "https://books.apple.com/us/book/1",
+         "genres": [{"name": "Books"}, {"name": "Romance"}]},
+        {"name": "Rejected by the Alpha", "artistName": "Mary Roe",
+         "url": "https://books.apple.com/us/book/2",
+         "genres": [{"name": "Romance"}]}]}}
+    items = parse_ranking_html(_json.dumps(payload),
+                               base_url="https://rss.marketingtools.apple.com/")
+    titles = [i["title"] for i in items]
+    assert "The Billionaire's Contract Marriage" in titles
+    assert "Rejected by the Alpha" in titles
+    first = next(i for i in items if i["title"].startswith("The Billionaire"))
+    assert first["author"] == "Jane Doe" and first["genre"] == "Romance"
+
+
+async def test_stock_work_chinese_card_and_summary_generation(api):
+    """存量英文卡补中文层：缺失明示，生成后落库，章节摘要同步。"""
+    db = api["db"]
+    await db.col("overseas_works").insert_one({
+        "_id": "ovwork_stock", "trope_key": "fated_mates_werewolf",
+        "trope_name_cn": "狼人命定伴侣", "platform": "KDP",
+        "source_type": "original", "source_id": "", "source_title": "",
+        "premise_cn": "", "rating": "steamy", "target_chapters": 60,
+        "chapter_words": 1500, "status": "writing",
+        "outline": {
+            "title_candidates": ["Moonless Mate"],
+            "blurb": "Rejected by her fated mate, a healer flees.",
+            "characters": [{"name": "Elara Vance", "role": "heroine"}],
+            "chapters": [{"number": 1, "title": "The Rejection",
+                          "beat": "Public rejection", "hook": "当众拒绝"}],
+            "generated_by": "llm"},
+        "outline_attribution": {"model_name": "qwen3.5-397b"},
+        "chapters": [{
+            "number": 1, "title": "The Rejection",
+            "text": "Elara stood beneath the blood moon.",
+            "word_count": 1513, "quality": {"total_score": 88},
+            "compliance": {"blocked": False},
+            "attribution": {"model_name": "writer-model"}}],
+        "performance": []})
+
+    overview = await ov.overview(db)
+    row = next(w for w in overview["works"] if w["id"] == "ovwork_stock")
+    assert row["title_cn"] == "狼人命定伴侣（中文暂定）"
+    assert row["summary_cn"] == ""
+    assert row["summary_source"] == "尚未生成中文梗概"
+    assert row["status_cn"] == "已生成 1/60 章"
+    assert "第 2 章" in row["next_step"]
+    assert [s["label"] for s in row["progress"]] == [
+        "大纲", "章节", "发布包", "回填"]
+    assert row["chapter_summaries"][0]["summary_cn"] == "当众拒绝"
+    assert "text" not in row["chapter_summaries"][0]
+
+    async def fake_summary(db_, **kw):
+        assert "Moonless Mate" in kw["user"]
+        return {"parsed": {
+                    "title_cn": "无月之伴（中文暂定）",
+                    "summary_cn": "女治疗师被命定伴侣当众拒绝后逃离族群，"
+                                  "却发现自己的血脉藏着族群秘密。",
+                    "chapters": [{"number": 1,
+                                  "summary_cn": "女主在血月仪式上被当众拒绝。"}]},
+                "model_name": "summary-model", "usage": {}}
+
+    updated = await ov.generate_summary_cn(
+        db, "ovwork_stock", llm_caller=fake_summary)
+    assert updated["title_cn"] == "无月之伴（中文暂定）"
+    assert "血脉" in updated["summary_cn"]
+    assert updated["chapter_summaries"][0]["summary_cn"] == \
+        "女主在血月仪式上被当众拒绝。"
+    saved = await db.col("overseas_works").find_one({"_id": "ovwork_stock"})
+    assert saved["summary_cn"] == updated["summary_cn"]
+    assert saved["chapters"][0]["summary_cn"].startswith("女主")
+    assert saved["summary_attribution"]["model_name"] == "summary-model"
+
+    async def bad_summary(db_, **kw):
+        return {"parsed": {"title_cn": "Moonless Mate",
+                           "summary_cn": "English only"}, "usage": {}}
+
+    with pytest.raises(ValueError, match="未返回合格中文"):
+        await ov.generate_summary_cn(
+            db, "ovwork_stock", llm_caller=bad_summary)
+
+
+def test_overseas_work_card_frontend_chinese_layer():
+    from pathlib import Path
+
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/Overseas.vue").read_text(encoding="utf-8")
+    for text in ("中文梗概", "生成中文梗概", "英文简介（发布时给海外读者看）",
+                 "展开英文简介", "下一步：", "已生成章节",
+                 "中文摘要", "英文正文", "发布后回填数据",
+                 "work-progress", "-webkit-line-clamp: 2",
+                 "/summary-cn", "openChapter"):
+        assert text in vue

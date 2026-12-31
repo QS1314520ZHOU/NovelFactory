@@ -121,7 +121,12 @@ def classify_fetch_error(e: Exception) -> tuple[str, str]:
             kind = kind or "fetch"
     label = ERROR_KIND_LABELS.get(kind, ERROR_KIND_LABELS["fetch"])
     detail = msg if msg and label not in msg else label
-    return kind, f"{label}：{detail}" if detail != label else label
+    if detail == label:
+        return kind, label
+    # 详情本身已是完整人话（含具体状态码/原因）时不再拼分类前缀，避免重复绕口
+    if kind in ("http", "anti_bot", "robots", "login_wall") and len(detail) >= 12:
+        return kind, detail
+    return kind, f"{label}：{detail}"
 
 
 async def ensure_preset_sources(db: Database) -> int:
@@ -279,7 +284,10 @@ async def fetch_public_html(url: str, *,
     except Exception as e:  # noqa: BLE001 - 网络层异常统一留痕
         raise MarketFetchError(str(e)[:200] or type(e).__name__) from e
     if status != 200:
-        raise MarketFetchError(f"HTTP {status}（非 200 响应不采集）", kind="http")
+        hint = ("站点拒绝访问（反爬或地区限制）" if status in (401, 403, 429, 503)
+                else "站点返回异常状态")
+        raise MarketFetchError(
+            f"{hint}：HTTP {status}，本次未采集到榜单", kind="http")
     if not text.strip():
         raise MarketFetchError("页面正文为空，不采集", kind="empty")
     low = text[:4000].lower()
@@ -288,9 +296,12 @@ async def fetch_public_html(url: str, *,
         raise MarketFetchError(
             "页面跳转到访客/登录验证（微博热搜需登录态），不登录采集",
             kind="login_wall")
-    if "unauthorized ai agent" in low or "probe.js" in low:
+    if "unauthorized ai agent" in low or "probe.js" in low \
+            or "enter the characters you see below" in low \
+            or "type the characters you see in this image" in low \
+            or "just a moment" in low and "cloudflare" in text.lower():
         raise MarketFetchError(
-            "站点返回反爬验证页（无榜单内容），不绕过采集", kind="anti_bot")
+            "站点返回机器人验证页（无榜单内容），不绕过采集", kind="anti_bot")
     return text, final_url
 
 
@@ -414,18 +425,25 @@ def _json_candidates(value: Any, out: list[dict[str, Any]], depth: int = 0) -> N
                  or value.get("name") or value.get("novelName"))
         # name 太泛，只有同时带作者/排名/分类等榜单字段时才当作品。
         has_book_meta = any(k in value for k in (
-            "author", "authorName", "writer", "rank", "ranking", "category",
+            "author", "authorName", "artistName", "writer", "rank", "ranking", "category",
             "genre", "bookId", "book_id", "novelId",
             "HotValue", "hotScore", "hot_score", "ClusterId", "index"))
-        if title and has_book_meta:
+        if title and has_book_meta and not isinstance(value.get("results"), list):
             item = _candidate(
                 title,
                 " ".join(str(value.get(k) or "") for k in
                          ("category", "genre", "status", "heat", "score")),
-                author=value.get("author") or value.get("authorName") or value.get("writer"),
+                author=next((v for v in (value.get("author"),
+                                         value.get("authorName"),
+                                         value.get("artistName"),
+                                         value.get("writer"))
+                             if isinstance(v, str) and v), ""),
                 genre=(value.get("genre") or value.get("category")
                        or value.get("categoryName")
-                       or value.get("InterestCategory")),
+                       or value.get("InterestCategory")
+                       or next((g.get("name") for g in value.get("genres") or []
+                                if isinstance(g, dict) and g.get("name")
+                                and g.get("name") != "Books"), "")),
                 rank=(value.get("rank") or value.get("ranking")
                       or value.get("rankNum")
                       or (int(value["index"]) + 1

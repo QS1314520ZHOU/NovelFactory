@@ -37,8 +37,10 @@
             </template>
           </el-table-column>
           <el-table-column label="条数" width="60" prop="last_entry_count" />
-          <el-table-column label="异常原因" min-width="180" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.last_error || '—' }}</template>
+          <el-table-column label="异常原因" min-width="220">
+            <template #default="{ row }">
+              <span class="source-error">{{ row.last_error || '—' }}</span>
+            </template>
           </el-table-column>
           <el-table-column label="启用" width="70">
             <template #default="{ row }">
@@ -102,19 +104,80 @@
       <div class="nf-card-title">海外作品</div>
       <div v-for="w in data?.works || []" :key="w.id" class="work-row">
         <div class="work-head">
-          <b>{{ (w.outline?.title_candidates || [])[0] || w.trope_name_cn }}</b>
+          <b class="work-title-cn">{{ w.title_cn || `${w.trope_name_cn}（中文暂定）` }}</b>
           <el-tag size="small">{{ w.platform }}</el-tag>
           <el-tag size="small" type="info">{{ w.trope_name_cn }}</el-tag>
-          <span class="text-muted">{{ w.chapter_count }} 章 · {{ w.word_count }} 词 · 分级 {{ ratingLabel(w.rating) }}</span>
-          <span v-if="w.outline_attribution?.model_name" class="text-muted">大纲模型 {{ w.outline_attribution.model_name }}</span>
+          <el-tag size="small" type="success">{{ w.status_cn || '大纲完成' }}</el-tag>
         </div>
-        <div class="text-muted">{{ w.outline?.blurb }}</div>
+        <div class="work-title-en">
+          英文书名：{{ (w.outline?.title_candidates || [])[0] || '尚未生成' }}
+          <span v-if="w.outline_attribution?.model_name"> · 大纲模型 {{ w.outline_attribution.model_name }}</span>
+        </div>
+        <div class="work-meta">
+          已写 {{ w.chapter_count }}/{{ w.target_chapters || '—' }} 章 · 共 {{ w.word_count }} 词 ·
+          每章目标 {{ w.chapter_words || '—' }} 词 · 内容分级 {{ ratingLabel(w.rating) }}
+        </div>
+
+        <div v-if="w.summary_cn" class="summary-cn">
+          <span class="summary-label">中文梗概</span>{{ w.summary_cn }}
+        </div>
+        <div v-else class="summary-missing">
+          <span>这本还没有中文梗概，英文简介在下方；点按钮后系统会根据大纲生成中文说明。</span>
+          <el-button size="small" type="primary" plain :loading="summarizing === w.id" @click="doSummaryCn(w)">
+            生成中文梗概
+          </el-button>
+        </div>
+
+        <ol class="work-progress" aria-label="海外作品生成进度">
+          <li v-for="(step, index) in w.progress || []" :key="step.key" :class="step.state">
+            <span class="progress-dot">{{ step.state === 'done' ? '✓' : index + 1 }}</span>
+            <span>{{ step.label }}</span>
+          </li>
+        </ol>
+        <div class="next-step"><b>下一步：</b>{{ w.next_step || '继续生成章节，或打开发布包检查。' }}</div>
+
+        <div v-if="w.outline?.blurb" class="blurb-block">
+          <div class="blurb-label">英文简介（发布时给海外读者看）</div>
+          <div class="blurb-en" :class="{ expanded: expandedBlurbs[w.id] }">{{ w.outline.blurb }}</div>
+          <el-button link type="primary" size="small" @click="expandedBlurbs[w.id] = !expandedBlurbs[w.id]">
+            {{ expandedBlurbs[w.id] ? '收起英文简介' : '展开英文简介' }}
+          </el-button>
+        </div>
+
+        <div v-if="(w.chapter_summaries || []).length" class="chapter-block">
+          <div class="blurb-label">已生成章节（点开看英文正文和中文摘要）</div>
+          <div class="chapter-list">
+            <button
+              v-for="chapter in w.chapter_summaries"
+              :key="chapter.number"
+              type="button"
+              class="chapter-chip"
+              @click="openChapter(w, chapter)"
+            >
+              <span>第 {{ chapter.number }} 章</span>
+              <small>{{ chapter.summary_cn || '暂无中文摘要' }}</small>
+            </button>
+          </div>
+        </div>
+
         <div class="toolbar">
-          <el-button size="small" :loading="generating === w.id" @click="doChapter(w)">生成下一章英文正文</el-button>
-          <el-button size="small" @click="openPackage(w)">发布包</el-button>
-          <el-button size="small" @click="openPerf(w)">回填复盘</el-button>
+          <el-button
+            size="small"
+            type="primary"
+            :disabled="w.chapter_count >= (w.target_chapters || 0)"
+            :loading="generating === w.id"
+            @click="doChapter(w)"
+          >
+            {{ w.chapter_count >= (w.target_chapters || 0) ? '章节已写满' : `生成第 ${(w.chapter_count || 0) + 1} 章英文正文` }}
+          </el-button>
+          <el-button size="small" @click="openPackage(w)">查看发布包</el-button>
+          <el-button size="small" @click="openPerf(w)">发布后回填数据</el-button>
+          <el-button v-if="w.summary_cn" size="small" plain :loading="summarizing === w.id" @click="doSummaryCn(w)">
+            更新中文梗概
+          </el-button>
           <el-button size="small" type="danger" plain @click="doDelete(w)">删除</el-button>
         </div>
+        <div class="button-help">发布包用于人工复制到平台后台；回填数据用于发布后记录阅读、销量和收益。</div>
       </div>
       <EmptyHint v-if="!loading && !(data?.works || []).length" text="暂无海外作品，选套路新建（原创或改编现有中文项目）" />
     </div>
@@ -199,6 +262,28 @@
       </div>
     </el-dialog>
 
+    <el-dialog v-model="chapterVisible" :title="chapterDetailTitle" width="min(820px, 96vw)">
+      <div v-loading="chapterLoading" class="chapter-detail">
+        <template v-if="chapterDetail">
+          <div class="summary-cn">
+            <span class="summary-label">中文摘要</span>
+            {{ chapterDetail.summary_cn || '本章还没有中文摘要，可在作品卡片点“生成中文梗概”补齐。' }}
+          </div>
+          <div class="work-meta">
+            {{ chapterDetail.word_count || 0 }} 词
+            <span v-if="chapterDetail.quality?.total_score != null"> · 质量分 {{ chapterDetail.quality.total_score }}</span>
+            <span v-if="chapterDetail.attribution?.model_name"> · 正文模型 {{ chapterDetail.attribution.model_name }}</span>
+            <span v-if="chapterDetail.compliance?.blocked" class="blocked"> · 合规硬拦截，不能发布</span>
+          </div>
+          <div class="blurb-label">英文正文</div>
+          <div class="chapter-text">{{ chapterDetail.text }}</div>
+          <div class="toolbar">
+            <el-button size="small" @click="copyText(chapterDetail.text || '', '英文正文已复制')">复制本章英文正文</el-button>
+          </div>
+        </template>
+      </div>
+    </el-dialog>
+
     <el-dialog v-model="perfVisible" title="回填复盘数据" width="min(480px, 94vw)">
       <el-form label-width="90px">
         <el-form-item label="日期" required><el-date-picker v-model="perfForm.date" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" style="width: 100%" /></el-form-item>
@@ -227,11 +312,17 @@ const loading = ref(false)
 const collecting = ref(false)
 const working = ref(false)
 const generating = ref('')
+const summarizing = ref('')
 const workVisible = ref(false)
 const pkgVisible = ref(false)
 const perfVisible = ref(false)
+const chapterVisible = ref(false)
+const chapterLoading = ref(false)
 const data = ref<any>(null)
 const pkg = ref<any>(null)
+const chapterDetail = ref<any>(null)
+const chapterDetailTitle = ref('章节详情')
+const expandedBlurbs = reactive<Record<string, boolean>>({})
 const perfWorkId = ref('')
 const workForm = reactive({
   trope_key: 'fated_mates_werewolf', platform: 'Dreame',
@@ -302,6 +393,39 @@ async function doChapter(w: any) {
     await load()
   } catch { /* 拦截器已提示 */ } finally { generating.value = '' }
 }
+async function doSummaryCn(w: any) {
+  if (summarizing.value) return
+  summarizing.value = w.id
+  try {
+    await post(`/api/overseas/works/${w.id}/summary-cn`)
+    ElMessage.success('中文梗概已生成')
+    await load()
+  } catch { /* 拦截器已提示 */ } finally { summarizing.value = '' }
+}
+async function openChapter(w: any, chapter: any) {
+  chapterVisible.value = true
+  chapterLoading.value = true
+  chapterDetail.value = null
+  chapterDetailTitle.value = `第 ${chapter.number} 章 · ${chapter.title || ''}`
+  try {
+    const work: any = await get(`/api/overseas/works/${w.id}`)
+    const found = (work.chapters || []).find(
+      (item: any) => item.number === chapter.number)
+    if (!found) {
+      ElMessage.warning('没有找到这一章，请刷新后再试')
+      chapterVisible.value = false
+      return
+    }
+    const summary = (work.chapter_summaries || []).find(
+      (item: any) => item.number === chapter.number)
+    chapterDetail.value = {
+      ...found,
+      summary_cn: found.summary_cn || summary?.summary_cn || '',
+    }
+  } catch {
+    chapterVisible.value = false
+  } finally { chapterLoading.value = false }
+}
 async function openPackage(w: any) {
   try {
     pkg.value = await get(`/api/overseas/works/${w.id}/package`)
@@ -336,9 +460,67 @@ onMounted(load)
 </script>
 
 <style scoped>
-.map-row, .work-row { padding: 10px 0; border-bottom: 1px solid var(--nf-border); }
+.map-row, .work-row { padding: 14px 0; border-bottom: 1px solid var(--nf-border); }
 .map-row:last-child, .work-row:last-child { border-bottom: none; }
 .work-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-.toolbar { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+.work-title-cn { font-size: 17px; line-height: 1.45; }
+.work-title-en, .work-meta, .button-help { color: var(--el-text-color-secondary); line-height: 1.6; }
+.work-title-en { overflow-wrap: anywhere; }
+.summary-cn, .summary-missing {
+  margin: 10px 0; padding: 10px 12px; border-radius: 6px;
+  background: var(--el-fill-color-light); line-height: 1.7;
+}
+.summary-label { display: inline-block; margin-right: 8px; font-weight: 600; color: var(--el-color-primary); }
+.summary-missing { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.work-progress {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px; margin: 12px 0 8px; padding: 0; list-style: none;
+}
+.work-progress li {
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  color: var(--el-text-color-secondary);
+}
+.progress-dot {
+  flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--nf-border); background: var(--el-fill-color-light);
+  font-size: 12px;
+}
+.work-progress li.current { color: var(--el-color-primary); font-weight: 600; }
+.work-progress li.current .progress-dot { border-color: var(--el-color-primary); }
+.work-progress li.done { color: var(--el-color-success); }
+.work-progress li.done .progress-dot { border-color: var(--el-color-success); }
+.next-step { line-height: 1.65; }
+.blurb-block, .chapter-block { margin-top: 12px; }
+.blurb-label { margin-bottom: 5px; font-weight: 600; }
+.blurb-en {
+  color: var(--el-text-color-secondary); line-height: 1.65; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.blurb-en.expanded { display: block; overflow: visible; }
+.chapter-list { display: flex; gap: 8px; flex-wrap: wrap; }
+.chapter-chip {
+  max-width: 320px; padding: 8px 10px; border: 1px solid var(--nf-border);
+  border-radius: 6px; background: var(--el-bg-color); color: inherit;
+  text-align: left; cursor: pointer; line-height: 1.45;
+}
+.chapter-chip:hover { border-color: var(--el-color-primary); }
+.chapter-chip span, .chapter-chip small { display: block; }
+.chapter-chip small {
+  color: var(--el-text-color-secondary); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.chapter-detail { min-height: 160px; }
+.chapter-text {
+  max-height: 58vh; overflow: auto; padding: 14px; border: 1px solid var(--nf-border);
+  border-radius: 6px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.toolbar { display: flex; gap: 8px; margin: 10px 0 4px; flex-wrap: wrap; }
 .blocked { color: var(--el-color-danger); }
+.source-error { white-space: normal; word-break: break-word; line-height: 1.5; }
+@media (max-width: 640px) {
+  .work-progress { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chapter-chip { width: 100%; max-width: none; }
+  .summary-missing .el-button { width: 100%; }
+}
 </style>

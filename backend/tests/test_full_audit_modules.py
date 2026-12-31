@@ -248,7 +248,7 @@ async def test_seed_concurrent_no_crash(db):
     assert await db.col("toutiao_sources").count_documents(
         {"is_preset": True}) >= 10
     assert await db.col("overseas_sources").count_documents(
-        {"is_preset": True}) == 4
+        {"is_preset": True}) == len(ov.PRESET_SOURCES)
 
 
 # ---------- 头条 ----------

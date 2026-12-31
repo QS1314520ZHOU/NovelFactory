@@ -174,15 +174,24 @@ GENRE_MAPPING: list[dict[str, Any]] = [
 ]
 
 SEED_MARKER_ID = "__overseas_sources_seeded__"
+# 换源迁移标记：旧预置源（Amazon KDP 榜单页返回机器人验证/非 200、
+# Webnovel 排行页被 Cloudflare 403）实测不可达，换成可达且 robots
+# 允许的公开来源；存量库拉新版后自动删除旧预置行、补齐新源。
+SOURCE_MIGRATION_ID = "__overseas_sources_v2__"
+RETIRED_SEED_KEYS = ["kdp_bestsellers", "kdp_romance", "webnovel_ranking"]
 PRESET_SOURCES: list[dict[str, Any]] = [
-    {"seed_key": "kdp_bestsellers", "name": "KDP 畅销榜（Kindle）",
-     "platform": "KDP",
-     "url": "https://www.amazon.com/Best-Sellers-Kindle-eBooks/zgbs/digital-text"},
-    {"seed_key": "kdp_romance", "name": "KDP 言情畅销榜",
-     "platform": "KDP",
-     "url": "https://www.amazon.com/Best-Sellers-Kindle-Store-Romance/zgbs/digital-text/158576011"},
-    {"seed_key": "webnovel_ranking", "name": "Webnovel 排行榜",
-     "platform": "Webnovel", "url": "https://www.webnovel.com/ranking"},
+    {"seed_key": "apple_books_paid", "name": "Apple Books 付费畅销榜",
+     "platform": "Apple Books",
+     "url": "https://rss.marketingtools.apple.com/api/v2/us/books/top-paid/50/books.json"},
+    {"seed_key": "apple_books_free", "name": "Apple Books 免费畅销榜",
+     "platform": "Apple Books",
+     "url": "https://rss.marketingtools.apple.com/api/v2/us/books/top-free/50/books.json"},
+    {"seed_key": "wattpad_romance", "name": "Wattpad 言情热门",
+     "platform": "Wattpad", "url": "https://www.wattpad.com/stories/romance"},
+    {"seed_key": "wuxiaworld_novels", "name": "Wuxiaworld 热门小说",
+     "platform": "Wuxiaworld", "url": "https://www.wuxiaworld.com/novels"},
+    {"seed_key": "alphanovel_hot", "name": "AlphaNovel 热门言情",
+     "platform": "AlphaNovel", "url": "https://alphanovel.io/"},
     {"seed_key": "dreame_ranking", "name": "Dreame 热门榜",
      "platform": "Dreame", "url": "https://www.dreame.com/ranking"},
 ]
@@ -215,9 +224,14 @@ def heat_score(*, rank: int | None, rank_delta: int | None = None,
 
 
 async def ensure_preset_sources(db: Database) -> int:
-    if await db.col("system_settings").find_one({"_id": SEED_MARKER_ID}):
+    """种子新预置源并迁移存量：旧 KDP/Webnovel 预置行自动删除
+    （只删系统预置行，用户自建来源不动），新源缺失才补齐；
+    用户已停用的新源不复活（行还在就不重插）。"""
+    if await db.col("system_settings").find_one({"_id": SOURCE_MIGRATION_ID}):
         return 0
     inserted, ts = 0, now()
+    await db.col("overseas_sources").delete_many(
+        {"seed_key": {"$in": RETIRED_SEED_KEYS}, "is_preset": True})
     for preset in PRESET_SOURCES:
         try:
             await db.col("overseas_sources").insert_one({
@@ -228,11 +242,12 @@ async def ensure_preset_sources(db: Database) -> int:
             inserted += 1
         except DuplicateKeyError:
             continue
-    try:
-        await db.col("system_settings").insert_one(
-            {"_id": SEED_MARKER_ID, "seeded_at": ts})
-    except DuplicateKeyError:
-        pass  # 并发首启另一进程已落标记，不崩
+    for marker in (SEED_MARKER_ID, SOURCE_MIGRATION_ID):
+        try:
+            await db.col("system_settings").insert_one(
+                {"_id": marker, "seeded_at": ts})
+        except DuplicateKeyError:
+            pass  # 并发首启另一进程已落标记，不崩
     return inserted
 
 
@@ -477,10 +492,123 @@ def overseas_compliance_check(text: str, *, rating: str = "sweet") -> dict:
 
 # ---------- 作品：本地化再创作 / 英文生成 / 发布包 / 复盘 ----------
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _clean_cn(value: Any, *, limit: int = 240) -> str:
+    """只接受确有中文的展示文案，避免把英文简介冒充中文梗概。"""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:limit] if _CJK_RE.search(text) else ""
+
+
+def _work_title_cn(work: dict) -> str:
+    outline = work.get("outline") or {}
+    return (_clean_cn(work.get("title_cn"), limit=80)
+            or _clean_cn(outline.get("title_cn"), limit=80)
+            or _clean_cn(work.get("source_title"), limit=80)
+            or f"{work.get('trope_name_cn') or '海外言情'}（中文暂定）")
+
+
+def _work_summary_cn(work: dict) -> tuple[str, str]:
+    outline = work.get("outline") or {}
+    for value, source in (
+            (work.get("summary_cn"), "已生成中文梗概"),
+            (outline.get("summary_cn"), "大纲中文梗概"),
+            (work.get("premise_cn"), "创作时填写的中文梗概")):
+        summary = _clean_cn(value, limit=360)
+        if summary:
+            return summary, source
+    return "", "尚未生成中文梗概"
+
+
+def _chapter_summary_cn(work: dict, chapter: dict) -> str:
+    summary = _clean_cn(chapter.get("summary_cn"), limit=240)
+    if summary:
+        return summary
+    beats = (work.get("outline") or {}).get("chapters") or []
+    beat = next((b for b in beats
+                 if b.get("number") == chapter.get("number")), {})
+    return (_clean_cn(beat.get("summary_cn"), limit=240)
+            or _clean_cn(beat.get("hook"), limit=240))
+
+
+def work_display_state(work: dict) -> dict:
+    """给作品卡片的中文展示层：状态、下一步与四步进度。
+
+    只根据已落库事实推导；中文梗概缺失时明确标缺失，不拿英文简介
+    或套路说明冒充本作品梗概。
+    """
+    chapters = sorted(work.get("chapters") or [],
+                      key=lambda c: c.get("number") or 0)
+    chapter_count = len(chapters)
+    target = max(1, int(work.get("target_chapters") or 1))
+    has_performance = bool(work.get("performance"))
+    summary_cn, summary_source = _work_summary_cn(work)
+
+    if has_performance:
+        status_cn = "已发布并回填数据"
+        next_step = "继续回填阅读、销量和收益，观察这本书是否值得续写"
+        current = "feedback"
+    elif chapter_count >= target:
+        status_cn = f"章节已写满 {chapter_count}/{target} 章，可准备发布"
+        next_step = "打开发布包，核对书名、简介、关键词和合规提示后人工发布"
+        current = "package"
+    elif chapter_count:
+        status_cn = f"已生成 {chapter_count}/{target} 章"
+        next_step = (f"继续生成第 {chapter_count + 1} 章；也可以先打开"
+                     "发布包检查当前成稿")
+        current = "chapters"
+    elif work.get("outline"):
+        status_cn = "英文大纲完成，尚未生成正文"
+        next_step = "点击“生成第 1 章英文正文”，先看开篇钩子是否成立"
+        current = "chapters"
+    else:
+        status_cn = "尚未生成大纲"
+        next_step = "先生成英文大纲，再逐章生成正文"
+        current = "outline"
+
+    order = ["outline", "chapters", "package", "feedback"]
+    labels = {"outline": "大纲", "chapters": "章节",
+              "package": "发布包", "feedback": "回填"}
+    current_index = order.index(current)
+    progress = []
+    for index, key in enumerate(order):
+        if has_performance and key == "feedback":
+            state = "done"
+        elif index < current_index:
+            state = "done"
+        elif index == current_index:
+            state = "current"
+        else:
+            state = "todo"
+        progress.append({"key": key, "label": labels[key], "state": state})
+
+    return {
+        "title_cn": _work_title_cn(work),
+        "summary_cn": summary_cn,
+        "summary_source": summary_source,
+        "status_cn": status_cn,
+        "next_step": next_step,
+        "progress": progress,
+        "chapter_summaries": [{
+            "number": c.get("number"),
+            "title": c.get("title") or f"Chapter {c.get('number')}",
+            "summary_cn": _chapter_summary_cn(work, c),
+            "word_count": c.get("word_count") or 0,
+            "quality_score": (c.get("quality") or {}).get("total_score"),
+            "compliance_blocked": bool(
+                (c.get("compliance") or {}).get("blocked")),
+            "model_name": (c.get("attribution") or {}).get("model_name") or "",
+        } for c in chapters],
+    }
+
+
 def _fallback_outline(trope: dict, premise: str) -> dict:
     return {
         "title_candidates": [f"The {trope['name_en']} Secret",
                              f"Bound by the {trope['name_en']}"],
+        "title_cn": f"{trope['name_cn']}（中文暂定）",
+        "summary_cn": _clean_cn(premise, limit=360),
         "subtitle": "A steamy second-chance romance",
         "blurb": (f"She swore she would never go back. He swore she was "
                   f"already his. {premise[:160]}"),
@@ -489,7 +617,8 @@ def _fallback_outline(trope: dict, premise: str) -> dict:
         "setting": "A modern American city; family empire, contracts, secrets.",
         "chapters": [
             {"number": i + 1, "title": f"Chapter {i + 1}",
-             "beat": beat, "hook": trope["hook"] if i == 0 else "章末反转钩子",
+             "beat": beat, "summary_cn": "",
+             "hook": trope["hook"] if i == 0 else "章末反转钩子",
              "paywall": i in (4, 9)}
             for i, beat in enumerate([
                 "Inciting incident and first clash", "Forced proximity",
@@ -542,10 +671,16 @@ async def create_work(db: Database, *, trope_key: str, platform: str = "KDP",
                     "translate) the story engine into a Western trope novel. "
                     "Western names, settings, cultural references. Output "
                     "JSON only: {\"title_candidates\":[str,str,str],"
+                    "\"title_cn\":str,\"summary_cn\":str,"
                     "\"subtitle\":str,\"blurb\":str,\"characters\":"
                     "[{\"name\":str,\"role\":str,\"trait\":str}],\"setting\":str,"
                     "\"chapters\":[{\"number\":int,\"title\":str,\"beat\":str,"
-                    "\"hook\":str,\"paywall\":bool}]}. First chapter must "
+                    "\"summary_cn\":str,\"hook\":str,\"paywall\":bool}]}. "
+                    "title_cn is a provisional Chinese title for the author; "
+                    "summary_cn is one clear Chinese sentence explaining the "
+                    "story; each chapter summary_cn is a short Chinese "
+                    "summary for the author. These Chinese fields are UI "
+                    "metadata only, never manuscript text. First chapter must "
                     "open with the trope hook; mark paywall cliffhangers."),
             user=(f"Trope: {trope['name_en']} ({trope['expectation']})\n"
                   f"Platform: {platform}; rating: {rating}; "
@@ -563,9 +698,22 @@ async def create_work(db: Database, *, trope_key: str, platform: str = "KDP",
         outline = None
     if outline is None:
         outline = _fallback_outline(trope, premise)
+    outline["title_cn"] = (
+        _clean_cn(outline.get("title_cn"), limit=80)
+        or _clean_cn(src["title"], limit=80)
+        or f"{trope['name_cn']}（中文暂定）")
+    outline["summary_cn"] = (
+        _clean_cn(outline.get("summary_cn"), limit=360)
+        or _clean_cn(premise, limit=360))
+    for beat in outline.get("chapters") or []:
+        if isinstance(beat, dict):
+            beat["summary_cn"] = _clean_cn(
+                beat.get("summary_cn"), limit=240)
     doc = {
         "_id": new_id("ovwork_"), "trope_key": trope_key,
         "trope_name_cn": trope["name_cn"], "platform": platform,
+        "title_cn": outline["title_cn"],
+        "summary_cn": outline["summary_cn"],
         "source_type": source_type, "source_id": source_id,
         "source_title": src["title"], "premise_cn": premise,
         "rating": rating, "target_chapters": target_chapters,
@@ -578,7 +726,7 @@ async def create_work(db: Database, *, trope_key: str, platform: str = "KDP",
     await db.log("overseas",
                  f"海外作品大纲已生成：{trope['name_cn']} / {platform}"
                  f"（{'模型' if outline['generated_by'] == 'llm' else '模板骨架'}）")
-    return serialize(doc)
+    return serialize({**doc, **work_display_state(doc)})
 
 
 async def generate_chapter(db: Database, work_id: str, *,
@@ -624,6 +772,7 @@ async def generate_chapter(db: Database, work_id: str, *,
     chapter = {
         "number": chapter_number, "title": beat.get("title") or
         f"Chapter {chapter_number}", "text": text,
+        "summary_cn": _clean_cn(beat.get("summary_cn"), limit=240),
         "word_count": quality["proof"]["word_count"],
         "paywall": bool(beat.get("paywall")),
         "quality": {k: quality[k] for k in ("total_score", "dimensions")},
@@ -649,6 +798,82 @@ async def generate_chapter(db: Database, work_id: str, *,
     if not res.matched_count:
         raise ValueError("海外作品不存在（生成期间已被删除），章节未落稿")
     return serialize(chapter)
+
+
+async def generate_summary_cn(db: Database, work_id: str, *,
+                              llm_caller=None) -> dict:
+    """为存量作品补中文暂定名、中文梗概和已有章节中文摘要。
+
+    模型不可用或返回非中文时如实报错，不用英文简介硬凑中文说明。
+    """
+    work = await db.col("overseas_works").find_one({"_id": work_id})
+    if not work:
+        raise ValueError("海外作品不存在")
+    outline = work.get("outline") or {}
+    chapters = sorted(work.get("chapters") or [],
+                      key=lambda c: c.get("number") or 0)
+    chapter_briefs = [{
+        "number": c.get("number"), "title": c.get("title"),
+        "excerpt": (c.get("text") or "")[:900],
+    } for c in chapters[:80]]
+    caller = llm_caller
+    if caller is None:
+        from .llm import call_json
+        caller = call_json
+    try:
+        res = await caller(
+            db, task_type="plan_novel", agent="chief_editor",
+            system=("你是给中文作者看的海外小说编辑。只根据提供的英文"
+                    "大纲、简介和章节片段，写中文暂定名、一句话中文"
+                    "梗概和每章中文摘要。不要翻译正文，不要补写材料里"
+                    "没有的情节。只输出 JSON：{\"title_cn\":str,"
+                    "\"summary_cn\":str,\"chapters\":[{\"number\":int,"
+                    "\"summary_cn\":str}]}。"),
+            user=(f"套路：{work.get('trope_name_cn')}\n"
+                  f"英文书名候选：{outline.get('title_candidates') or []}\n"
+                  f"英文简介：{outline.get('blurb') or ''}\n"
+                  f"人物：{outline.get('characters') or []}\n"
+                  f"设定：{outline.get('setting') or ''}\n"
+                  f"已有章节：{chapter_briefs}"),
+            temperature=0.3, max_tokens=4000)
+    except Exception as e:  # noqa: BLE001 - 明确失败，不编造中文梗概
+        raise ValueError(f"中文梗概生成失败：{e}") from e
+    parsed = res.get("parsed") or {}
+    title_cn = _clean_cn(parsed.get("title_cn"), limit=80)
+    summary_cn = _clean_cn(parsed.get("summary_cn"), limit=360)
+    if not title_cn or not summary_cn:
+        raise ValueError("模型未返回合格中文标题或梗概，未保存")
+    chapter_summaries = {}
+    for item in parsed.get("chapters") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError):
+            continue
+        text = _clean_cn(item.get("summary_cn"), limit=240)
+        if text:
+            chapter_summaries[number] = text
+    attribution = attribution_from_result(
+        res, agent="chief_editor", task_type="plan_novel",
+        stage="overseas_summary_cn")
+    col = db.col("overseas_works")
+    result = await col.update_one(
+        {"_id": work_id},
+        {"$set": {"title_cn": title_cn, "summary_cn": summary_cn,
+                  "summary_attribution": attribution,
+                  "outline.title_cn": title_cn,
+                  "outline.summary_cn": summary_cn,
+                  "updated_at": now()}})
+    if not result.matched_count:
+        raise ValueError("海外作品不存在（生成期间已被删除），中文梗概未保存")
+    for number, text in chapter_summaries.items():
+        await col.update_one(
+            {"_id": work_id},
+            {"$set": {"chapters.$[chapter].summary_cn": text}},
+            array_filters=[{"chapter.number": number}])
+    saved = await col.find_one({"_id": work_id})
+    return serialize({**saved, **work_display_state(saved)})
 
 
 AI_DISCLOSURE = (
@@ -779,7 +1004,8 @@ async def overview(db: Database, *, limit: int = 60) -> dict:
     work_rows = [{k: v for k, v in w.items() if k != "chapters"} | {
         "chapter_count": len(w.get("chapters") or []),
         "word_count": sum(c.get("word_count") or 0
-                          for c in w.get("chapters") or [])}
+                          for c in w.get("chapters") or []),
+        **work_display_state(w)}
         for w in works]
     return {
         "entries": serialize(ranked), "sources": serialize(sources),

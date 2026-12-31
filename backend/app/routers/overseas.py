@@ -95,7 +95,17 @@ async def get_work(work_id: str, db: Database = Depends(get_db)):
     work = await db.col("overseas_works").find_one({"_id": work_id})
     if not work:
         raise HTTPException(status_code=404, detail="海外作品不存在")
-    return ok(serialize(work))
+    return ok(serialize({**work, **ov.work_display_state(work)}))
+
+
+@router.post("/works/{work_id}/summary-cn")
+async def generate_summary_cn(work_id: str,
+                              db: Database = Depends(get_db)):
+    try:
+        work = await ov.generate_summary_cn(db, work_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(work, "中文梗概已生成")
 
 
 @router.delete("/works/{work_id}")
