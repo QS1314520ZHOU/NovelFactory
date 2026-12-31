@@ -112,10 +112,121 @@ async def test_changed_list_export_copy_and_mark(api):
     assert marked2["replaced_count"] == 1
 
 
+def test_grade_polish_effect_thresholds():
+    g = detemplate.grade_polish_effect
+    # 实证样本：AI味几乎没变=无变化，22.6→27.6=变差
+    assert g(26.9, 26.6, None)["effect_grade"] == "unchanged"
+    assert g(25.0, 25.0, None)["effect_grade"] == "unchanged"
+    assert g(22.6, 27.6, None)["effect_grade"] == "worse"
+    assert g(30.0, 25.0, None)["effect_grade"] == "improved"
+    assert g(None, None, None)["effect_grade"] == "unknown"
+    # 有复审综合分时以综合分为准
+    eff = {"before_composite": 60.0, "after_composite": 61.0}
+    assert g(45.0, 20.0, eff)["effect_grade"] == "unchanged"
+    eff2 = {"before_composite": 60.0, "after_composite": 57.0}
+    assert g(20.0, 21.0, eff2)["effect_grade"] == "worse"
+
+
+async def _seed_grades(api):
+    db = api["db"]
+    pid = "proj_grades"
+    await db.col("projects").insert_one(
+        {"_id": pid, "name": "分级书", "genre": "玄幻",
+         "description": "x" * 30, "status": "active"})
+    # (章号, AI味前, AI味后) None=无效果数据
+    cases = [(60, 30.0, 25.0), (61, 27.9, 27.9), (62, 22.6, 27.6),
+             (63, None, None)]
+    for num, before, after in cases:
+        cid = f"g{num}"
+        await db.col("chapters").insert_one({
+            "_id": cid, "project_id": pid, "chapter_number": num,
+            "title": f"第{num}事", "status": "PUBLISHED",
+            "content": f"润色正文{num}。", "version_count": 5,
+            "platform_replace_pending": True})
+        await db.col("chapter_versions").insert_one({
+            "_id": f"ver_{cid}_4", "chapter_id": cid, "project_id": pid,
+            "chapter_number": num, "version_number": 4,
+            "title": f"第{num}事", "content": f"原版正文{num}。",
+            "source": "draft"})
+        await db.col("chapter_versions").insert_one({
+            "_id": f"ver_{cid}_5", "chapter_id": cid, "project_id": pid,
+            "chapter_number": num, "version_number": 5,
+            "title": f"第{num}事", "content": f"润色正文{num}。",
+            "source": "detemplate_polish", "source_version": 4,
+            "ai_risk_before": before, "ai_risk_after": after})
+    return pid
+
+
+async def test_changed_grade_filter_and_rollback(api):
+    db = api["db"]
+    pid = await _seed_grades(api)
+    report = await detemplate.changed_chapters(db, pid)
+    grades = {r["chapter_number"]: r["effect_grade"]
+              for r in report["chapters"]}
+    assert grades == {60: "improved", 61: "unchanged",
+                      62: "worse", 63: "unknown"}
+    assert report["grade_counts"] == {"improved": 1, "unchanged": 1,
+                                      "worse": 1, "unknown": 1}
+    assert report["exportable_count"] == 1
+    worse = next(r for r in report["chapters"]
+                 if r["chapter_number"] == 62)
+    assert worse["effect_grade_label"] == "变差"
+    assert worse["original_version"] == 4
+    assert worse["can_rollback_original"] is True
+    assert worse["export_recommended"] is False
+
+    # 默认只导出明显改善章
+    blob, _ = await detemplate.export_changed_package(db, pid)
+    names = zipfile.ZipFile(io.BytesIO(blob)).namelist()
+    assert any("chapter_0060" in n for n in names)
+    assert not any("chapter_0061" in n for n in names)
+    assert not any("chapter_0062" in n for n in names)
+    # 勾选包含无变化：无变化+未知进包，变差仍不进
+    blob2, _ = await detemplate.export_changed_package(
+        db, pid, include_unchanged=True)
+    zf2 = zipfile.ZipFile(io.BytesIO(blob2))
+    names2 = zf2.namelist()
+    assert any("chapter_0061" in n for n in names2)
+    assert any("chapter_0063" in n for n in names2)
+    assert not any("chapter_0062" in n for n in names2)
+    manifest = json.loads(zf2.read("manifest.json"))
+    assert manifest["include_unchanged"] is True
+    assert manifest["grade_counts"]["worse"] == 1
+    assert "变差 1 章" in zf2.read("改动清单.md").decode()
+
+    # 接口：include_unchanged 参数 + 变差章一键回滚原版
+    client, base = api["client"], api["api"]
+    resp = await client.get(
+        base + f"/publishing/projects/{pid}/detemplate/changed/download"
+               "?include_unchanged=true")
+    assert resp.status_code == 200
+    rolled = data(await client.post(
+        base + "/publishing/chapters/g62/detemplate/rollback-original",
+        json={}))
+    assert rolled["original_version"] == 4
+    chapter = await db.col("chapters").find_one({"_id": "g62"})
+    assert chapter["content"] == "原版正文62。"
+    assert chapter["version_count"] == 4
+    report2 = await detemplate.changed_chapters(db, pid)
+    row62 = next(r for r in report2["chapters"]
+                 if r["chapter_number"] == 62)
+    assert row62["rolled_back"] is True
+    assert row62["can_rollback_original"] is False
+    assert row62["needs_platform_replace"] is False
+    # 重复回滚明确报错，不静默
+    again = await client.post(
+        base + "/publishing/chapters/g62/detemplate/rollback-original",
+        json={})
+    assert again.status_code == 400
+
+
 def test_changed_ui_entry_prominent():
     vue = (ROOT / "frontend/src/views/Publishing.vue").read_text(
         encoding="utf-8")
-    for needle in ("润色改动章清单", "导出改动章发布包", "只导出未替换章",
-                   "复制润色正文", "已替换", "detemplate/changed",
-                   "mark-replaced"):
+    for needle in ("润色改动章清单", "导出明显改善章发布包",
+                   "只导出未替换的明显改善章", "导出时包含无变化章",
+                   "明显改善", "无变化", "变差", "建议不替换",
+                   "一键回滚原版", "rollback-original",
+                   "include_unchanged", "复制润色正文", "已替换",
+                   "detemplate/changed", "mark-replaced"):
         assert needle in vue, needle

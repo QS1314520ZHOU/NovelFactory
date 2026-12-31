@@ -20,7 +20,7 @@ from ..detemplate import (changed_chapters, chapter_polish_publish_text,
                           estimate_detemplate, export_changed_package,
                           latest_detemplate, mark_chapter_replaced,
                           resume_detemplate, rollback_chapter_version,
-                          start_detemplate)
+                          rollback_to_original, start_detemplate)
 from ..netguard import validate_http_url
 from ..utils import page_args, paged, serialize
 from ..volumes import chapter_volume_fields, project_volumes
@@ -171,11 +171,13 @@ async def detemplate_changed(project_id: str,
 @router.get("/projects/{project_id}/detemplate/changed/download")
 async def detemplate_changed_download(project_id: str,
                                       only_unreplaced: bool = False,
+                                      include_unchanged: bool = False,
                                       db: Database = Depends(get_db)):
-    """一键导出仅改动章发布包（按章号 txt + 改动清单），人工去后台替换。"""
+    """导出改动章发布包：默认仅明显改善章，变差章不进包。"""
     try:
         data, filename = await export_changed_package(
-            db, project_id, only_unreplaced=only_unreplaced)
+            db, project_id, only_unreplaced=only_unreplaced,
+            include_unchanged=include_unchanged)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return Response(content=data, media_type="application/zip",
@@ -205,6 +207,19 @@ async def detemplate_mark_replaced(chapter_id: str,
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(result),
               "已标记后台替换完成" if payload.replaced else "已取消替换标记")
+
+
+@router.post("/chapters/{chapter_id}/detemplate/rollback-original")
+async def detemplate_rollback_original(chapter_id: str,
+                                       db: Database = Depends(get_db)):
+    """变差章一键回滚润色前原版（历史版本不删）。"""
+    try:
+        result = await rollback_to_original(db, chapter_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(result),
+              f"第{result['chapter_number']}章已回滚原版 "
+              f"v{result['original_version']}")
 
 
 @router.post("/chapters/{chapter_id}/rollback-version")

@@ -201,20 +201,32 @@
             <div class="section-head">
               <div>
                 <h3>润色改动章清单（共 {{ changedReport.total_changed }} 章）</h3>
-                <p>这些章已生成润色版。重新上传：导出改动章发布包后，到番茄作家后台逐章打开对应章节，粘贴同章号 txt 正文替换；或点单章「复制润色正文」逐章粘贴。替换完勾选「已替换」记进度。</p>
+                <p>按效果分级：明显改善才值得去后台替换；无变化默认不导出；变差章标红、建议不替换，可一键回滚原版。导出后到番茄作家后台逐章粘贴同章号 txt 正文，替换完勾选「已替换」记进度。</p>
               </div>
               <el-tag type="success" effect="plain">
                 已替换 {{ changedReport.replaced_count }}/{{ changedReport.total_changed }}
               </el-tag>
             </div>
+            <div class="grade-strip">
+              <el-tag type="success">明显改善 {{ changedReport.grade_counts?.improved || 0 }} 章</el-tag>
+              <el-tag type="info">无变化 {{ changedReport.grade_counts?.unchanged || 0 }} 章</el-tag>
+              <el-tag type="danger">变差 {{ changedReport.grade_counts?.worse || 0 }} 章</el-tag>
+              <el-tag v-if="changedReport.grade_counts?.unknown" type="warning">
+                效果未知 {{ changedReport.grade_counts.unknown }} 章</el-tag>
+            </div>
             <el-progress :percentage="changedPercent" :stroke-width="10"
               :format="() => `${changedReport.replaced_count}/${changedReport.total_changed} 已替换`" />
             <div class="changed-actions">
-              <el-button type="primary" @click="downloadChanged(false)">导出改动章发布包</el-button>
-              <el-button @click="downloadChanged(true)">只导出未替换章</el-button>
+              <el-button type="primary" @click="downloadChanged(false)">
+                导出明显改善章发布包（{{ changedReport.exportable_count || 0 }} 章）</el-button>
+              <el-button @click="downloadChanged(true)">只导出未替换的明显改善章</el-button>
+              <el-checkbox v-model="includeUnchanged">
+                导出时包含无变化章（{{ (changedReport.grade_counts?.unchanged || 0)
+                  + (changedReport.grade_counts?.unknown || 0) }} 章）</el-checkbox>
               <el-button @click="loadChangedChapters">刷新清单</el-button>
             </div>
-            <el-table :data="changedReport.chapters" size="small" max-height="560">
+            <el-table :data="changedReport.chapters" size="small" max-height="560"
+              :row-class-name="changedRowClass">
               <el-table-column label="已替换" width="76">
                 <template #default="{ row }">
                   <el-checkbox :model-value="row.replaced"
@@ -230,19 +242,32 @@
               <el-table-column label="润色版" width="90">
                 <template #default="{ row }">v{{ row.version_number }}</template>
               </el-table-column>
-              <el-table-column label="效果" min-width="170">
-                <template #default="{ row }">{{ changedEffectText(row) }}</template>
+              <el-table-column label="效果分级" min-width="210">
+                <template #default="{ row }">
+                  <el-tag :type="gradeTagType(row)" size="small">
+                    {{ row.effect_grade_label || '效果未知' }}</el-tag>
+                  <span class="effect-text">{{ changedEffectText(row) }}</span>
+                  <span v-if="row.effect_grade === 'worse' && !row.rolled_back"
+                    class="worse-advice">建议不替换</span>
+                  <el-tag v-if="row.rolled_back" type="info" size="small">已回滚原版</el-tag>
+                </template>
               </el-table-column>
               <el-table-column label="后台替换" width="130">
                 <template #default="{ row }">
-                  <el-tag v-if="row.replaced" type="success" size="small">已替换</el-tag>
+                  <el-tag v-if="row.rolled_back" type="info" size="small">无需替换</el-tag>
+                  <el-tag v-else-if="row.replaced" type="success" size="small">已替换</el-tag>
+                  <el-tag v-else-if="row.effect_grade === 'worse'" type="danger" size="small">不建议替换</el-tag>
                   <el-tag v-else-if="row.needs_platform_replace" type="warning" size="small">需去后台替换</el-tag>
                   <el-tag v-else type="info" size="small">未标记已发布</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="140">
+              <el-table-column label="操作" width="230">
                 <template #default="{ row }">
-                  <el-button size="small" @click="copyPolished(row)">复制润色正文</el-button>
+                  <el-button v-if="!row.rolled_back" size="small"
+                    @click="copyPolished(row)">复制润色正文</el-button>
+                  <el-button v-if="row.can_rollback_original" size="small"
+                    type="danger" plain @click="rollbackOriginal(row)">
+                    一键回滚原版 v{{ row.original_version }}</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -850,6 +875,7 @@ async function resumeDetemplate() {
 }
 // 润色改动章清单与重新上传
 const changedReport = ref<any>(null)
+const includeUnchanged = ref(false)
 const changedPercent = computed(() => {
   const t = changedReport.value?.total_changed || 0
   return t ? Math.round(1000 * (changedReport.value.replaced_count || 0) / t) / 10 : 0
@@ -867,15 +893,53 @@ function changedEffectText(row: any) {
   if (row.ai_risk_before != null) return `AI味 ${row.ai_risk_before}→${row.ai_risk_after}`
   return '—'
 }
+function gradeTagType(row: any) {
+  return row.effect_grade === 'improved' ? 'success'
+    : row.effect_grade === 'worse' ? 'danger'
+    : row.effect_grade === 'unknown' ? 'warning' : 'info'
+}
+function changedRowClass({ row }: any) {
+  return row.effect_grade === 'worse' && !row.rolled_back ? 'row-worse' : ''
+}
 async function downloadChanged(onlyUnreplaced: boolean) {
   if (!precheckProjectId.value) return
-  const q = onlyUnreplaced ? '?only_unreplaced=true' : ''
+  const params = new URLSearchParams()
+  if (onlyUnreplaced) params.set('only_unreplaced', 'true')
+  if (includeUnchanged.value) params.set('include_unchanged', 'true')
+  const q = params.toString() ? `?${params}` : ''
   const ok = await downloadBlob(
     `/api/publishing/projects/${precheckProjectId.value}/detemplate/changed/download${q}`,
     undefined, 'detemplate-changed.zip')
-  if (ok) ElMessage.success('改动章发布包已下载，解压后按章号去番茄后台逐章替换')
+  if (ok) ElMessage.success(includeUnchanged.value
+    ? '发布包已下载（含无变化章，变差章不在包内），按章号去番茄后台逐章替换'
+    : '明显改善章发布包已下载，解压后按章号去番茄后台逐章替换')
+}
+async function rollbackOriginal(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `第${row.chapter_number}章润色后变差（${changedEffectText(row)}），`
+      + `回滚到润色前原版 v${row.original_version}？历史版本不删，可再恢复。`,
+      '一键回滚原版',
+      { type: 'warning', confirmButtonText: '确认回滚', cancelButtonText: '取消' })
+  } catch (e) { return }
+  try {
+    await post(
+      `/api/publishing/chapters/${row.chapter_id}/detemplate/rollback-original`,
+      {})
+    ElMessage.success(`第${row.chapter_number}章已回滚原版 v${row.original_version}`)
+    await loadChangedChapters()
+  } catch (e) { /* 拦截器已提示 */ loadChangedChapters() }
 }
 async function copyPolished(row: any) {
+  if (row.effect_grade === 'worse') {
+    try {
+      await ElMessageBox.confirm(
+        `第${row.chapter_number}章润色后变差（${changedEffectText(row)}），`
+        + '建议不替换到后台。仍要复制润色正文？',
+        '变差章提醒',
+        { type: 'warning', confirmButtonText: '仍要复制', cancelButtonText: '取消' })
+    } catch (e) { return }
+  }
   try {
     const data: any = await get(
       `/api/publishing/chapters/${row.chapter_id}/detemplate/publish-text`)
@@ -1199,7 +1263,12 @@ onMounted(() => {
 .field :deep(.el-select), .field :deep(.el-input-number) { width:100%; }
 .detemplate-actions { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:8px; }
 .changed-box { border-color:#b7e4c7; background:#f6fef9; }
-.changed-actions { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.changed-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin:12px 0; }
+.grade-strip { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+.effect-text { margin-left:8px; color:#5b6478; }
+.worse-advice { margin-left:8px; color:#dc2626; font-weight:600; }
+.changed-box :deep(.row-worse) { background:#fef2f2; }
+.changed-box :deep(.row-worse:hover > td) { background:#fee2e2 !important; }
 .detemplate-actions :deep(.el-button) { margin-left:0; }
 .field-note { margin:10px 0 0; font-size:12px; color:#8a93a6; }
 .estimate-strip { display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:12px; padding:10px 12px; border-radius:8px; background:#eef5ff; color:#41506b; font-size:13px; }

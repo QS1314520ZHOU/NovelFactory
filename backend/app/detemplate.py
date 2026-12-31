@@ -56,6 +56,42 @@ MAX_ROUNDS_LIMIT = 3
 # 单章硬超时：模型链重试/续写再长也不能无限卡住整批，超时跳过该章
 CHAPTER_TIMEOUT_SECONDS = 600
 PROGRESS_HEARTBEAT_SECONDS = 10
+# 改动清单效果分级阈值（实证：多章 AI味只动 0~1.4 属噪声级，
+# 第62章 22.6→27.6 明显变差）。有独立复审综合分时按综合分判，
+# 否则按 AI味风险判；阈值内一律「无变化」，不冒充改善。
+EFFECT_COMPOSITE_THRESHOLD = 2.0
+EFFECT_AI_RISK_THRESHOLD = 1.5
+EFFECT_GRADE_LABELS = {"improved": "明显改善", "unchanged": "无变化",
+                       "worse": "变差", "unknown": "效果未知"}
+
+
+def grade_polish_effect(ai_risk_before, ai_risk_after,
+                        effect: dict | None) -> dict:
+    """逐章润色效果分级：明显改善/无变化/变差/效果未知。
+
+    delta 统一为正=变好。复审综合分优先（质量+原创+合规+AI味），
+    历史批次无复审时用 AI味下降量。无数据不编造分级。
+    """
+    effect = effect or {}
+    before_c, after_c = (effect.get("before_composite"),
+                         effect.get("after_composite"))
+    if before_c is not None and after_c is not None:
+        delta = round(float(after_c) - float(before_c), 1)
+        basis, threshold = "复审综合分", EFFECT_COMPOSITE_THRESHOLD
+    elif ai_risk_before is not None and ai_risk_after is not None:
+        delta = round(float(ai_risk_before) - float(ai_risk_after), 1)
+        basis, threshold = "AI味风险", EFFECT_AI_RISK_THRESHOLD
+    else:
+        return {"effect_grade": "unknown",
+                "effect_grade_label": EFFECT_GRADE_LABELS["unknown"],
+                "effect_delta": None, "effect_basis": None,
+                "export_recommended": False}
+    grade = ("improved" if delta >= threshold
+             else "worse" if delta <= -threshold else "unchanged")
+    return {"effect_grade": grade,
+            "effect_grade_label": EFFECT_GRADE_LABELS[grade],
+            "effect_delta": delta, "effect_basis": basis,
+            "export_recommended": grade == "improved"}
 
 
 def select_scope(chapters: list[dict], scope: str) -> list[dict]:
@@ -1055,6 +1091,44 @@ async def rollback_chapter_version(db: Database, chapter_id: str,
     return await db.col("chapters").find_one({"_id": chapter_id})
 
 
+async def rollback_to_original(db: Database, chapter_id: str) -> dict:
+    """变差章一键回滚原版：回到润色前的 source_version（历史不删）。
+
+    只允许当前正文就是最新润色版时回滚；已有更新版本时拒绝，
+    避免把润色之后的人工修改一并冲掉。
+    """
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    if not chapter:
+        raise ValueError("章节不存在")
+    latest = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id, "source": "detemplate_polish"},
+        sort=[("version_number", -1)])
+    if not latest:
+        raise ValueError("该章没有润色版本，无需回滚")
+    polish_ver = int(latest.get("version_number") or 0)
+    current_ver = int(chapter.get("version_count") or 0)
+    if current_ver < polish_ver:
+        raise ValueError("该章已回滚到润色前版本")
+    if current_ver > polish_ver:
+        raise ValueError("润色后已有更新版本，请在版本历史里手动回滚")
+    source_ver = latest.get("source_version")
+    if source_ver is not None and int(source_ver) < polish_ver:
+        target = int(source_ver)
+    else:
+        prev = await db.col("chapter_versions").find_one(
+            {"chapter_id": chapter_id,
+             "version_number": {"$lt": polish_ver}},
+            sort=[("version_number", -1)])
+        target = int(prev["version_number"]) if prev else None
+    if not target:
+        raise ValueError("找不到润色前的原版，无法回滚")
+    updated = await rollback_chapter_version(db, chapter_id, target)
+    return {"chapter_id": chapter_id,
+            "chapter_number": chapter.get("chapter_number"),
+            "polish_version": polish_ver, "original_version": target,
+            "current_version": updated.get("version_count")}
+
+
 async def changed_chapters(db: Database, project_id: str) -> dict:
     """润色改动章清单：哪些章改过、改成哪版、要不要去后台替换。
 
@@ -1074,6 +1148,14 @@ async def changed_chapters(db: Database, project_id: str) -> dict:
         latest[v["chapter_id"]] = v
         rounds[v["chapter_id"]] = rounds.get(v["chapter_id"], 0) + 1
     chapters = {c["_id"]: c for c in await _project_chapters(db, project_id)}
+    # 原版版本号：润色版记录的 source_version 优先，历史批次没有时
+    # 取润色版之前最大的版本号（供变差章一键回滚原版）
+    all_versions: dict[str, list[int]] = {}
+    async for av in db.col("chapter_versions").find(
+            {"project_id": project_id},
+            {"chapter_id": 1, "version_number": 1}):
+        all_versions.setdefault(av["chapter_id"], []).append(
+            int(av.get("version_number") or 0))
     rows = []
     for cid, v in latest.items():
         c = chapters.get(cid)
@@ -1087,17 +1169,36 @@ async def changed_chapters(db: Database, project_id: str) -> dict:
         published = c.get("status") == "PUBLISHED"
         needs = bool(c.get("platform_replace_pending")) or (
             published and not replaced)
+        current_ver = int(c.get("version_count") or 0)
+        rolled_back = 0 < current_ver < ver_no
+        source_ver = v.get("source_version")
+        if source_ver is not None and int(source_ver) < ver_no:
+            original_ver = int(source_ver)
+        else:
+            prev = [n for n in all_versions.get(cid, []) if n < ver_no]
+            original_ver = max(prev) if prev else None
+        graded = grade_polish_effect(v.get("ai_risk_before"),
+                                     v.get("ai_risk_after"), effect)
         rows.append({
             "chapter_id": cid,
             "chapter_number": c.get("chapter_number"),
             "title": c.get("title") or v.get("title") or "",
             "version_number": ver_no,
             "current_version": c.get("version_count"),
-            "is_current": int(c.get("version_count") or 0) == ver_no,
+            "is_current": current_ver == ver_no,
+            "rolled_back": rolled_back,
+            "original_version": original_ver,
+            "can_rollback_original": bool(
+                graded["effect_grade"] == "worse"
+                and current_ver == ver_no and original_ver),
+            **graded,
+            "export_recommended": bool(
+                graded["export_recommended"] and not rolled_back),
             "polish_rounds": rounds.get(cid, 1),
             "published": published,
-            "needs_platform_replace": needs and not replaced,
-            "replaced": replaced,
+            "needs_platform_replace": needs and not replaced
+            and not rolled_back,
+            "replaced": replaced and not rolled_back,
             "replaced_at": c.get("platform_replaced_at"),
             "ai_risk_before": v.get("ai_risk_before"),
             "ai_risk_after": v.get("ai_risk_after"),
@@ -1111,6 +1212,8 @@ async def changed_chapters(db: Database, project_id: str) -> dict:
             "polished_at": v.get("created_at"),
         })
     rows.sort(key=lambda r: r["chapter_number"] or 0)
+    grade_counts = {g: sum(1 for r in rows if r["effect_grade"] == g)
+                    for g in EFFECT_GRADE_LABELS}
     return {
         "project_id": project_id,
         "project_name": project.get("name") or "",
@@ -1118,10 +1221,16 @@ async def changed_chapters(db: Database, project_id: str) -> dict:
         "needs_replace_count": sum(1 for r in rows
                                     if r["needs_platform_replace"]),
         "replaced_count": sum(1 for r in rows if r["replaced"]),
+        "grade_counts": grade_counts,
+        "exportable_count": sum(1 for r in rows
+                                if r["export_recommended"]),
         "chapters": rows,
-        "note": ("改动章以润色版本记录为准（含历史批次）；已发布章需去"
-                 "番茄后台逐章替换正文，替换完在清单里勾选。系统内"
-                 "未标记已发布的章也列出，是否需替换以你后台实际为准。"),
+        "note": ("效果分级：有复审综合分按综合分变化 ±"
+                 f"{EFFECT_COMPOSITE_THRESHOLD:g} 判，无复审按 AI味变化 "
+                 f"±{EFFECT_AI_RISK_THRESHOLD:g} 判，阈值内为无变化。"
+                 "导出默认只含明显改善章；变差章建议不替换，"
+                 "可一键回滚原版。改动章以润色版本记录为准"
+                 "（含历史批次）；是否需后台替换以你后台实际为准。"),
     }
 
 
@@ -1191,16 +1300,25 @@ async def chapter_polish_publish_text(db: Database,
 
 
 async def export_changed_package(db: Database, project_id: str,
-                                 only_unreplaced: bool = False) -> tuple:
-    """一键导出仅改动章发布包：按章号 txt + 改动清单 + manifest。
+                                 only_unreplaced: bool = False,
+                                 include_unchanged: bool = False) -> tuple:
+    """一键导出改动章发布包：按章号 txt + 改动清单 + manifest。
 
+    默认只导出明显改善章；include_unchanged=True 时连无变化/效果
+    未知章一起导出；变差章与已回滚章永不进批量导出包。
     返回 (zip_bytes, filename)。正文为可粘贴格式，不含模型归属。
     """
     report = await changed_chapters(db, project_id)
+    allowed = {"improved"} | ({"unchanged", "unknown"}
+                              if include_unchanged else set())
     rows = [r for r in report["chapters"]
-            if not only_unreplaced or not r["replaced"]]
+            if r["effect_grade"] in allowed and not r["rolled_back"]
+            and (not only_unreplaced or not r["replaced"])]
     if not rows:
-        raise ValueError("没有可导出的改动章（可能已全部标记替换）")
+        raise ValueError(
+            "没有可导出的明显改善章（可勾选包含无变化章再导出）"
+            if not include_unchanged else
+            "没有可导出的改动章（可能已全部标记替换）")
     buf = io.BytesIO()
     manifest = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1213,11 +1331,18 @@ async def export_changed_package(db: Database, project_id: str,
             zf.writestr(fname, text["publish_text"])
             manifest.append({**{k: r[k] for k in (
                 "chapter_id", "chapter_number", "title", "version_number",
-                "published", "needs_platform_replace", "replaced")},
+                "published", "needs_platform_replace", "replaced",
+                "effect_grade", "effect_grade_label", "effect_delta")},
                 "file": fname})
+        gc = report["grade_counts"]
         lines = [f"# 润色改动章清单 · {report['project_name']}", "",
-                 f"共 {len(rows)} 章"
+                 f"本包共 {len(rows)} 章"
+                 + ("（含无变化章）" if include_unchanged
+                    else "（仅明显改善章）")
                  + ("（仅未替换）" if only_unreplaced else "")
+                 + f"；全清单明显改善 {gc['improved']} 章、无变化 "
+                   f"{gc['unchanged']} 章、变差 {gc['worse']} 章"
+                   "（变差章不进导出包，建议不替换）"
                  + f"，已替换 {report['replaced_count']}/"
                    f"{report['total_changed']}。", "",
                  "用法：到番茄作家后台逐章打开对应章节，粘贴 chapters/ "
@@ -1235,6 +1360,7 @@ async def export_changed_package(db: Database, project_id: str,
             lines.append(
                 f"- 第{r['chapter_number']}章《{r['title']}》"
                 f" 润色版 v{r['version_number']}"
+                f" · {r['effect_grade_label']}"
                 f"{' · 已发布需后台替换' if r['needs_platform_replace'] else ''}"
                 f"{' · 已替换' if r['replaced'] else ''}{eff_text}")
         zf.writestr("改动清单.md", "\n".join(lines) + "\n")
@@ -1242,6 +1368,8 @@ async def export_changed_package(db: Database, project_id: str,
             {"project_id": project_id,
              "project_name": report["project_name"],
              "only_unreplaced": only_unreplaced,
+             "include_unchanged": include_unchanged,
+             "grade_counts": report["grade_counts"],
              "total_changed": report["total_changed"],
              "replaced_count": report["replaced_count"],
              "chapters": manifest}, ensure_ascii=False, indent=2))
