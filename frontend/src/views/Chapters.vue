@@ -241,10 +241,10 @@
                   <el-descriptions :column="2" border size="small">
                     <el-descriptions-item label="风险等级"><StatusTag :value="c.risk_level" /></el-descriptions-item>
                     <el-descriptions-item label="检查方式">{{ c.checker || '—' }}</el-descriptions-item>
-                    <el-descriptions-item label="章节内最高相似">
+                    <el-descriptions-item label="本项目其他章最高相似（库内）">
                       {{ c.internal_similarity?.max_score ?? '未知' }}
                     </el-descriptions-item>
-                    <el-descriptions-item label="跨章最高相似">
+                    <el-descriptions-item label="其他项目最高相似（库内）">
                       {{ c.cross_similarity?.max_score ?? '未知' }}
                     </el-descriptions-item>
                   </el-descriptions>

@@ -194,6 +194,27 @@
                   + ((detemplateTask.result.needs_platform_replace || []).length
                     ? `。已发布章需去番茄后台替换：第${detemplateTask.result.needs_platform_replace.join('、')}章`
                     : '')" />
+              <details v-if="detemplateTask.result?.sample_validation || (detemplateTask.result?.per_chapter_effect || []).length || detemplateTask.result?.opening_validation" class="evidence-fold">
+                <summary>样章验证与逐章效果（文本风险指标，非官方评分）</summary>
+                <p v-if="detemplateTask.result.sample_validation">
+                  样章第{{ (detemplateTask.result.sample_validation.sample_chapters || []).join('、') }}章：
+                  接受{{ detemplateTask.result.sample_validation.accepted_count ?? detemplateTask.result.polished_count }}章、
+                  保留原稿{{ detemplateTask.result.kept_original_count || 0 }}章，
+                  {{ detemplateTask.result.sample_validation.recommend_full_book ? '有真提升，可考虑全书跑' : '未见真提升，先别全书跑' }}
+                </p>
+                <p v-if="detemplateTask.result.opening_validation">
+                  开篇专项 {{ detemplateTask.result.opening_validation.before_opening_score }}→{{ detemplateTask.result.opening_validation.after_opening_score }}分，
+                  剩余：{{ (detemplateTask.result.opening_validation.remaining_fixes || []).join('；') || '无' }}
+                </p>
+                <p v-for="e in (detemplateTask.result.per_chapter_effect || [])" :key="`${e.chapter_number}-${e.round}`">
+                  第{{ e.chapter_number }}章：{{ e.ok ? '已接受新稿' : e.kept_original ? '保留原稿' : '失败跳过' }}
+                  <template v-if="e.effect">· 诊断{{ (e.effect.diagnosed_categories || []).join('、') || '无' }}，
+                  已解决{{ (e.effect.resolved_categories || []).join('、') || '无' }}，
+                  未解决{{ (e.effect.unresolved_categories || []).join('、') || '无' }}，
+                  综合分{{ e.effect.before_composite }}→{{ e.effect.after_composite }}</template>
+                  <template v-if="e.error">· {{ e.error }}</template>
+                </p>
+              </details>
             </template>
           </section>
 
@@ -255,7 +276,7 @@
               </el-table-column>
               <el-table-column label="后台替换" width="130">
                 <template #default="{ row }">
-                  <el-tag v-if="row.rolled_back" type="info" size="small">无需替换</el-tag>
+                  <el-tag v-if="row.rolled_back && !row.needs_platform_replace" type="info" size="small">无需替换</el-tag>
                   <el-tag v-else-if="row.replaced" type="success" size="small">已替换</el-tag>
                   <el-tag v-else-if="row.effect_grade === 'worse'" type="danger" size="small">不建议替换</el-tag>
                   <el-tag v-else-if="row.needs_platform_replace" type="warning" size="small">需去后台替换</el-tag>
@@ -387,6 +408,39 @@
                 @click="startWorstPolish">
                 定向润色这{{ readiness.worst_chapters.length }}章</el-button>
             </div>
+
+            <section v-if="(readiness?.book_diagnosis?.items || []).length" class="precheck-section">
+              <div class="section-head compact">
+                <h3>全书质量诊断（A–H）</h3>
+                <span>文本信号代理，非官方判定</span>
+              </div>
+              <p class="readiness-advice">{{ readiness.book_diagnosis.ai_flavor_note }}；外部原创性：{{ readiness.book_diagnosis.external_originality?.status }}——{{ readiness.book_diagnosis.external_originality?.note }}</p>
+              <p v-if="readiness.opening_benchmark" class="readiness-advice">
+                同题材开篇基准：{{ readiness.opening_benchmark.note }}
+                <template v-if="(readiness.opening_benchmark.gaps || []).length">差距：{{ readiness.opening_benchmark.gaps.join('；') }}</template>
+              </p>
+              <details v-if="(readiness.semantic_diagnosis || []).length" class="evidence-fold">
+                <summary>语义诊断逐章证据（{{ readiness.semantic_diagnosis.length }}章）</summary>
+                <p v-for="d in readiness.semantic_diagnosis" :key="d.chapter_number">
+                  第{{ d.chapter_number }}章：{{ d.findings.map((f: any) => `${f.category}「${f.evidence}」${f.interpretation}`).join('；') }}
+                </p>
+              </details>
+              <div class="fix-grid">
+                <article v-for="d in readiness.book_diagnosis.items" :key="d.key" class="fix-card">
+                  <div class="fix-head">
+                    <el-tag size="small" :type="d.grade === '较好' ? 'success' : d.grade === '中等' ? 'warning' : 'danger'">{{ d.grade }}</el-tag>
+                    <h4>{{ d.label }}</h4>
+                  </div>
+                  <p class="fix-action">{{ d.suggestion }}</p>
+                  <p v-if="(d.chapters || []).length">涉及章节：{{ d.chapters.join('、') }}</p>
+                  <details class="evidence-fold">
+                    <summary>证据与影响</summary>
+                    <p>{{ d.evidence }}</p>
+                    <p>{{ d.impact }}；自动可改：{{ d.auto_fixable }}；须人工：{{ d.manual_needed }}</p>
+                  </details>
+                </article>
+              </div>
+            </section>
 
             <section v-if="(readiness?.fixes || []).length" class="precheck-section">
               <div class="section-head compact">
@@ -770,7 +824,7 @@ const precheckConclusion = computed(() => {
   if (r.level !== 'green') {
     return { level: 'red', title: `硬伤检查通过，但签约就绪度红灯（${r.score ?? 0}分，${r.label || '未就绪'}）：别申请，先按修改清单整改` }
   }
-  return { level: 'green', title: `预检通过：硬伤检查与签约就绪度均绿灯（${r.score}分，${r.label}）` }
+  return { level: 'green', title: `硬伤检查通过，文本风险指标绿灯（${r.score}分，${r.label}；非官方评分，不保证过审）` }
 })
 const readiness = computed(() => precheck.value?.signing_readiness || null)
 const readinessLamp = computed(() => readiness.value?.level === 'green' ? '绿灯'
@@ -848,7 +902,8 @@ function fmtDuration(sec: any) {
 function detemplatePayload() {
   return { scope: detemplateScope.value, max_rounds: detemplateRounds.value,
            cost_cap: detemplateCostCap.value || 0,
-           model_id: detemplateModelId.value || null }
+           model_id: detemplateModelId.value || null,
+           signing_mode: signingMode.value }
 }
 async function loadDetemplateModels() {
   try {

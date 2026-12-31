@@ -57,6 +57,7 @@ class DetemplateIn(BaseModel):
     cost_cap: float = 0         # 0=不设金额上限（仍受全局/项目上限）
     model_id: str | None = None  # 空=自动优先快模型（Flash类）
     chapter_ids: list[str] | None = None  # 指定章名单，只改名单内不合格章
+    signing_mode: str = "semi_serial"  # 润色内部预检与界面签约模式一致
 
 
 class RollbackVersionIn(BaseModel):
@@ -158,7 +159,8 @@ async def detemplate_start(project_id: str, payload: DetemplateIn,
         task = await start_detemplate(db, project_id, payload.scope,
                                       payload.max_rounds, payload.cost_cap,
                                       model_id=payload.model_id,
-                                      chapter_ids=payload.chapter_ids)
+                                      chapter_ids=payload.chapter_ids,
+                                      signing_mode=payload.signing_mode)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(task), "去模板化批量润色已启动，可在发布预检页看进度、暂停/续跑")
@@ -172,7 +174,8 @@ async def detemplate_resume(project_id: str, payload: DetemplateIn,
         task = await resume_detemplate(
             db, project_id, payload.scope, payload.max_rounds,
             payload.cost_cap, model_id=payload.model_id,
-            chapter_ids=payload.chapter_ids)
+            chapter_ids=payload.chapter_ids,
+            signing_mode=payload.signing_mode)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(task), "润色已续跑，将从断点继续（已应用当前模型设置）")

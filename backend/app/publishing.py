@@ -393,7 +393,7 @@ def precheck_conclusion(hard_passed: bool, readiness: dict | None) -> dict:
                          "别申请，先按修改清单整改",
                 "all_passed": False}
     return {"level": "green",
-            "title": f"预检通过：硬伤检查与签约就绪度均绿灯（{score}分，{label}）",
+            "title": f"硬伤检查通过，文本风险指标绿灯（{score}分，{label}；非官方评分，不保证过审）",
             "all_passed": True}
 
 
@@ -518,7 +518,7 @@ async def publish_precheck(db: Database, project_id: str,
         all_chapters, samples)
     # 签约项置顶：排在表格最后会被 max-height 滚动藏住，作者只看到硬伤全绿
     items.insert(0, {
-        "key": "signing_readiness", "label": "签约就绪度（平台预检）",
+        "key": "signing_readiness", "label": "签约就绪度（文本风险指标，非官方评分）",
         "ok": readiness["level"] == "green",
         "level": "ok" if readiness["level"] == "green" else "warning",
         "readiness_level": readiness["level"],
@@ -648,7 +648,7 @@ def precheck_report_markdown(report: dict, project_name: str = "") -> str:
              f"- 扫描章节：{report.get('chapter_count')} 章",
              f"- 预检结论：{conclusion['title']}", ""]
     if readiness:
-        lines += ["## 签约就绪度（平台预检）", "",
+        lines += ["## 签约就绪度（文本风险指标，非官方评分）", "",
                   f"- 结论：{readiness.get('label')}（{readiness.get('score')}分）",
                   f"- 建议：{readiness.get('advice')}",
                   f"- 说明：{readiness.get('disclaimer')}", ""]

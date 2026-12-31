@@ -605,16 +605,18 @@ STRUCTURE_ROTATION = [
 ]
 
 
-def structure_rotation(chapter_number: int) -> dict:
+def structure_rotation(chapter_number: int, seed: str = "") -> dict:
     """生成侧源头防同构：新书第一章起按章号确定性轮换结构。
 
     相邻章不同构、8章一循环；只是优先参考，与本章计划逻辑冲突时
     以计划为准，禁止为轮换强行倒叙/误会/注水。
     """
     n = max(1, int(chapter_number or 1))
-    idx = ((n - 1) * 3) % len(STRUCTURE_ROTATION)
+    # 以项目为种子错开起始结构，避免所有新书前三章同序同构
+    offset = sum(seed.encode()) % len(STRUCTURE_ROTATION) if seed else 0
+    idx = (offset + (n - 1) * 3) % len(STRUCTURE_ROTATION)
     name, desc = STRUCTURE_ROTATION[idx]
-    prev = STRUCTURE_ROTATION[((n - 2) * 3) % len(STRUCTURE_ROTATION)][0] \
+    prev = STRUCTURE_ROTATION[(offset + (n - 2) * 3) % len(STRUCTURE_ROTATION)][0] \
         if n > 1 else "无"
     return {"chapter_number": n, "name": name, "description": desc,
             "previous_name": prev,
@@ -629,7 +631,7 @@ async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict
         '"purpose":str,"conflict":str,"turning_point":str,"outcome":str}]}',
         "每个场景必须推进剧情、人物或信息；禁止无作用场景。")
     user = (context_as_prompt(ctx, profile="production") + "\n"
-            + structure_rotation(ctx["chapter_number"])["instruction"]
+            + structure_rotation(ctx["chapter_number"], seed=str(ctx.get("project_id") or ""))["instruction"]
             + "\n请为本章设计场景计划。")
     res = await call_json(db, task_type="scene_plan", agent="writer", system=system, user=user,
                           project_id=ctx["project_id"], task_id=task_id, temperature=0.7, max_tokens=2000)
@@ -812,7 +814,7 @@ async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str |
               "负责根据故事圣经与场景计划创作章节正文。所有内容必须原创，禁止照搬任何已有作品。"
               + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
     user = (context_as_prompt(ctx, profile="production") + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
-            + "\n" + structure_rotation(ctx['chapter_number'])["instruction"]
+            + "\n" + structure_rotation(ctx['chapter_number'], seed=str(ctx.get('project_id') or ''))["instruction"]
             + f"\n请创作第 {ctx['chapter_number']} 章完整正文。")
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_draft", system=system, user=user, ctx=ctx, task_id=task_id,
@@ -941,10 +943,9 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
         "句长段长拉开差距；对白口语化带人物口头禅；章末不要总结式收尾。"
         "不得注水：字数与原文接近（±25%），不新增无关情节凑字数；"
         "不得强行倒叙或制造误会改变事件因果。\n"
-        + ("【开篇前三章专项】这是开篇打磨：第一章前500字必须先出事"
-           "（冲突/损失/反常），主角目标与期限在第一章可见，删设定"
-           "倾倒只留与冲突相关的信息；每章至少一个有代价的冲突事件，"
-           "章末留悬念不总结。保留主线事实与伏笔，只重排呈现顺序与"
+        + ("【开篇前三章专项】这是开篇打磨：第一章前500字优先给出抓手（冲突/损失/反常/悬念/人物处境任选其一，不强制统一开场结构）"
+           "主角目标与期限在第一章可见，删设定"
+           "倾倒只留与冲突相关的信息；前三章整体要有推进与追读理由，单章可留白或收束，不强制每章同构。保留主线事实与伏笔，只重排呈现顺序与"
            "详略，不新增关键设定。\n" if focus == "opening" else "")
         + ("【重试加严】上一稿未通过复审或不如原稿：这次只改诊断问题，"
            "其余段落尽量保留原稿表达，不要大面积重写。\n" if attempt > 1 else "")

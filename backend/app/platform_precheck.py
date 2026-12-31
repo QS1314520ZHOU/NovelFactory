@@ -451,10 +451,15 @@ def innovation_proxy(chapters: list[dict], fingerprint: dict) -> dict:
     resolutions = {r["resolution_type"] for r in rows
                    if r["resolution_type"] != "未分类"}
     coverage = (len(conflicts) + len(resolutions)) / 16
+    classified = [r for r in rows if r["skeleton"] != "未分类"]
+    classified_ratio = len(classified) / max(1, len(rows))
     score = round(min(100.0, diversity * 65 + coverage * 35), 1)
+    if classified_ratio < 0.5:
+        # 识别不出来≠多样性高：未分类占多数时资料不足，封顶中等
+        score = min(score, 45.0)
     return {"score": score, "conflict_types": sorted(conflicts),
             "resolution_types": sorted(resolutions),
-            "evidence": f"骨架多样性 {diversity:.0%}，冲突类型 "
+            "evidence": f"骨架可分类章占比 {classified_ratio:.0%}，多样性 {diversity:.0%}，冲突类型 "
                         f"{len(conflicts)} 种、解决方式 {len(resolutions)} 种"
                         "（内部多样性代理，不测与市面作品雷同）"}
 
@@ -545,6 +550,185 @@ def semantic_diagnosis(chapters: list[dict]) -> list[dict]:
     return out
 
 
+def _quote(text: str, limit: int = 100) -> str:
+    sents = _sentences(text or "")
+    return (sents[0][:limit] if sents else (text or "")[:limit])
+
+
+def _grade(score: float) -> str:
+    return "较好" if score >= 70 else "中等" if score >= 45 else "偏弱"
+
+
+def book_quality_diagnosis(chapters: list[dict], *,
+                           signing_mode: str = "unknown",
+                           is_finished: bool | None = None,
+                           characters: list[str] | None = None) -> dict:
+    """全书质量诊断 A–H（第二轮复核规格）：不只给总分。
+
+    每项等级+涉及章节+原文证据+影响+建议，并区分自动可改/须人工。
+    确定性文本信号代理，不是平台官方判定；AI味≠签约质量；
+    内部重复≠外部原创性——无外部样本时外部原创性标无法验证。
+    """
+    usable = sorted([c for c in chapters if (c.get("content") or "").strip()],
+                    key=lambda c: c.get("chapter_number") or 0)
+    if not usable:
+        return {"items": [], "external_originality": {
+                    "status": "无法验证",
+                    "note": "无正文且无外部样本，外部原创性无法验证"},
+                "note": "没有可诊断的正文"}
+    full = "\n\n".join(c["content"] for c in usable)
+    fingerprint = structure_fingerprint(usable)
+    innovation = innovation_proxy(usable, fingerprint)
+    per = []
+    for c in usable:
+        text = c["content"]
+        flavor = analyze_ai_flavor(text)
+        per.append({"n": c.get("chapter_number"), "text": text,
+                    "ai_risk": flavor["risk_score"],
+                    "dialogue": flavor["dialogue_ratio"],
+                    "synopsis": synopsis_style_ratio(text)["ratio"],
+                    "conflict": sum(text.count(w) for w in CONFLICT_WORDS),
+                    "goal": sum(text.count(w) for w in GOAL_WORDS)})
+    items = []
+
+    def add(key, label, grade, chapters_, evidence, impact, suggestion,
+            auto, manual):
+        items.append({"key": key, "label": label, "grade": grade,
+                      "chapters": chapters_, "evidence": evidence,
+                      "impact": impact, "suggestion": suggestion,
+                      "auto_fixable": auto, "manual_needed": manual})
+
+    # A 创新卖点：内部多样性代理；与市面作品雷同无法验证
+    add("A_innovation", "A 创新卖点", _grade(innovation["score"]),
+        [p["n"] for p in per[:3]],
+        innovation["evidence"] + "；开篇原文：「" + _quote(per[0]["text"]) + "」",
+        "卖点不清时编辑与读者第一眼抓不住这本书与同类书的区别",
+        "用一句话说清独特设定/人物处境/爽点机制并在开篇与简介兑现；"
+        "内部多样性低先换冲突与解决方式组合",
+        "冲突/解决方式轮换可自动建议", "卖点定位与题材切入须人工定版")
+    # B 人物：对话占比 + 人物出场分布
+    names = [n for n in (characters or []) if n]
+    name_counts = {n: full.count(n) for n in names}
+    low_dialogue = [p["n"] for p in per if p["dialogue"] < 0.08]
+    avg_dialogue = sum(p["dialogue"] for p in per) / len(per)
+    b_score = min(100, avg_dialogue * 400) - min(
+        30, len(low_dialogue) / len(per) * 30)
+    add("B_characters", "B 人物", _grade(b_score), low_dialogue[:10],
+        f"全书平均对话占比 {avg_dialogue:.0%}，对白缺席章 "
+        f"{len(low_dialogue)}/{len(per)}"
+        + (f"；人物出场 {name_counts}" if names else "；未提供人物名单，"
+           "人物弧光无法验证")
+        + "；证据：「" + _quote(
+            next((p["text"] for p in per if p["n"] in low_dialogue),
+                 per[0]["text"])) + "」",
+        "人物不出声、说话同腔会显得空洞，人物弧光撑不起长篇追读",
+        "给主要人物可辨认的说话方式与欲望/代价，叙述堆叠章改对白交锋",
+        "对白缺席章可定向润色", "人物弧光与关系变化须人工设计")
+    # C 主线：目标信号与推进序列覆盖
+    goal_chapters = [p["n"] for p in per if p["goal"] >= 3]
+    c_score = len(goal_chapters) / len(per) * 100
+    add("C_mainline", "C 主线", _grade(c_score),
+        [p["n"] for p in per if p["goal"] < 3][:10],
+        f"有明确目标信号的章 {len(goal_chapters)}/{len(per)}；"
+        f"推进序列分布 {fingerprint['dimension_tops']}",
+        "主线目标长期不可见会读成流水账，签约评估看主线是否清晰",
+        "每阶段给主角可核对的目标与期限，章末推进或兑现一格",
+        "目标信号弱章可提示补目标", "阶段主线与终局目标须人工确认")
+    # D 重复事件：完整骨架重复组（内部重复，非外部原创性）
+    rows = fingerprint["chapters"]
+    groups: dict[str, list] = {}
+    for r in rows:
+        if r["skeleton"] != "未分类":
+            groups.setdefault(r["full_skeleton"], []).append(
+                r["chapter_number"])
+    repeat_groups = sorted((v for v in groups.values() if len(v) >= 3),
+                           key=len, reverse=True)
+    d_score = 100 - fingerprint["same_structure_ratio"] * 100
+    add("D_repeated_events", "D 重复事件（内部）", _grade(d_score),
+        (repeat_groups[0] if repeat_groups else [])[:15],
+        f"内部同构率 {fingerprint['same_structure_ratio']:.0%}，"
+        f"重复骨架组 {len(repeat_groups)} 组"
+        + (f"，最大组 {repeat_groups[0]}" if repeat_groups else "")
+        + "；此为内部重复，不等于与外部作品雷同",
+        "事件换皮重演是结构失常/注水的直接信号",
+        "重复组内换冲突推进与解决方式，或合并删减无独立价值的章",
+        "骨架轮换与定向重写可自动", "删章/并章须人工拍板")
+    # E 梗概式
+    syn = synopsis_style_ratio(full)
+    worst_syn = sorted(per, key=lambda p: -p["synopsis"])[:5]
+    add("E_synopsis", "E 梗概式叙事",
+        _grade(100 - syn["ratio"] * 250),
+        [p["n"] for p in worst_syn if p["synopsis"] >= 0.25],
+        f"全书梗概式概括句占比 {syn['ratio']:.0%}"
+        f"（{syn['hits']}/{syn['sentences']}句），最重章 "
+        + "、".join(f"第{p['n']}章{p['synopsis']:.0%}" for p in worst_syn)
+        + "；证据：「" + _quote(worst_syn[0]["text"]) + "」",
+        "梗概式写文是结构失常官方定义之一，只说发生什么不展示场景",
+        "概括句改场景：对白、动作、可核对细节，删流水账推进词",
+        "梗概最重章可定向润色", "大面积梗概须人工判断删改范围")
+    # F 章节独立价值：无冲突/无目标/无兑现信号的章
+    weak = [p for p in per if p["conflict"] < 3 and p["goal"] < 3]
+    add("F_chapter_value", "F 章节独立价值",
+        _grade(100 - len(weak) / len(per) * 120),
+        [p["n"] for p in weak][:15],
+        f"冲突与目标信号都弱的章 {len(weak)}/{len(per)}"
+        + ("；证据：第" + str(weak[0]["n"]) + "章「"
+           + _quote(weak[0]["text"]) + "」" if weak else ""),
+        "无独立价值的章拖节奏、显注水，拉低整本质量评估",
+        "弱章补有代价的冲突或爽点兑现，无推进价值的考虑合并",
+        "弱章清单与补冲突提示可自动", "合并/删除章节须人工")
+    # G 结构收束
+    completeness = completeness_check(usable, is_finished)
+    if signing_mode == "semi_serial":
+        g_grade, g_ev = "中等", ("半连载无完结审核，不查整本闭环；"
+                                 "仍看阶段收束与追读钩子。末章证据：「"
+                                 + _quote(per[-1]["text"]) + "」")
+    else:
+        g_grade, g_ev = _grade(completeness["score"]), completeness["evidence"]
+    add("G_closure", "G 结构收束", g_grade,
+        [p["n"] for p in per[-3:]], g_ev,
+        "完本模式先过完结审核；半连载阶段不收束会影响追读与推荐评估",
+        "阶段目标兑现、反派阶段性结局、伏笔回收在阶段末交代",
+        "收束信号缺失可提示", "结局与伏笔回收设计须人工")
+    # H 逻辑漏洞：确定性代理（时间/数字/伏笔未回收信号），低置信
+    open_ends = sum(full.count(w) for w in FORESHADOW_OPEN)
+    resolved = sum(full.count(w) for w in FORESHADOW_RESOLVED)
+    time_jumps = sum(full.count(w) for w in
+                     ("几天后", "数日后", "转眼间", "多年后", "翌日"))
+    h_score = 80 - min(30, open_ends * 6) - min(20, time_jumps)
+    add("H_logic", "H 逻辑漏洞（代理，低置信）", _grade(h_score),
+        [p["n"] for p in per[-3:]],
+        f"伏笔未回收信号 {open_ends} 处、回收信号 {resolved} 处、"
+        f"时间跳跃词 {time_jumps} 处；确定性代理查不出人物状态/"
+        "数字/时间线真矛盾，须复审与人工通读",
+        "逻辑混乱是质量评估明确扣分项，代理信号只能提示复查范围",
+        "对时间跳跃与未回收伏笔逐处核对时间线、人物状态、数字口径",
+        "信号定位可自动", "真逻辑判定须人工/模型复审")
+    # 独立副本诊断样本选取（供真实作品副本逐类核对）
+    turning = []
+    for a, b in zip(rows, rows[1:]):
+        if a["full_skeleton"] != b["full_skeleton"]:
+            turning.append(b["chapter_number"])
+    samples = {
+        "first3": [p["n"] for p in per[:3]],
+        "repeat_group": (repeat_groups[0] if repeat_groups else []),
+        "ai_flavor_worst": [p["n"] for p in
+                            sorted(per, key=lambda x: -x["ai_risk"])[:5]],
+        "synopsis_worst": [p["n"] for p in worst_syn],
+        "turning_points": turning[:10],
+        "ending": [p["n"] for p in per[-3:]],
+    }
+    return {"items": items, "samples": samples,
+            "external_originality": {
+                "status": "无法验证",
+                "note": "内部重复检测不等于外部原创性；无外部已签约/"
+                        "在架作品原文样本对照时，外部原创性无法验证，"
+                        "不得用内部绿灯冒充原创性通过"},
+            "ai_flavor_note": "AI味是文本风险信号，不等于签约质量；"
+                              "签约质量还看创新、人物、主线、逻辑与收束",
+            "reference_only": True}
+
+
 def _opening_metrics(text: str) -> dict:
     flavor = analyze_ai_flavor(text)
     first1000 = (text or "")[:1000]
@@ -630,7 +814,7 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
     fingerprint = structure_fingerprint(usable)
     completeness = completeness_check(usable, is_finished)
     water = water_check(usable, full_text)
-    semi_serial = signing_mode == "semi_serial"
+    semi_serial = signing_mode in ("semi_serial", "serial")  # 连载/半连载均无完结审核
     innovation = innovation_proxy(usable, fingerprint)
     synopsis = synopsis_style_ratio(full_text)
     # 逐项扣分可解释：每项上限合计100，分数变化能对到具体项。
@@ -696,7 +880,7 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
     for f in opening["fixes"]:
         fixes.append({"priority": 1 if opening["level"] == "red" else 2,
                       "kind": "opening", "detail": f,
-                      "action": "开篇是平台编辑第一眼，先改前3章再申请"})
+                      "action": "开篇信号供参考：切入方式任选（冲突/对白/悬念/处境），不强制统一结构；三章整体无抓手再改"})
     if structure["duplicate_ratio"] >= 0.2:
         fixes.append({"priority": 2, "kind": "structure",
                       "detail": "；".join(structure["evidence"][:3]),
@@ -738,9 +922,9 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
                       "action": "改重复章的事件推进，不要换皮重演"})
     fixes.sort(key=lambda x: x["priority"])
     if score >= 75 and flavor["level"] != "red" and opening["level"] != "red":
-        level, label = "green", "可尝试申请"
-        advice = ("预检信号较好，可以申请；但平台标准不公开，"
-                  "绿灯不保证过审")
+        level, label = "green", "风险信号较低"
+        advice = ("文本风险信号较低（非官方评分，未与真实拒签对标）；"
+                  "平台标准不公开，绿灯不保证过审，是否申请由作者决定")
     elif score >= 50:
         level, label = "yellow", "改完再申请"
         advice = ("有明显风险信号，建议按修改清单改完再申请，"
@@ -760,6 +944,9 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
             "fixes": fixes, "score_breakdown": breakdown,
             "score_kind": SCORE_KIND, "reference_only": True,
             "semantic_diagnosis": semantic_diagnosis(usable),
+            "book_diagnosis": book_quality_diagnosis(
+                usable, signing_mode=signing_mode,
+                is_finished=is_finished),
             "disclaimer": _DISCLAIMER}
 
 

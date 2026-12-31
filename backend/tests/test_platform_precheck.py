@@ -98,7 +98,7 @@ def test_precheck_conclusion_non_green_never_says_passed():
     assert "硬伤检查通过，但签约就绪度红灯（30分" in red["title"]
     green = precheck_conclusion(
         True, {"level": "green", "score": 88, "label": "可尝试申请"})
-    assert green["all_passed"] and green["title"].startswith("预检通过")
+    assert green["all_passed"] and "非官方评分" in green["title"] and "不保证过审" in green["title"]
     hard_fail = precheck_conclusion(
         False, {"level": "green", "score": 88, "label": "可尝试申请"})
     assert not hard_fail["all_passed"]
@@ -119,7 +119,7 @@ def test_precheck_report_conclusion_and_readiness_first():
     md = precheck_report_markdown(report, "测试书")
     assert "硬伤检查通过，但签约就绪度黄灯" in md
     assert "预检结论：通过" not in md
-    assert md.index("签约就绪度（平台预检）") < md.index("预检清单")
+    assert md.index("签约就绪度（文本风险指标，非官方评分）") < md.index("预检清单")
 
 
 def test_publishing_precheck_ui_not_misleading():

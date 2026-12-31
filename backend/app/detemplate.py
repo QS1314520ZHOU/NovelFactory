@@ -88,6 +88,14 @@ def grade_polish_effect(ai_risk_before, ai_risk_after,
                 "export_recommended": False}
     grade = ("improved" if delta >= threshold
              else "worse" if delta <= -threshold else "unchanged")
+    # 无实质改善不标明显改善：有诊断却一项未解决、或复审判定
+    # 保留原稿时，分数噪声涨幅不算改善（第二轮复核规格）。
+    if grade == "improved" and effect:
+        diagnosed = effect.get("diagnosed_categories") or []
+        resolved = effect.get("resolved_categories") or []
+        if effect.get("decision") == "keep_original" or (
+                diagnosed and not resolved):
+            grade = "unchanged"
     return {"effect_grade": grade,
             "effect_grade_label": EFFECT_GRADE_LABELS[grade],
             "effect_delta": delta, "effect_basis": basis,
@@ -165,8 +173,22 @@ def diagnose_chapters(chapters: list[dict],
                          key=lambda c: c.get("chapter_number") or 0)[:3]
         opening = platform_precheck.opening_check(ordered)
         by_number = {c.get("chapter_number"): c for c in ordered}
-        for item in opening.get("items") or []:
+        # 开篇不强制统一结构：冲突密度/章末钩子单章缺失是参考信号，
+        # 不进强制修改；三章全缺才判定为开篇问题。
+        _items = opening.get("items") or []
+        _conflict_all_fail = all(
+            not i.get("ok") for i in _items
+            if str(i.get("key", "")).startswith("conflict_ch"))
+        _hook_all_fail = all(
+            not i.get("ok") for i in _items
+            if str(i.get("key", "")).startswith("end_hook_ch"))
+        for item in _items:
             if item.get("ok"):
+                continue
+            _key = str(item.get("key") or "")
+            if _key.startswith("conflict_ch") and not _conflict_all_fail:
+                continue
+            if _key.startswith("end_hook_ch") and not _hook_all_fail:
                 continue
             key = item.get("key") or ""
             if key in OPENING_FIX_ACTIONS:
@@ -211,21 +233,127 @@ def _review_composite(review: dict, ai_risk: float) -> float:
     return round(score, 1)
 
 
+# 诊断分类 → 新稿是否仍触发的确定性判定。无法确定性判定的分类
+# （开篇专项等）看复审 issues 是否仍报同类问题，不凭分数猜解决。
+_CATEGORY_KEYWORDS = {
+    "梗概式推进": ("梗概", "概括", "流水账", "展示"),
+    "套话堆叠": ("套话", "模板", "AI味", "陈词"),
+    "对白缺席": ("对白", "对话"),
+    "抽象抒情代替细节": ("抽象", "抒情", "细节"),
+    "AI味风险高": ("AI味", "模板", "套话"),
+    "章首句式雷同": ("章首", "开头雷同", "开场"),
+    "结构骨架同构": ("结构", "骨架", "同构", "模板"),
+}
+
+
+def _category_still_present(category: str, after_text: str,
+                            after_risk: float, after: dict) -> bool | None:
+    """True=仍存在，False=已解决，None=无法确定性判定。"""
+    if after_text:
+        semantic = platform_precheck.semantic_diagnosis(
+            [{"chapter_number": 1, "content": after_text}])
+        cats = {f["category"] for d in semantic for f in d["findings"]}
+        if category in cats:
+            return True
+        if category in ("梗概式推进", "套话堆叠", "对白缺席",
+                        "抽象抒情代替细节"):
+            return False
+        if category == "AI味风险高":
+            return after_risk >= 40
+    keywords = _CATEGORY_KEYWORDS.get(category.split("·")[0], ())
+    issues = after.get("issues") or []
+    if keywords and any(
+            any(k in f"{i.get('type') or ''}{i.get('evidence') or ''}"
+                f"{i.get('suggestion') or ''}" for k in keywords)
+            and i.get("severity") in ("critical", "major")
+            for i in issues):
+        return True
+    return None
+
+
 def choose_better(before: dict, after: dict, before_risk: float,
-                  after_risk: float) -> dict:
-    """对比选优：复审不如原稿保留原稿，合规/critical 一票否决。"""
-    reasons = []
+                  after_risk: float, diagnosis: list[dict] | None = None,
+                  before_text: str = "", after_text: str = "") -> dict:
+    """对比选优（第二轮复核规格）。
+
+    接受新稿须同时满足：原稿有明确诊断问题；新稿针对诊断修改
+    （证据句被改动/问题分类减少）；复审判定至少一项诊断问题
+    已解决；不新增严重（critical/major）或合规问题；有实质
+    改善（综合分明显上升或诊断问题解决且综合分不下降）。
+    分数不变/下降、问题未解决、原稿更好一律保留原稿；
+    不为分数强行重写——无诊断直接拒绝接受新稿。
+    """
+    reasons: list[str] = []
+    diagnosed = [str(d.get("category")) for d in (diagnosis or [])
+                 if d.get("category")]
+    b = _review_composite(before, before_risk)
+    a = _review_composite(after, after_risk)
+    delta = round(a - b, 1)
+    if not diagnosed:
+        reasons.append("原稿无诊断问题，不为分数强行重写，保留原稿")
     if not after.get("compliance_passed"):
         reasons.append("润色稿合规复审未通过")
     if int(after.get("critical_count") or 0) > int(
             before.get("critical_count") or 0):
         reasons.append("润色稿新增 critical 问题")
-    b = _review_composite(before, before_risk)
-    a = _review_composite(after, after_risk)
-    if a < b - 1:
-        reasons.append(f"综合分 {b}→{a}，不如原稿")
-    return {"accept": not reasons, "before_composite": b,
-            "after_composite": a, "reasons": reasons or ["复审不劣于原稿"]}
+    if int(after.get("major_count") or 0) > int(
+            before.get("major_count") or 0):
+        reasons.append("润色稿新增 major 问题")
+    _risk_rank = {"低": 0, "中": 1, "高": 2}
+    if _risk_rank.get(after.get("originality_risk"), 1) > _risk_rank.get(
+            before.get("originality_risk"), 1):
+        reasons.append("润色稿内部原创性风险上升")
+    # 针对性：诊断证据句须在新稿中被改动，且正文确有改动
+    targeted = None
+    if before_text and after_text:
+        if before_text.strip() == after_text.strip():
+            targeted = False
+            reasons.append("润色稿与原稿无实质改动")
+        else:
+            evidences = [str(d.get("evidence") or "").strip()
+                         for d in (diagnosis or [])]
+            evidences = [e for e in evidences if len(e) >= 8]
+            if evidences:
+                targeted = any(e not in after_text for e in evidences)
+                if not targeted:
+                    reasons.append("诊断证据句未被改动，修改未针对诊断问题")
+            else:
+                targeted = True
+    resolved, unresolved, unverifiable = [], [], []
+    for category in diagnosed:
+        still = _category_still_present(category, after_text,
+                                        after_risk, after)
+        if still is False:
+            resolved.append(category)
+        elif still is True:
+            unresolved.append(category)
+        else:
+            unverifiable.append(category)
+    if diagnosed and unresolved and not resolved:
+        reasons.append("诊断问题未解决：" + "、".join(unresolved))
+    substantive = delta >= EFFECT_COMPOSITE_THRESHOLD or (
+        bool(resolved) and delta >= 0)
+    if diagnosed and not substantive:
+        if delta < 0:
+            reasons.append(f"综合分 {b}→{a} 下降，原稿更好，保留原稿")
+        elif not resolved:
+            reasons.append(f"综合分 {b}→{a} 无实质改善且诊断问题"
+                           "未判定解决，保留原稿")
+        else:
+            reasons.append(f"综合分 {b}→{a}，改善不足以抵消改动风险，"
+                           "保留原稿")
+    accept = not reasons
+    return {"accept": accept, "before_composite": b,
+            "after_composite": a, "composite_delta": delta,
+            "diagnosed_categories": diagnosed,
+            "resolved_categories": resolved,
+            "unresolved_categories": unresolved,
+            "unverifiable_categories": unverifiable,
+            "targeted": targeted,
+            "substantive_improvement": bool(substantive and accept),
+            "reasons": reasons or [
+                "诊断问题已解决（" + "、".join(resolved) + "），"
+                f"综合分 {b}→{a}，无新增严重/合规问题"]}
 
 
 def _review_summary(q: dict, o: dict, c: dict) -> dict:
@@ -410,7 +538,8 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
 async def start_detemplate(db: Database, project_id: str, scope: str = "all",
                            max_rounds: int = 2, cost_cap: float = 0,
                            model_id: str | None = None,
-                           chapter_ids: list[str] | None = None) -> dict:
+                           chapter_ids: list[str] | None = None,
+                           signing_mode: str = "semi_serial") -> dict:
     if scope not in SCOPES:
         raise ValueError(f"润色范围不合法：{scope}")
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
@@ -431,7 +560,7 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
         # 绝不静默返回旧任务让用户以为按钮坏了。
         return await resume_detemplate(
             db, project_id, scope, max_rounds, cost_cap, model_id=model_id,
-            chapter_ids=chapter_ids)
+            chapter_ids=chapter_ids, signing_mode=signing_mode)
     est = await estimate_detemplate(db, project_id, scope, max_rounds,
                                     model_id=model_id,
                                     chapter_ids=chapter_ids)
@@ -440,7 +569,8 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
         {"scope": scope, "max_rounds": max_rounds, "cost_cap": cost_cap,
          "model_id": est.get("model_id"), "model_name": est.get("model_name"),
          "model_source": est.get("model_source"),
-         "estimate": est, "chapter_ids": [c["_id"] for c in chapters]},
+         "estimate": est, "signing_mode": signing_mode,
+         "chapter_ids": [c["_id"] for c in chapters]},
         agent="writer")
     return task
 
@@ -453,7 +583,8 @@ def _executor_live(task: dict) -> bool:
 async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
                             max_rounds: int = 2, cost_cap: float = 0,
                             model_id: str | None = None,
-                            chapter_ids: list[str] | None = None) -> dict:
+                            chapter_ids: list[str] | None = None,
+                            signing_mode: str = "semi_serial") -> dict:
     """续跑暂停/失败/僵尸润色任务，并应用当前界面设置（尤其换模型）。
 
     旧逻辑续跑只清 paused：后端重启后 RUNNING+paused+旧租约无人执行，
@@ -473,7 +604,7 @@ async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
     if not task:
         return await start_detemplate(db, project_id, scope, max_rounds,
                                       cost_cap, model_id=model_id,
-                                      chapter_ids=chapter_ids)
+                                      chapter_ids=chapter_ids, signing_mode=signing_mode)
     # 续跑按当前范围重算 chapter_ids，旧范围不得残留（P0）
     scoped = _filter_chapter_ids(
         select_scope(await _project_chapters(db, project_id), scope),
@@ -486,7 +617,8 @@ async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
                "max_rounds": max_rounds, "cost_cap": cost_cap,
                "model_id": est.get("model_id"),
                "model_name": est.get("model_name"),
-               "model_source": est.get("model_source"), "estimate": est}
+               "model_source": est.get("model_source"), "estimate": est,
+               "signing_mode": signing_mode}
     update: dict = {"payload": payload, "paused": False,
                     "cancel_requested": False, "updated_at": now()}
     live = task["status"] in ("RUNNING", "REVIEWING", "REVISING") \
@@ -607,6 +739,7 @@ async def run_detemplate(db: Database, task: dict, *,
     scope = payload.get("scope") or "all"
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(payload.get("max_rounds") or 2)))
     cost_cap = max(0.0, float(payload.get("cost_cap") or 0))
+    signing_mode = payload.get("signing_mode") or "semi_serial"
     cp = dict(task.get("checkpoint") or {})
     cp.setdefault("stage", "detemplate")
     cp.setdefault("round", 1)
@@ -618,7 +751,7 @@ async def run_detemplate(db: Database, task: dict, *,
     cp.setdefault("review_cache", {})
     cp.setdefault("qualified_skipped", [])
     if cp["before"] is None:
-        pre = await publish_precheck(db, project_id)
+        pre = await publish_precheck(db, project_id, signing_mode=signing_mode)
         cp["before"] = {"score_kind": platform_precheck.SCORE_KIND,
                         "score": pre["signing_readiness"]["score"],
                         "level": pre["signing_readiness"]["level"],
@@ -641,7 +774,7 @@ async def run_detemplate(db: Database, task: dict, *,
             payload.get("chapter_ids"))
         if cp.get("retry_active") and round_no > max_rounds:
             failed_ids = {r["chapter_id"] for r in cp["results"]
-                          if not r.get("ok")}
+                          if not r.get("ok") and not r.get("kept_original")}
             ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
             chapters = [c for c in chapters
                         if c["_id"] in failed_ids - ok_ids]
@@ -650,7 +783,7 @@ async def run_detemplate(db: Database, task: dict, *,
             diagnosis = diagnose_chapters(chapters, opening_focus=scope == "opening3")
         else:
             if round_no > 1 and scope != "opening3":
-                pre = await publish_precheck(db, project_id)
+                pre = await publish_precheck(db, project_id, signing_mode=signing_mode)
                 if pre["signing_readiness"]["level"] == "green":
                     break
             # 诊断→分类→只改不合格章；问题集为空直接停，
@@ -661,8 +794,10 @@ async def run_detemplate(db: Database, task: dict, *,
             if round_no > 1:
                 ok_ids = {r["chapter_id"] for r in cp["results"]
                           if r.get("ok")}
+                # 保留原稿是终局判定，不再反复重试烧调用
                 unqualified_ids |= {r["chapter_id"] for r in cp["results"]
-                                    if not r.get("ok")} - ok_ids
+                                    if not r.get("ok")
+                                    and not r.get("kept_original")} - ok_ids
             qualified = [c for c in chapters
                          if c["_id"] not in unqualified_ids]
             for c in qualified:
@@ -889,8 +1024,11 @@ async def run_detemplate(db: Database, task: dict, *,
                             cp["review_cache"][cache_key] = before_review
                     else:
                         after_review = reviews[0]
-                    decision = choose_better(before_review, after_review,
-                                             before_risk, after_risk)
+                    decision = choose_better(
+                        before_review, after_review, before_risk,
+                        after_risk, diagnosis=result_row["diagnosis"],
+                        before_text=fresh.get("content") or "",
+                        after_text=new_text)
                     effect = {
                         "ai_risk_before": before_risk,
                         "ai_risk_after": after_risk,
@@ -900,6 +1038,16 @@ async def run_detemplate(db: Database, task: dict, *,
                         "decision": "accept" if decision["accept"]
                         else "keep_original",
                         "decision_reasons": decision["reasons"],
+                        "diagnosed_categories":
+                            decision["diagnosed_categories"],
+                        "resolved_categories":
+                            decision["resolved_categories"],
+                        "unresolved_categories":
+                            decision["unresolved_categories"],
+                        "unverifiable_categories":
+                            decision["unverifiable_categories"],
+                        "substantive_improvement":
+                            decision["substantive_improvement"],
                         "before_composite": decision["before_composite"],
                         "after_composite": decision["after_composite"]}
                     result_row.update({
@@ -992,7 +1140,7 @@ async def run_detemplate(db: Database, task: dict, *,
             # 暂停期间已被续跑解开：继续跑剩余章，不退出执行体
         cost_capped = cost_capped or stop_new["cost"]
         # 本轮结束重跑预检对比
-        pre = await publish_precheck(db, project_id)
+        pre = await publish_precheck(db, project_id, signing_mode=signing_mode)
         readiness = pre["signing_readiness"]
         cp["after_rounds"].append(
             {"round": round_no, "score": readiness["score"],
@@ -1008,7 +1156,8 @@ async def run_detemplate(db: Database, task: dict, *,
             # 失败章自动重试一轮并换模型（实证失败跳过7章无人再管）
             ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
             failed_ids = {r["chapter_id"] for r in cp["results"]
-                          if not r.get("ok")} - ok_ids
+                          if not r.get("ok")
+                          and not r.get("kept_original")} - ok_ids
             if failed_ids and not cp.get("retry_done"):
                 cp["retry_done"] = True
                 cp["retry_active"] = True
@@ -1016,7 +1165,7 @@ async def run_detemplate(db: Database, task: dict, *,
                 continue
             break
         cp["round"] = round_no + 1
-    final = await publish_precheck(db, project_id)
+    final = await publish_precheck(db, project_id, signing_mode=signing_mode)
     readiness = final["signing_readiness"]
     ok_rows = [r for r in cp["results"] if r.get("ok")]
     kept_rows = [r for r in cp["results"] if r.get("kept_original")]
@@ -1248,8 +1397,10 @@ async def changed_chapters(db: Database, project_id: str) -> dict:
                 graded["export_recommended"] and not rolled_back),
             "polish_rounds": rounds.get(cid, 1),
             "published": published,
-            "needs_platform_replace": needs and not replaced
-            and not rolled_back,
+            # 已回滚但变差版已替换到平台：需去后台换回原版，不能标无需替换
+            "needs_platform_replace": bool(
+                (needs and not replaced and not rolled_back)
+                or (rolled_back and replaced and published)),
             "replaced": replaced and not rolled_back,
             "replaced_at": c.get("platform_replaced_at"),
             "ai_risk_before": v.get("ai_risk_before"),

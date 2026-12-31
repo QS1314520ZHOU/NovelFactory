@@ -1,8 +1,8 @@
 <template>
   <div>
     <PageHeader
-      title="原创性审查"
-      description="章节内 / 章节间 / 跨项目相似度检查记录与重复段落详情"
+      title="库内重复与相似检查"
+      description="仅比对本系统库内文本（本项目其他章/其他项目），不含外部作品，不能证明外部原创性"
     >
       <template #actions>
         <el-button :loading="loading" @click="load">刷新</el-button>
@@ -35,10 +35,10 @@
         <el-table-column label="是否通过" width="110">
           <template #default="{ row }"><StatusTag :value="row.passed" /></template>
         </el-table-column>
-        <el-table-column label="章节内最高相似" width="150">
+        <el-table-column label="本项目其他章最高相似（库内）" width="150">
           <template #default="{ row }">{{ row.internal_similarity?.max_score ?? '未知' }}</template>
         </el-table-column>
-        <el-table-column label="跨章最高相似" width="150">
+        <el-table-column label="其他项目最高相似（库内）" width="150">
           <template #default="{ row }">{{ row.cross_similarity?.max_score ?? '未知' }}</template>
         </el-table-column>
         <el-table-column label="审查模型" min-width="210">
@@ -62,14 +62,14 @@
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="风险等级"><StatusTag :value="detail.risk_level" /></el-descriptions-item>
             <el-descriptions-item label="是否通过"><StatusTag :value="detail.passed" /></el-descriptions-item>
-            <el-descriptions-item label="章节内最高相似">{{ detail.internal_similarity?.max_score ?? '未知' }}</el-descriptions-item>
-            <el-descriptions-item label="跨章最高相似">{{ detail.cross_similarity?.max_score ?? '未知' }}</el-descriptions-item>
+            <el-descriptions-item label="本项目其他章最高相似（库内）">{{ detail.internal_similarity?.max_score ?? '未知' }}</el-descriptions-item>
+            <el-descriptions-item label="其他项目最高相似（库内）">{{ detail.cross_similarity?.max_score ?? '未知' }}</el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="备注">{{ detail.notes || '暂无数据' }}</el-descriptions-item>
             <el-descriptions-item label="审查模型" :span="2"><ModelBadge :source="detail" show-missing /></el-descriptions-item>
           </el-descriptions>
 
-          <div class="nf-card-title mt-12">章节内最相似章节</div>
+          <div class="nf-card-title mt-12">本项目其他章最相似（库内重复，非外部原创性）</div>
           <el-table :data="detail.internal_similarity?.top || []" size="small" max-height="240" empty-text="暂无数据">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
@@ -82,7 +82,7 @@
             </el-table-column>
           </el-table>
 
-          <div class="nf-card-title mt-12">跨项目最相似章节</div>
+          <div class="nf-card-title mt-12">其他项目最相似（库内重复，非外部原创性）</div>
           <el-table :data="detail.cross_similarity?.top || []" size="small" max-height="240" empty-text="暂无数据">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
