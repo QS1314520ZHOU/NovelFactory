@@ -18,11 +18,10 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading" size="default">
+      <el-table :data="items" v-loading="loading" size="default" empty-text="暂无项目，点击右上角新建项目">
         <el-table-column label="项目名称" min-width="200" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" @click.stop="$router.push(`/projects/${row._id}`)">{{ row.name }}</el-link>
-            <div class="text-muted">{{ row._id }}</div>
           </template>
         </el-table-column>
         <el-table-column label="题材" width="120">
@@ -60,11 +59,10 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无项目，点击右上角新建项目" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
-    <el-dialog v-model="createVisible" title="新建项目" width="640px">
+    <el-dialog v-model="createVisible" title="新建项目" width="min(640px, 94vw)">
       <el-form :model="form" label-width="110px">
         <el-form-item label="项目名称" required>
           <el-input v-model="form.name" maxlength="60" show-word-limit placeholder="唯一名称" />
@@ -108,7 +106,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 
 const router = useRouter()
 const loading = ref(false)

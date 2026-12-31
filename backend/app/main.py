@@ -8,6 +8,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -114,9 +115,9 @@ async def limit_request_body(request: Request, call_next):
                     return {"type": "http.request", "body": body, "more_body": False}
                 request._receive = _receive  # noqa: SLF001
         if too_big:
+            # 与其余错误统一 {"detail": str} 形状（前端拦截器只认 detail）
             return JSONResponse(status_code=413, content={
-                "success": False, "error": {"code": 413,
-                "message": "请求体过大（上限 16MB）"}})
+                "detail": "请求体过大（上限 16MB）"})
     return await call_next(request)
 
 
@@ -124,8 +125,36 @@ async def limit_request_body(request: Request, call_next):
 async def duplicate_key_handler(request: Request, exc: DuplicateKeyError):
     """唯一约束冲突统一 409，不漏成 500。"""
     return JSONResponse(status_code=409, content={
-        "success": False,
-        "error": {"code": 409, "message": "数据已存在（唯一约束冲突），请刷新后重试"}})
+        "detail": "数据已存在（唯一约束冲突），请刷新后重试"})
+
+
+_VALIDATION_CN = {
+    "missing": "缺少必填字段", "string_type": "必须是文本",
+    "int_parsing": "必须是整数", "int_type": "必须是整数",
+    "float_parsing": "必须是数字", "float_type": "必须是数字",
+    "bool_parsing": "必须是布尔值", "bool_type": "必须是布尔值",
+    "list_type": "必须是列表", "dict_type": "必须是对象",
+    "string_too_long": "文本过长", "string_too_short": "文本过短",
+    "greater_than_equal": "数值过小", "less_than_equal": "数值过大",
+    "greater_than": "数值过小", "less_than": "数值过大",
+    "too_long": "内容过多", "too_short": "内容过少",
+    "literal_error": "取值不在允许范围内", "enum": "取值不在允许范围内",
+    "json_invalid": "请求体不是合法 JSON", "value_error": "取值不合法",
+    "finite_number": "必须是有限数字",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(request: Request, exc: RequestValidationError):
+    """422 中文化且不回显 input（防密钥/正文经校验错误原样返回）。"""
+    parts = []
+    for err in exc.errors()[:10]:
+        loc = ".".join(str(x) for x in (err.get("loc") or [])
+                       if x not in ("body", "query", "path"))
+        msg = _VALIDATION_CN.get(str(err.get("type") or ""), "取值不合法")
+        parts.append(f"{loc}：{msg}" if loc else msg)
+    return JSONResponse(status_code=422, content={
+        "detail": "参数校验失败：" + "；".join(parts or ["取值不合法"])})
 
 
 app.add_middleware(
@@ -166,13 +195,33 @@ async def api_guard(request: Request, call_next):
                 supplied = supplied or auth[7:].strip()
             if not hmac.compare_digest(supplied.encode(), token.encode()):
                 return JSONResponse(status_code=401, content={"detail": "缺少或错误的 API 令牌（X-API-Token）"})
-        # GET 导出/下载有写盘副作用，同样要求自定义头，防跨站 <img> 驱动
-        side_effect_get = path.endswith("/export") or path.endswith("/download")
+        # GET 导出/下载/report.md 有写盘或数据外带面，同样要求自定义头，
+        # 防跨站 <img>/<a> 驱动（前端 downloadBlob 带头下载不受影响）
+        side_effect_get = path.endswith(("/export", "/download",
+                                         "/report.md"))
         if request.method not in ("GET", "HEAD", "OPTIONS") or side_effect_get:
             if not request.headers.get("x-novelfactory-client"):
                 return JSONResponse(status_code=403, content={
                     "detail": "写请求必须带 X-NovelFactory-Client 请求头（防跨站驱动本地 API）"})
     return await call_next(request)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """安全响应头（最外层，含错误响应）：防嗅探/点击劫持/来源泄漏；
+    /api 禁缓存（数据含正文与配置）。不限制局域网访问（用户已取消）。"""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 @app.exception_handler(Exception)

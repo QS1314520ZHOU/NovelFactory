@@ -125,6 +125,67 @@ def _package_lock(project_id: str) -> asyncio.Lock:
     return _package_locks.setdefault(project_id, asyncio.Lock())
 
 
+class _CrossProcessPackageLock:
+    """跨进程发布包锁（system_settings 锁文档+过期+心跳）：多进程同时
+    生成同项目发布包时串行化，防目录互踩。等待上限 180 秒。"""
+
+    def __init__(self, db: Database, project_id: str):
+        self.db, self.project_id = db, project_id
+        self.owner = new_id("pkglock_")
+        self._hb: asyncio.Task | None = None
+
+    async def __aenter__(self):
+        from datetime import timedelta as _td
+        lock_id = f"__package_lock__:{self.project_id}"
+        self._lock_id = lock_id
+        waited = 0.0
+        while True:
+            doc = {"_id": lock_id, "owner": self.owner,
+                   "expires_at": now() + _td(seconds=120), "updated_at": now()}
+            try:
+                await self.db.db["system_settings"].insert_one(doc)
+                break
+            except DuplicateKeyError:
+                res = await self.db.db["system_settings"].find_one_and_update(
+                    {"_id": lock_id, "expires_at": {"$lt": now()}},
+                    {"$set": {"owner": self.owner,
+                              "expires_at": now() + _td(seconds=120),
+                              "updated_at": now()}})
+                if res:
+                    break
+            if waited >= 180:
+                raise ValueError("发布包正在其他进程生成，请稍后再试")
+            await asyncio.sleep(0.5)
+            waited += 0.5
+
+        async def _hb():
+            while True:
+                await asyncio.sleep(40)
+                try:
+                    await self.db.db["system_settings"].update_one(
+                        {"_id": lock_id, "owner": self.owner},
+                        {"$set": {"expires_at": now() + _td(seconds=120),
+                                  "updated_at": now()}})
+                except Exception:
+                    pass
+        self._hb = asyncio.create_task(_hb())
+        return self
+
+    async def __aexit__(self, *exc):
+        if self._hb:
+            self._hb.cancel()
+            try:
+                await self._hb
+            except (asyncio.CancelledError, Exception):
+                pass
+        try:
+            await self.db.db["system_settings"].delete_one(
+                {"_id": self._lock_id, "owner": self.owner})
+        except Exception:
+            pass
+        return False
+
+
 async def _recheck_chapter(db: Database, c: dict) -> list[str]:
     """发布复检：三路审查（质量/原创/合规）针对当前版本通过 + 无未解决错别字。
 
@@ -378,7 +439,8 @@ async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[s
     同项目并发锁串行化生成，防并发 rmtree/写包互踩。
     """
     async with _package_lock(project_id):
-        return await _prepare_publish_job_inner(db, project_id, chapter_ids, task_id)
+        async with _CrossProcessPackageLock(db, project_id):
+            return await _prepare_publish_job_inner(db, project_id, chapter_ids, task_id)
 
 
 async def _prepare_publish_job_inner(db: Database, project_id: str,
@@ -387,6 +449,12 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
         raise ValueError("项目不存在")
+    # 锁内清理上次写包失败/崩溃留下的临时目录（正式包不动）
+    _proj_pkg = config.PACKAGE_DIR / project_id
+    if _proj_pkg.is_dir() and not _proj_pkg.is_symlink():
+        for _stale in list(_proj_pkg.glob(".tmp-*")) + list(_proj_pkg.glob(".old-*")):
+            if _stale.is_dir() and not _stale.is_symlink():
+                shutil.rmtree(_stale, ignore_errors=True)
     if chapter_ids:
         chapters = [c async for c in db.col("chapters").find(
             {"project_id": project_id, "_id": {"$in": chapter_ids}}).sort("chapter_number", 1)]
@@ -523,20 +591,20 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
 
     job_id = existing["_id"] if existing else new_id("pubjob_")
     pkg_dir = config.PACKAGE_DIR / project_id / job_id
+    # 唯一临时目录写入，全部成功+落包复检后原子切换；写失败旧包保留
+    work_dir = config.PACKAGE_DIR / project_id / f".tmp-{job_id}-{new_id()[:8]}"
     # symlink 校验：包目录任一层为符号链接则拒绝（防写穿到包外）
     for _part in (config.PACKAGE_DIR / project_id, pkg_dir):
         if _part.is_symlink():
             raise ValueError("发布包路径包含符号链接，拒绝生成")
-    if pkg_dir.exists():
-        shutil.rmtree(pkg_dir)
-    (pkg_dir / "chapters").mkdir(parents=True, exist_ok=True)
+    (work_dir / "chapters").mkdir(parents=True, exist_ok=True)
     manifest_chapters = []
     for c in chapters:
         fname = f"chapter_{int(c['chapter_number']):04d}_{re.sub(r'[\\\\/:*?\"<>|\\s]+', '_', c.get('title') or 'untitled')[:30]}.txt"
         # 发布包 txt 用规范化段落（段间空行），粘贴到番茄后台不丢段落
-        write_text_lf(pkg_dir / "chapters" / fname,
+        write_text_lf(work_dir / "chapters" / fname,
                       format_publish_text(c.get("title", ""), c.get("content", ""), c["chapter_number"]))
-        write_text_lf(pkg_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
+        write_text_lf(work_dir / "chapters" / f"chapter_{int(c['chapter_number']):04d}.md",
                       f"# {chapter_heading(c['chapter_number'], c.get('title', ''))}\n\n{normalize_paragraphs(c.get('content', ''))}\n")
         vf = chapter_volume_fields(project_volumes(project), c["chapter_number"])
         manifest_chapters.append({"chapter_id": c["_id"], "chapter_number": c["chapter_number"],
@@ -562,7 +630,7 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
                     "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
                     "note": NO_AUTO_PUBLISH_NOTE, "chapters": manifest_chapters,
                     "checks": checks_result, "generated_at": iso(now())}
-    (pkg_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    (work_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     info_md = [f"# 《{book_title}》发布包", "", f"- 题材：{project.get('genre', '')}", f"- 标签：{'、'.join(meta.get('tags', []))}",
                f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
                f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表（按卷分组）", ""]
@@ -582,17 +650,59 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
                                f"{_ch['auto_selected'].get('total')} 分）；风险留痕："
                                f"{'；'.join(_ch.get('publish_risk_flags') or ['无'])}")
         info_md.append("")
-    (pkg_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
+    (work_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
                 "meta_attribution": meta_attribution,
                 "book_title": book_title, "created_at": iso(now()), "volumes": volumes_summary,
                 "chapters": manifest_chapters,
                 "checks": checks_result, "mode": "manual_export"}
-    (pkg_dir / "manifest.json").write_text(safe_json_dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (work_dir / "manifest.json").write_text(safe_json_dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 落包复检：写包期间章节可能被改/审查被推翻，切换前按最新数据复检；
+    # 不通过则丢弃新包、保留旧包，绝不把过期内容切成正式包。
+    try:
+        fresh_chapters = [c async for c in db.col("chapters").find(
+            {"_id": {"$in": [c["_id"] for c in chapters]}}).sort("chapter_number", 1)]
+        _re_errors: list[str] = []
+        if _package_fingerprint(fresh_chapters, project_volumes(project)) != fingerprint:
+            _re_errors.append("写包期间章节内容已变化，请重新生成发布包")
+        for c in fresh_chapters:
+            _re_errors += await _recheck_chapter(db, c)
+        if _re_errors:
+            raise ValueError("发布包落包复检未通过：" + "；".join(_re_errors))
+        if not (work_dir / "manifest.json").is_file():
+            raise ValueError("发布包写入不完整（缺 manifest），已保留旧包")
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    # 原子切换：旧包先改名暂存，新包改名到位后删旧；切换失败尝试恢复旧包
+    trash_dir = config.PACKAGE_DIR / project_id / f".old-{job_id}-{new_id()[:8]}"
+    had_old = pkg_dir.exists()
+    try:
+        if had_old:
+            pkg_dir.replace(trash_dir)
+        work_dir.replace(pkg_dir)
+    except BaseException:
+        if had_old and trash_dir.exists() and not pkg_dir.exists():
+            try:
+                trash_dir.replace(pkg_dir)
+            except OSError:
+                pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    if had_old:
+        shutil.rmtree(trash_dir, ignore_errors=True)
+    # 旧 zip 与新包不一致，删除待重新打包
+    _zip = pkg_dir.with_suffix(".zip")
+    if _zip.exists() and not _zip.is_symlink():
+        _zip.unlink()
 
     job_doc = {
         "_id": job_id, "project_id": project_id, "chapter_ids": [c["_id"] for c in chapters],
-        "job_type": "publish_package", "status": "PUBLISH_PENDING", "mode": "manual_export",
+        "job_type": "publish_package",
+        "status": "PUBLISHED" if existing and existing.get("status") == "PUBLISHED"
+                  else "PUBLISH_PENDING",
+        "mode": "manual_export",
         "package_path": str(pkg_dir), "package_fingerprint": fingerprint,
         "checks": checks_result, "meta": publish_meta,
         "idempotency_key": key, "task_id": task_id, "note": NO_AUTO_PUBLISH_NOTE,

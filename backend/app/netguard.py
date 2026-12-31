@@ -63,6 +63,32 @@ def _is_translated_ip(ip) -> bool:
         or ip in ipaddress.ip_network("::ffff:0:0/96"))
 
 
+def validate_http_url(url: str, *, allow_empty: bool = True) -> str:
+    """来源/发布 URL 入库校验（只验形状不解析 DNS）：http/https+主机名，
+    无内嵌凭据/fragment/控制字符。违规抛 ValueError，返回 strip 后 URL。"""
+    text = str(url or "").strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise ValueError("URL 不能为空")
+    if len(text) > 2000:
+        raise ValueError("URL 过长")
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("URL 必须以 http:// 或 https:// 开头")
+    _check_url_shape(parsed, text)
+    if not parsed.hostname:
+        raise ValueError("URL 缺少主机名")
+    return text
+
+
+def is_valid_http_url(url: str) -> bool:
+    try:
+        return bool(validate_http_url(url, allow_empty=False))
+    except ValueError:
+        return False
+
+
 def sanitize_url_for_log(url: str) -> str:
     """日志/落库用：只保留 scheme+host+path，去掉凭据与 query。"""
     try:

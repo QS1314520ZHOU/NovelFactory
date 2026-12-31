@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from .. import config
 from ..attribution import model_summary
 from ..context import build_chapter_context
-from ..db import Database
+from ..db import Database, DuplicateKeyError
 from ..deps import get_db, ok
 from ..production import ARCHIVED_STATUSES, enqueue_task
 from ..score_guard import score_guard_overview
@@ -119,7 +119,10 @@ async def create_project(payload: ProjectCreate, db: Database = Depends(get_db))
            "volumes": default_volumes(), "volumes_manual": False,
            "auto_continue_count": 0, "auto_continue_stop_reason": None,
            "created_at": now(), "updated_at": now()}
-    await db.col("projects").insert_one(doc)
+    try:
+        await db.col("projects").insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail="已存在同名小说项目")
     await db.log("project", f"创建小说项目《{payload.name}》", project_id=doc["_id"])
     return ok(enrich_project(serialize(doc)), "项目已创建")
 
@@ -199,20 +202,18 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
             updates["auto_continue_pending"] = {
                 "chapter_number": int(latest_ch["chapter_number"]),
                 "parent_task_id": None, "marked_at": now()}
-        # 历史暂停/残留锁的 PENDING 待写任务会挡住自动续写：开启时一并恢复。
+        # 只清残留旧锁；用户暂停/取消是明确意图，开启自动续写绝不擅自恢复
         paused_res = await db.col("agent_tasks").update_many(
             {"project_id": project_id, "task_type": "write_chapter",
              "status": "PENDING",
-             "$or": [{"paused": True}, {"cancel_requested": True},
-                      {"locked_by": {"$ne": None}},
+             "$or": [{"locked_by": {"$ne": None}},
                       {"execution_token": {"$ne": None}},
                       {"lease_expires_at": {"$ne": None}}]},
-            {"$set": {"paused": False, "cancel_requested": False,
-                      "locked_by": None, "execution_token": None,
+            {"$set": {"locked_by": None, "execution_token": None,
                       "lease_expires_at": None, "updated_at": now()}})
         if paused_res.modified_count:
             await db.log("auto_continue",
-                         f"开启自动续写：已恢复 {paused_res.modified_count} 个被暂停/残留锁阻塞的待写任务",
+                         f"开启自动续写：已清 {paused_res.modified_count} 个待写任务的残留锁（用户暂停/取消未动）",
                          project_id=project_id)
     elif updates.get("auto_continue") is False and p.get("auto_continue"):
         updates["auto_continue_stop_reason"] = "已手动关闭自动续写"
@@ -221,7 +222,12 @@ async def update_project(project_id: str, payload: ProjectUpdate, db: Database =
             raise HTTPException(status_code=409, detail="已存在同名小说项目")
     if updates:
         updates["updated_at"] = now()
-        res = await db.col("projects").update_one({"_id": project_id}, {"$set": updates})
+        try:
+            res = await db.col("projects").update_one(
+                {"_id": project_id, "status": {"$ne": "deleting"}},
+                {"$set": updates})
+        except DuplicateKeyError:
+            raise HTTPException(status_code=409, detail="已存在同名小说项目")
         if res.matched_count == 0:
             raise HTTPException(status_code=404, detail="记录不存在")
     return ok(enrich_project(serialize(await db.col("projects").find_one({"_id": project_id}))), "项目已更新")
@@ -232,24 +238,54 @@ async def delete_project(project_id: str, db: Database = Depends(get_db)):
     p = await db.col("projects").find_one({"_id": project_id})
     if not p:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 先原子标记 deleting 关门：此后入队/更新被拒，再做存在性检查，
+    # 防检查与级联之间新任务/新章节溜进来被误删或留孤儿。
+    claim = new_id("del_")
+    marked = await db.col("projects").find_one_and_update(
+        {"_id": project_id, "status": {"$ne": "deleting"}},
+        {"$set": {"status": "deleting", "delete_claim": claim,
+                  "updated_at": now()}})
+    if marked is None:
+        raise HTTPException(status_code=409, detail="项目正在删除")
+    async def _abort(detail: str):
+        await db.col("projects").update_one(
+            {"_id": project_id, "delete_claim": claim},
+            {"$set": {"status": p.get("status") or "draft",
+                      "updated_at": now()},
+             "$unset": {"delete_claim": ""}})
+        raise HTTPException(status_code=409, detail=detail)
     if await db.col("chapters").count_documents({"project_id": project_id}) > 0:
-        raise HTTPException(status_code=409, detail="项目已有章节，禁止删除；请将状态改为“已归档”")
-    if await db.col("agent_tasks").count_documents({"project_id": project_id, "status": {"$in": ACTIVE_TASK_STATES}}) > 0:
-        raise HTTPException(status_code=409, detail="项目存在进行中的任务，不能删除")
+        await _abort("项目已有章节，禁止删除；请将状态改为“已归档”")
+    if await db.col("agent_tasks").count_documents(
+            {"project_id": project_id,
+             "status": {"$in": ACTIVE_TASK_STATES}}) > 0:
+        await _abort("项目存在进行中的任务，不能删除")
     # 级联删除项目全部关联数据，不留孤儿（有章节/活跃任务已在上面拒绝）
     cascade = ["story_bibles", "characters", "character_relations", "plot_arcs",
-               "chapter_plans", "chapter_versions", "story_memories",
+               "chapter_plans", "chapters", "chapter_versions", "story_memories",
                "foreshadows", "story_events", "agent_tasks", "agent_runs",
                "reviews", "originality_checks", "compliance_checks",
                "publishing_jobs", "publishing_records", "performance_metrics",
                "topic_candidates", "chapter_splits", "task_logs",
-               "score_guard_events"]
+               "score_guard_events", "ops_reports"]
     removed: dict[str, int] = {}
     for col in cascade:
         res = await db.col(col).delete_many({"project_id": project_id})
         if res.deleted_count:
             removed[col] = res.deleted_count
-    await db.col("projects").delete_one({"_id": project_id})
+    # 以 work_id 关联的真实数据快照一并清理
+    res = await db.col("performance_snapshots").delete_many(
+        {"work_id": project_id})
+    if res.deleted_count:
+        removed["performance_snapshots"] = res.deleted_count
+    # 文件级联：发布包与归档目录（符号链接不跟随删除）
+    import shutil as _shutil
+    for _base in (config.PACKAGE_DIR, config.ARCHIVE_DIR, config.EXPORT_DIR):
+        _dir = _base / project_id
+        if _dir.is_dir() and not _dir.is_symlink():
+            _shutil.rmtree(_dir, ignore_errors=True)
+    await db.col("projects").delete_one(
+        {"_id": project_id, "delete_claim": claim})
     await db.log("project", f"删除项目《{p.get('name')}》并级联清理关联数据",
                  level="WARNING", project_id=project_id, removed=removed)
     return ok({"removed": removed}, "项目已删除")

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from .. import toutiao as tt
 from ..db import Database
 from ..deps import get_db, ok
+from ..netguard import validate_http_url
 from ..utils import now, serialize
 
 router = APIRouter(prefix="/toutiao", tags=["toutiao"])
@@ -20,7 +21,7 @@ class SourceUpdate(BaseModel):
 
 
 class FocusIn(BaseModel):
-    domains: list[str] = []
+    domains: list[str] = Field(default_factory=list, max_length=8)
 
 
 class TopicsIn(BaseModel):
@@ -42,7 +43,9 @@ async def toutiao_overview(db: Database = Depends(get_db)):
 
 @router.post("/collect")
 async def toutiao_collect(db: Database = Depends(get_db)):
-    return ok(await tt.collect(db), "头条热点采集完成")
+    res = await tt.collect(db)
+    return ok(res, "头条热点采集正在运行，请稍后刷新"
+              if res.get("already_running") else "头条热点采集完成")
 
 
 @router.put("/sources/{source_id}")
@@ -51,6 +54,15 @@ async def update_source(source_id: str, payload: SourceUpdate,
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="没有要更新的内容")
+    if "url" in updates:
+        try:
+            updates["url"] = validate_http_url(updates["url"],
+                                               allow_empty=False)
+        except ValueError as e:
+            raise HTTPException(status_code=400,
+                                detail=f"来源 URL 不合法：{e}")
+    if "domain" in updates and updates["domain"] not in tt.DOMAINS:
+        raise HTTPException(status_code=400, detail="领域不合法")
     updates["updated_at"] = now()
     res = await db.col("toutiao_sources").update_one(
         {"_id": source_id}, {"$set": updates})

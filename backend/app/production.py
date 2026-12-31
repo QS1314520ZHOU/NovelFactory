@@ -11,7 +11,7 @@ from . import checks, config
 from .agents import (compliance_review_agent, memory_agent, originality_review_agent,
                      plot_agent, quality_review_agent, reviser_agent, scene_plan_agent, writer_agent)
 from .context import build_chapter_context
-from .db import Database, DuplicateKeyError
+from .db import Database, DuplicateKeyError, maintenance_write_blocked
 from .llm import LLMError
 from .score_guard import evaluate_score_guard, prepare_score_guard_for_chapter
 from .checks import normalize_risk
@@ -101,6 +101,13 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
                        max_rework: int | None = None) -> tuple[dict, bool]:
     """创建任务；相同 project_id + idempotency_key 已存在时直接返回旧任务（幂等）。返回 (task, created)。"""
     payload = validate_task_payload(task_type, payload)
+    if await maintenance_write_blocked(db):
+        raise ValueError("系统恢复维护中，暂不接受新任务，请稍后再试")
+    if project_id and task_type != "write_short_story":
+        _proj = await db.col("projects").find_one(
+            {"_id": project_id}, {"status": 1})
+        if _proj and _proj.get("status") == "deleting":
+            raise ValueError("项目正在删除，暂不接受新任务")
     if idempotency_key:
         existing = await db.col("agent_tasks").find_one({"project_id": project_id, "idempotency_key": idempotency_key})
         if existing:
@@ -144,16 +151,36 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
     try:
         await db.col("agent_tasks").insert_one(doc)
     except DuplicateKeyError:
-        if not idempotency_key:
-            raise
-        existing = await db.col("agent_tasks").find_one({"project_id": project_id, "idempotency_key": idempotency_key})
+        # 并发冲突回查：幂等键或活跃唯一索引（同章/同策划/同短故事）
+        # 命中时复用胜者任务，绝不把重复入队报成失败或再建一个。
+        existing = None
+        if idempotency_key:
+            existing = await db.col("agent_tasks").find_one(
+                {"project_id": project_id, "idempotency_key": idempotency_key})
+        if not existing and task_type == "write_chapter" and project_id:
+            existing = await db.col("agent_tasks").find_one({
+                "project_id": project_id, "task_type": "write_chapter",
+                "payload.chapter_number": payload["chapter_number"],
+                "status": {"$in": ACTIVE_TASK_STATUSES}})
+        if not existing and task_type == "plan_novel" and project_id:
+            existing = await db.col("agent_tasks").find_one({
+                "project_id": project_id, "task_type": "plan_novel",
+                "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
+        if not existing and task_type == "write_short_story":
+            existing = await db.col("agent_tasks").find_one({
+                "task_type": "write_short_story",
+                "payload.story_id": payload["story_id"],
+                "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
         if existing:
             existing["_deduplicated"] = True
             return existing, False
         raise
-    await db.col("task_logs").insert_one({
-        "_id": new_id("tlog_"), "task_id": doc["_id"], "project_id": project_id, "from_status": None,
-        "to_status": "PENDING", "reason": f"创建任务：{task_type_cn(task_type)}", "created_at": now()})
+    try:
+        await db.col("task_logs").insert_one({
+            "_id": new_id("tlog_"), "task_id": doc["_id"], "project_id": project_id, "from_status": None,
+            "to_status": "PENDING", "reason": f"创建任务：{task_type_cn(task_type)}", "created_at": now()})
+    except Exception:
+        logger.exception("write enqueue task_log failed (task created)")
     await db.log("task", f"创建任务：{task_type_cn(task_type)}", project_id=project_id, task_id=doc["_id"], status="PENDING")
     return doc, True
 
@@ -293,22 +320,22 @@ async def _maybe_auto_continue_inner(db: Database, project_id: str,
         "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING",
                            "APPROVED", "ARCHIVED"]}})
     if active:
-        # 已有待写任务若被暂停/带取消标记/残留旧锁，worker 永远不会领取，
-        # 自动续写会静默卡死。开启续写或续排到该章时自动恢复它。
+        # 用户暂停/取消是明确意图：自动续写绝不清 paused/cancel_requested
+        # 把它偷偷恢复；只清残留旧锁（无暂停/取消时）。
+        if active.get("paused") or active.get("cancel_requested"):
+            await db.log("auto_continue",
+                         f"下一章任务被用户暂停/取消，自动续写不擅自恢复（第{next_number}章）",
+                         level="WARNING", project_id=project_id,
+                         task_id=active["_id"])
+            return active
         if active.get("status") == "PENDING" and (
-                active.get("paused") or active.get("cancel_requested")
-                or active.get("locked_by") or active.get("execution_token")
+                active.get("locked_by") or active.get("execution_token")
                 or active.get("lease_expires_at")):
             await db.col("agent_tasks").update_one(
-                {"_id": active["_id"], "status": "PENDING"},
-                {"$set": {"paused": False, "cancel_requested": False,
-                          "locked_by": None, "execution_token": None,
+                {"_id": active["_id"], "status": "PENDING",
+                 "paused": {"$ne": True}, "cancel_requested": {"$ne": True}},
+                {"$set": {"locked_by": None, "execution_token": None,
                           "lease_expires_at": None, "updated_at": now()}})
-            await db.col("task_logs").insert_one({
-                "_id": new_id("tlog_"), "task_id": active["_id"],
-                "project_id": project_id, "from_status": "PENDING",
-                "to_status": "PENDING",
-                "reason": "自动续写恢复被暂停/阻塞的待写任务", "created_at": now()})
             active = await db.col("agent_tasks").find_one({"_id": active["_id"]})
         return active
     # 原子预留一个名额（防并发触发超上限）；预留带章号标记，崩溃后重试
@@ -634,26 +661,34 @@ def select_best_candidate(candidates: list[dict],
     if not candidates:
         return None
 
+    def _num(v, default=0.0):
+        # NaN/Inf/脏类型一律按最低分处理，绝不让 NaN 排序把烂稿选成最优
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return default
+        f = float(v)
+        return f if math.isfinite(f) else default
+
     def _sel(c):
         v = c.get("selection_score")
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and math.isfinite(float(v)):
             return float(v)
-        total = float(c.get("total") or 0)
+        total = _num(c.get("total"))
         if guard_aware:
             scores = c.get("scores") or {}
             def _dim(k):
                 x = scores.get(k)
-                return float(x) if isinstance(x, (int, float)) \
+                return _num(x, total) if isinstance(x, (int, float)) \
                     and not isinstance(x, bool) else total
             return total + 0.3 * _dim("readability") + 0.2 * _dim("plot_advance")
         return total
 
     return sorted(candidates, key=lambda c: (
-        int(c.get("critical_count") or 0),
-        int(c.get("continuity_major_count") or 0),
+        int(_num(c.get("critical_count"), 999)),
+        int(_num(c.get("continuity_major_count"), 999)),
         -_sel(c),
-        -float(c.get("total") or 0),
-        -int(c.get("version_number") or 0)))[0]
+        -_num(c.get("total")),
+        -int(_num(c.get("version_number")))))[0]
 
 
 def downgrade_passed_majors(issues: list[dict], det_issues: list[dict]) -> list[dict]:
@@ -912,7 +947,8 @@ async def maybe_split_chapter(db: Database, project: dict, chapter_id: str,
                "created_at": (record or {}).get("created_at") or now(), "updated_at": now()}
         await db.col("chapter_splits").update_one(
             {"_id": split_id}, {"$set": doc}, upsert=True)
-        await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
+        await db.col("chapters").update_one(
+            {"_id": chapter_id, "status": {"$nin": ARCHIVED_STATUSES}}, {"$set": {
             "auto_split": {"status": "blocked", "reason": reason,
                            "source_word_count": wc, "at": now()},
             "updated_at": now()}})
@@ -1219,7 +1255,12 @@ async def produce_chapter(db: Database, task: dict) -> dict:
             raise LeaseLost("任务租约已转移，旧执行体中止")
         task = await _refresh_task(db, task_id)
         if to_status in ("PUBLISH_PENDING", "PUBLISHED", "FAILED", "QUARANTINED"):
-            await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {"finished_at": now()}})
+            _fq: dict = {"_id": task_id}
+            if owner:
+                _fq["locked_by"] = owner
+            if token:
+                _fq["execution_token"] = token
+            await db.col("agent_tasks").update_one(_fq, {"$set": {"finished_at": now()}})
 
     # 幂等：已归档/待发布/已发布的章节不重复生产
     existing = await db.col("chapters").find_one({"project_id": project_id, "chapter_number": chapter_number})
@@ -1237,7 +1278,12 @@ async def produce_chapter(db: Database, task: dict) -> dict:
         final_status = existing.get("status")
         checkpoint["stage"] = "done"
         await save()
-        await db.col("agent_tasks").update_one({"_id": task_id}, {"$set": {
+        _rq: dict = {"_id": task_id}
+        if owner:
+            _rq["locked_by"] = owner
+        if token:
+            _rq["execution_token"] = token
+        await db.col("agent_tasks").update_one(_rq, {"$set": {
             "result": {"chapter_id": existing["_id"], "chapter_number": chapter_number, "already_produced": True}}})
         await transition(final_status, "章节已存在，幂等跳过重复生产")
         await finish_auto_continue()
@@ -1257,6 +1303,56 @@ async def produce_chapter(db: Database, task: dict) -> dict:
 
     # 新章节用确定性 ID：草稿版本已落库但章节文档未建时崩溃，重跑仍是同一 chapter_id
     chapter_id = existing["_id"] if existing else _det_id("chap_", project_id, chapter_number)
+
+    # checkpoint 残缺自愈：阶段需要正文但 current_content 缺失/脏类型时，
+    # 从最新版本/章节正文恢复；无可恢复正文则回退到 draft 重新生成，
+    # 绝不因残缺 checkpoint 崩溃或把空稿送审。
+    for _k in ("round", "rework_count", "current_version_number"):
+        _v = checkpoint.get(_k)
+        if _v is not None and (isinstance(_v, bool)
+                               or not isinstance(_v, (int, float))
+                               or not math.isfinite(float(_v))):
+            checkpoint[_k] = 0
+    if checkpoint.get("stage") in ("review", "revising", "memory",
+                                   "archive", "publish_prep") \
+            and not (isinstance(checkpoint.get("current_content"), str)
+                     and checkpoint["current_content"].strip()):
+        _ver = None
+        if checkpoint.get("current_version_id"):
+            _ver = await db.col("chapter_versions").find_one(
+                {"_id": checkpoint["current_version_id"]})
+        if not _ver:
+            _ver = await db.col("chapter_versions").find_one(
+                {"chapter_id": chapter_id}, sort=[("version_number", -1)])
+        if _ver and (_ver.get("content") or "").strip():
+            checkpoint["current_content"] = _ver["content"]
+            checkpoint["current_title"] = _ver.get("title") or checkpoint.get("current_title") or ""
+            checkpoint["current_version_id"] = _ver["_id"]
+            checkpoint["current_version_number"] = int(_ver.get("version_number") or 1)
+            if checkpoint.get("stage") in ("memory", "archive", "publish_prep") \
+                    and not checkpoint.get("memory"):
+                checkpoint["stage"] = "review"
+            await save()
+        elif existing and (existing.get("content") or "").strip():
+            checkpoint["current_content"] = existing["content"]
+            checkpoint["current_title"] = existing.get("title") or ""
+            checkpoint["current_version_number"] = int(
+                existing.get("version_count") or 1)
+            checkpoint["stage"] = "review"
+            await save()
+        else:
+            checkpoint.update({"stage": "draft", "round": 0, "rework_count": 0})
+            checkpoint.pop("current_content", None)
+            await save()
+    if checkpoint.get("stage") not in (
+            None, "start", "context", "scene_plan", "draft", "review",
+            "revising", "memory", "archive", "publish_prep", "done",
+            "quarantined", "failed"):
+        # 未知阶段：有正文续审，无正文从上下文重走，不丢返工成果
+        checkpoint["stage"] = "review" if (
+            isinstance(checkpoint.get("current_content"), str)
+            and checkpoint["current_content"].strip()) else "context"
+        await save()
 
     # 终态/失败断点显式处理，不落入未知阶段重置丢弃返工成果
     _stage0 = checkpoint.get("stage")
@@ -1491,10 +1587,17 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     _hist = checkpoint.setdefault("version_history", [])
                     if ver["_id"] not in _hist:
                         _hist.append(ver["_id"])
-                    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": {
-                        "title": draft["title"], "content": draft["content"],
-                        "word_count": count_cjk_words(draft["content"]), "current_version_id": ver["_id"],
-                        "version_count": ver_no, "status": "RUNNING", "updated_at": now()}})
+                    _wr = await db.col("chapters").update_one(
+                        {"_id": chapter_id,
+                         "status": {"$nin": ARCHIVED_STATUSES + ["QUARANTINED"]}},
+                        {"$set": {
+                            "title": draft["title"], "content": draft["content"],
+                            "word_count": count_cjk_words(draft["content"]),
+                            "current_version_id": ver["_id"],
+                            "version_count": ver_no, "status": "RUNNING",
+                            "updated_at": now()}})
+                    if _wr.matched_count == 0:
+                        raise LeaseLost("章节已被其他执行体定稿，旧执行体中止写回")
                     await save()
                     if _is_polish:
                         await db.transition_task(await _refresh_task(db, task_id), "RUNNING",
@@ -1782,7 +1885,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     chapter_review_set["originality_check_id"] = orig_doc["_id"]
                 if comp_doc:
                     chapter_review_set["compliance_check_id"] = comp_doc["_id"]
-                await db.col("chapters").update_one({"_id": chapter_id}, {"$set": chapter_review_set})
+                await db.col("chapters").update_one(
+                    {"_id": chapter_id, "status": {"$nin": ARCHIVED_STATUSES}},
+                    {"$set": chapter_review_set})
 
                 if leg_errors:
                     # 确定性结果不丢：失败路也落库（标注 deterministic_only，重跑会重调该路）
@@ -1912,11 +2017,14 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "base_total": best.get("total"),
                         "chosen_version": ver_no, "chosen_total": best.get("total"),
                         "reason": "润色稿未通过或分数未提高，保留原稿"}
-                    await db.col("chapters").update_one(
-                        {"_id": chapter_id},
+                    _pr = await db.col("chapters").update_one(
+                        {"_id": chapter_id,
+                         "status": {"$nin": ARCHIVED_STATUSES}},
                         {"$set": {"title": title, "content": text,
                                   "current_version_id": checkpoint.get("current_version_id"),
                                   "version_count": ver_no, "updated_at": now()}})
+                    if _pr.matched_count == 0:
+                        raise LeaseLost("章节已被其他执行体定稿，旧执行体中止写回")
                     await db.log(
                         "polish",
                         f"第{chapter_number}章低分达标润色未超过原稿，"
@@ -1982,13 +2090,16 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                             {"$set": {"auto_selected_pass": True,
                                       "auto_select_reason": "返工上限自动选优通过",
                                       "auto_select_risk_flags": _risk}})
-                    await db.col("chapters").update_one(
-                        {"_id": chapter_id},
+                    _as = await db.col("chapters").update_one(
+                        {"_id": chapter_id,
+                         "status": {"$nin": ARCHIVED_STATUSES}},
                         {"$set": {"auto_selected": auto_selected,
                                   "publish_risk_flags": _risk,
                                   "title": title, "content": text,
                                   "current_version_id": checkpoint.get("current_version_id"),
                                   "version_count": ver_no, "updated_at": now()}})
+                    if _as.matched_count == 0:
+                        raise LeaseLost("章节已被其他执行体定稿，旧执行体中止写回")
                     await db.log("auto_select",
                                  f"第{chapter_number}章返工 {rework_done} 轮未通过，"
                                  f"自动选优 v{ver_no}（{best.get('total')} 分）归档待发布"
@@ -2388,8 +2499,9 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     {"_id": checkpoint["current_version_id"],
                      "source": {"$ne": "typo_correction"}},
                     {"$set": {"source": "final"}})
-                await db.col("chapters").update_one(
-                    {"_id": chapter_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
+                _arch = await db.col("chapters").update_one(
+                    {"_id": chapter_id,
+                     "status": {"$nin": ["PUBLISHED", "PUBLISH_PENDING"]}}, {"$set": {
                     "title": title, "content": text, "summary": mem.get("summary", ""),
                     "word_count": count_cjk_words(text), "status": "ARCHIVED",
                     "current_version_id": checkpoint["current_version_id"], "version_count": ver_no,
@@ -2409,6 +2521,11 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     "stats": {"total_score": checkpoint.get("last_total"), "scores": checkpoint.get("last_scores"),
                               "rework_count": checkpoint.get("rework_count", 0), "rounds": checkpoint.get("round", 0)},
                     "updated_at": now()}})
+                if _arch.matched_count == 0:
+                    _cur = await db.col("chapters").find_one(
+                        {"_id": chapter_id}, {"status": 1, "current_version_id": 1})
+                    if not _cur or _cur.get("current_version_id") != checkpoint.get("current_version_id"):
+                        raise LeaseLost("章节已被其他执行体定稿，旧执行体中止归档写回")
                 checkpoint["stage"] = "publish_prep"
                 await save()
                 await transition("ARCHIVED", f"定稿归档（v{ver_no}），记忆已更新（v{mem_version}）")
@@ -2419,7 +2536,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                 from .publishing import add_chapter_to_publish_queue
                 await add_chapter_to_publish_queue(db, project, chapter_id, task_id=task_id)
                 await db.col("chapters").update_one(
-                    {"_id": chapter_id, "status": {"$ne": "PUBLISHED"}}, {"$set": {
+                    {"_id": chapter_id, "status": "ARCHIVED"}, {"$set": {
                     "status": "PUBLISH_PENDING", "publish_status": "PUBLISH_PENDING", "updated_at": now()}})
                 checkpoint["stage"] = "done"
                 result = {"chapter_id": chapter_id, "chapter_number": chapter_number,

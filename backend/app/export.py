@@ -3,13 +3,72 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import zipfile
 from pathlib import Path
 
 from . import config
 from .db import Database
-from .utils import iso, new_id, normalize_paragraphs, now, safe_json_dumps, serialize, write_text_lf
+from .utils import (iso, new_id, normalize_paragraphs, now, relativize_path,
+                    safe_json_dumps, serialize, write_text_lf)
 from .volumes import chapter_volume_fields, enrich_project, project_volumes, volume_display_name
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def prune_exports(keep_dir: Path | None = None) -> int:
+    """导出配额清理：保留最近 NF_EXPORT_KEEP 份（默认30）且总字节
+    不超 NF_EXPORT_MAX_BYTES（默认2GB），超额删最旧（目录+zip 成对）。
+    只删带 manifest.json 的导出目录、跳过符号链接、永不删本次导出。"""
+    try:
+        keep = max(1, int(os.environ.get("NF_EXPORT_KEEP", "30")))
+    except ValueError:
+        keep = 30
+    try:
+        max_bytes = max(1, int(os.environ.get(
+            "NF_EXPORT_MAX_BYTES", str(2 * 1024 ** 3))))
+    except ValueError:
+        max_bytes = 2 * 1024 ** 3
+    base = config.EXPORT_DIR
+    if not base.exists():
+        return 0
+    pairs = []
+    for d in base.iterdir():
+        if d.is_symlink() or not d.is_dir() \
+                or not (d / "manifest.json").is_file():
+            continue
+        zip_path = d.with_suffix(".zip")
+        size = _dir_size(d) + (zip_path.stat().st_size
+                               if zip_path.is_file()
+                               and not zip_path.is_symlink() else 0)
+        pairs.append((d.stat().st_mtime, d, zip_path, size))
+    pairs.sort(key=lambda x: -x[0])
+    removed, total = 0, 0
+    for idx, (_mtime, d, zip_path, size) in enumerate(pairs):
+        total += size
+        if keep_dir is not None and d == keep_dir:
+            continue
+        if idx < keep and total <= max_bytes:
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        try:
+            if zip_path.is_file() and not zip_path.is_symlink():
+                zip_path.unlink()
+        except OSError:
+            pass
+        removed += 1
+        total -= size
+    return removed
 
 
 async def export_project(db: Database, project_id: str) -> dict:
@@ -146,7 +205,8 @@ async def export_project(db: Database, project_id: str) -> dict:
                       **chapter_volume_fields(volumes, c.get("chapter_number")),
                       "word_count": c.get("word_count"), "version_count": c.get("version_count"),
                       "has_content": bool(c.get("content")), "summary": bool(c.get("summary")),
-                      "archive_path": c.get("archive_path")} for c in chapters],
+                      "archive_path": relativize_path(
+                          c.get("archive_path"))} for c in chapters],
         "has_bible": bool(bible), "has_outline": bool(project.get("total_outline")),
         "files": sorted([str(p.relative_to(out_dir)).replace("\\", "/") for p in out_dir.rglob("*") if p.is_file()] + ["manifest.json"]),
         # 完整性：每文件 SHA-256（manifest 自身除外），导入/核对时可验
@@ -161,5 +221,13 @@ async def export_project(db: Database, project_id: str) -> dict:
         for f in out_dir.rglob("*"):
             if f.is_file():
                 zf.write(f, f.relative_to(out_dir))
-    await db.log("export", f"导出项目完整数据（{len(chapters)}章）", project_id=project_id, zip=str(zip_path))
-    return {"dir": str(out_dir), "zip_path": str(zip_path), "manifest": manifest}
+    pruned = prune_exports(keep_dir=out_dir)
+    await db.log("export", f"导出项目完整数据（{len(chapters)}章）",
+                 project_id=project_id, zip=relativize_path(str(zip_path)),
+                 pruned_exports=pruned)
+    # 本机工具：dir/zip_path 保留绝对路径供用户定位文件（前端展示），
+    # 同时给相对路径字段；manifest/日志内路径已相对化
+    return {"dir": str(out_dir), "zip_path": str(zip_path),
+            "dir_relative": relativize_path(str(out_dir)),
+            "zip_relative": relativize_path(str(zip_path)),
+            "manifest": manifest, "pruned_exports": pruned}

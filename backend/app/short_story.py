@@ -736,10 +736,13 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
     trial_node = compute_trial_reading_node(
         directory["copy_text"], story.get("outline")) if body else None
     metrics_in = story.get("submission_metrics") or {}
+    _rev = metrics_in.get("revenue") if metrics_in.get("revenue") is not None \
+        else metrics_in.get("income", metrics_in.get("earnings"))
     review_metrics = {
         "reads": metrics_in.get("reads"),
         "signed": metrics_in.get("signed"),
-        "income": metrics_in.get("income"),
+        "income": _rev,
+        "revenue": _rev,
         "updated_at": metrics_in.get("updated_at"),
         "note": metrics_in.get("note") or "",
     }
@@ -808,7 +811,13 @@ def serialize_story(story: dict, *, detail: bool = False,
         out.get("submission_status"), out.get("submission_status") or "")
     out["stage_label"] = STAGE_LABELS.get(out.get("stage"),
                                           out.get("stage") or "")
-    out["metrics"] = out.get("submission_metrics")
+    _metrics = out.get("submission_metrics")
+    if isinstance(_metrics, dict):
+        _rev = _metrics.get("revenue") if _metrics.get("revenue") is not None \
+            else _metrics.get("income", _metrics.get("earnings"))
+        _metrics = {**_metrics, "revenue": _rev, "income": _rev}
+        out["submission_metrics"] = _metrics
+    out["metrics"] = _metrics
     out["elimination_diagnosis"] = elimination_diagnosis(story)
     out["elimination_reason"] = "；".join(out["elimination_diagnosis"])
     if detail:
@@ -2173,13 +2182,14 @@ async def mark_story_failed(db: Database, task: dict, reason: str) -> None:
     story_id = (task.get("payload") or {}).get("story_id") or task.get("project_id")
     if not story_id:
         return
-    story = await db.col("short_stories").find_one({"_id": story_id})
-    if not story or story.get("status") in ("ready", "eliminated"):
-        return
-    if story.get("active_task_id") not in (None, task.get("_id")):
-        return
+    # 原子条件写回：状态/active_task_id 在同一 update 里校验，
+    # 防读后并发下新任务已认领/已 ready 时旧任务失败副作用覆盖
     await db.col("short_stories").update_one(
-        {"_id": story_id, "status": {"$nin": ["ready", "eliminated"]}},
+        {"_id": story_id,
+         "status": {"$nin": ["ready", "eliminated", "archived"]},
+         "$or": [{"active_task_id": task.get("_id")},
+                 {"active_task_id": None},
+                 {"active_task_id": {"$exists": False}}]},
         {"$set": {"status": "failed", "error": str(reason)[:500],
                   "active_task_id": None,
                   "progress": {"stage": "failed", "percent": 100,
@@ -2198,7 +2208,20 @@ async def _add_short_version(db: Database, story_id: str, version_number: int,
                              title: str, content: str, source: str,
                              task_id: str | None,
                              extra: dict | None = None) -> dict:
-    """落短故事版本（幂等）：同 story+version 已存在则复用已落版本。"""
+    """落短故事版本（幂等）：同 story+version 已存在则复用已落版本。
+
+    fencing：故事已被删除/归档或 active_task_id 已被其他任务认领时
+    拒绝落版本（防删除竞态产生孤儿版本）；插入后复检，竞态下自删。
+    """
+    async def _fenced() -> bool:
+        if not task_id:
+            return True
+        story = await db.col("short_stories").find_one(
+            {"_id": story_id}, {"active_task_id": 1, "status": 1})
+        return bool(story) and story.get("status") != "archived" \
+            and story.get("active_task_id") in (None, task_id)
+    if not await _fenced():
+        raise LeaseLost("短故事已被删除/归档或被其他任务认领，版本未落库")
     existing = await db.col("short_story_versions").find_one(
         {"story_id": story_id, "version_number": version_number})
     if existing:
@@ -2219,6 +2242,10 @@ async def _add_short_version(db: Database, story_id: str, version_number: int,
         if existing:
             return existing
         raise
+    if not await _fenced():
+        # 插入与删除竞态：自删刚落版本，不留孤儿
+        await db.col("short_story_versions").delete_one({"_id": doc["_id"]})
+        raise LeaseLost("短故事已被删除/归档或被其他任务认领，版本已回滚")
     return doc
 
 
@@ -2352,9 +2379,16 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                                   execution_token=token)
 
     async def set_story(**fields):
+        # fencing 写回：只有仍认领本任务（active_task_id=task_id）且
+        # 未归档才写；被删除/归档/新任务接管时旧执行体立即中止，
+        # 不覆盖新状态、不复活已删故事
         fields["updated_at"] = now()
-        await db.col("short_stories").update_one(
-            {"_id": story_id}, {"$set": fields})
+        res = await db.col("short_stories").update_one(
+            {"_id": story_id, "active_task_id": task_id,
+             "status": {"$ne": "archived"}}, {"$set": fields})
+        if not res.matched_count:
+            raise LeaseLost(
+                "短故事已被删除/归档或被其他任务认领，旧执行体中止写入")
 
     async def transition(to_status: str, reason: str, **extra):
         fresh = await _refresh_task(db, task_id)
@@ -2365,7 +2399,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
             raise LeaseLost("任务租约已转移，旧执行体中止")
         if to_status in ("APPROVED", "FAILED"):
             await db.col("agent_tasks").update_one(
-                {"_id": task_id}, {"$set": {"finished_at": now()}})
+                {"_id": task_id, "status": to_status},
+                {"$set": {"finished_at": now()}})
 
     story = await db.col("short_stories").find_one({"_id": story_id})
     if not story:
@@ -2422,8 +2457,17 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                      f"（上限 {call_budget['call_limit']} 次），返工轮次自动调为 "
                      f"{max_rework} 轮，避免烧到调用上限才失败",
                      level="WARNING", project_id=story_id, task_id=task_id)
-    await set_story(active_task_id=task_id, error=None,
-                    call_budget=call_budget)
+    # 原子认领：active_task_id 为空/本任务才认领；已被其他活跃任务
+    # 认领或已归档/删除时旧执行体中止（防双任务并发写同一故事）
+    claim = await db.col("short_stories").update_one(
+        {"_id": story_id, "status": {"$ne": "archived"},
+         "$or": [{"active_task_id": task_id},
+                 {"active_task_id": None},
+                 {"active_task_id": {"$exists": False}}]},
+        {"$set": {"active_task_id": task_id, "error": None,
+                  "call_budget": call_budget, "updated_at": now()}})
+    if not claim.matched_count:
+        raise LeaseLost("短故事已被其他任务认领或已归档/删除，旧执行体中止")
 
     # ---------- 1. 五段式大纲 + 设定卡 ----------
     outline = checkpoint.get("outline") or story.get("outline")
@@ -3038,6 +3082,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 await save(result=result)
                 story_now = await db.col("short_stories").find_one(
                     {"_id": story_id})
+                if not story_now:
+                    raise LeaseLost("短故事已被删除，旧执行体中止")
                 pkg = build_submission_package(
                     {**story_now, "status": "eliminated",
                      "submission_quality": metrics,
@@ -3148,6 +3194,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                   "auto_selected": auto_selected}
         await save(result=result)
         story_now = await db.col("short_stories").find_one({"_id": story_id})
+        if not story_now:
+            raise LeaseLost("短故事已被删除，旧执行体中止")
         risk_flags = (auto_selected or {}).get("risk_flags") or []
         pkg = build_submission_package(
             {**story_now, "status": "ready",

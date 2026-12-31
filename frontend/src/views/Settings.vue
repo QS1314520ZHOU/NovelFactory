@@ -10,6 +10,15 @@
       </template>
     </PageHeader>
 
+    <AnchorNav :items="[
+      { id: 'nf-sec-schedule', label: '调度与并发' },
+      { id: 'nf-sec-quality', label: '质量与成本' },
+      { id: 'nf-sec-model', label: '模型与发布' },
+      { id: 'nf-sec-backup', label: '备份与安全' },
+      { id: 'nf-sec-guard', label: '分数趋势守卫' },
+      { id: 'nf-sec-token', label: '访问令牌' },
+      { id: 'nf-sec-all', label: '全部配置' },
+    ]" />
     <div v-loading="loading">
       <div class="notice-banner">
         <b>自动发布不可用：</b>{{ publishPolicy?.note || '仅支持生成发布包与人工回填发布结果；不提供任何非官方自动发布能力。' }}
@@ -17,7 +26,7 @@
       </div>
 
       <div class="nf-grid-2">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-schedule">
           <div class="nf-card-title">调度与并发</div>
           <el-form label-width="200px" size="default">
             <el-form-item label="全局并发任务数（1-16）">
@@ -79,7 +88,7 @@
           </el-form>
         </div>
 
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-quality">
           <div class="nf-card-title">质量与成本阈值</div>
           <el-form label-width="200px" size="default">
             <el-form-item label="最大返工轮数（0-5）">
@@ -130,7 +139,7 @@
       </div>
 
       <div class="nf-grid-2">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-model">
           <div class="nf-card-title">模型调用默认参数</div>
           <el-form label-width="200px" size="default">
             <el-form-item label="默认最大输出长度">
@@ -157,7 +166,7 @@
           </el-form>
         </div>
 
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-backup">
           <div class="nf-card-title">存储路径</div>
           <el-descriptions :column="1" border size="small">
             <el-descriptions-item v-for="(v, k) in paths" :key="k" :label="labelOf(FIELD_LABELS, String(k))">{{ v }}</el-descriptions-item>
@@ -168,7 +177,7 @@
             <el-button type="primary" :loading="backingUp" @click="doBackup">立即备份</el-button>
             <el-button :loading="backupLoading" @click="loadBackups">刷新备份列表</el-button>
           </div>
-          <el-table :data="backups" size="small" v-loading="backupLoading" max-height="260">
+          <el-table :data="backups" size="small" v-loading="backupLoading" max-height="260" empty-text="暂无备份文件">
             <el-table-column label="文件名" min-width="280" show-overflow-tooltip>
               <template #default="{ row }">{{ row.name }}</template>
             </el-table-column>
@@ -178,12 +187,28 @@
             <el-table-column label="创建时间" width="180">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
+            <el-table-column label="操作" width="110">
+              <template #default="{ row }">
+                <el-button size="small" type="danger" text :disabled="!!restoring || backingUp"
+                           :loading="restoring === row.name" @click="doRestore(row)">恢复此备份</el-button>
+              </template>
+            </el-table-column>
           </el-table>
-          <EmptyHint v-if="!backupLoading && !backups.length" text="暂无备份文件" />
+          <div class="text-muted" style="margin-top: 8px">
+            恢复会整库替换现有数据（恢复前请先立即备份当前数据）；点击后须输入备份文件名再次确认。
+          </div>
+          <div class="nf-card-title mt-12">密钥轮换</div>
+          <div class="text-muted" style="margin-bottom: 8px">
+            流程：先把主密钥环境变量设为「新密钥,旧密钥」并重启后端，再点下方按钮把全部模型密钥重加密为新密钥，
+            确认无误后去掉旧密钥重启。未按此流程操作可能导致模型密钥无法解密。
+          </div>
+          <el-button type="warning" :loading="rotating" :disabled="!!restoring" @click="doRotateSecret">
+            密钥轮换重加密
+          </el-button>
         </div>
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-guard">
         <div class="nf-card-title">分数趋势守卫（长篇连降自动诊断并切换策略）</div>
         <el-form label-width="200px" size="default">
           <el-form-item label="启用分数趋势守卫">
@@ -212,7 +237,7 @@
         </el-form>
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-token">
         <div class="nf-card-title">访问令牌（本机浏览器保存）</div>
         <el-form label-width="200px" size="default">
           <el-form-item label="访问令牌">
@@ -226,23 +251,37 @@
         <div class="text-muted">令牌只保存在本机浏览器中，随请求发送给后端校验；不会上传到其他地方。</div>
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-all">
         <div class="nf-card-title">全部配置项（只读快照）</div>
-        <JsonBlock :value="settingsRaw" />
+        <el-collapse>
+          <el-collapse-item title="展开查看全部配置（中文）" name="all">
+            <el-descriptions :column="2" border size="small">
+              <el-descriptions-item v-for="r in settingsRows" :key="r.key" :label="r.label">
+                {{ r.value }}
+              </el-descriptions-item>
+            </el-descriptions>
+            <div v-if="hiddenSettingsCount" class="text-muted" style="margin-top: 8px">
+              另有 {{ hiddenSettingsCount }} 项内部配置未在此展示。
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+      </div>
+      <div class="nf-sticky-save">
+        <el-button :loading="loading" @click="load">刷新</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!loaded" @click="save">保存配置</el-button>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post, put, getApiToken, setApiToken } from '../api'
 import { fmtTime } from '../format'
 import { labelOf, FIELD_LABELS, PUBLISH_MODE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
-import EmptyHint from '../components/EmptyHint.vue'
-import JsonBlock from '../components/JsonBlock.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -309,6 +348,8 @@ function clearToken() {
   else ElMessage.error('令牌清除失败：浏览器本地存储不可用')
 }
 
+const restoring = ref('')
+const rotating = ref(false)
 const backups = ref<any[]>([])
 const backupLoading = ref(false)
 const backingUp = ref(false)
@@ -320,6 +361,26 @@ function fmtSize(n: any): string {
   if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`
   return `${(v / 1024 / 1024).toFixed(2)} MB`
 }
+
+function fmtSettingValue(k: string, v: any): string {
+  if (v == null || v === '') return '未设置'
+  if (typeof v === 'boolean') return v ? '是' : '否'
+  if (Array.isArray(v)) return v.length ? v.join('、') : '无'
+  if (typeof v === 'object') {
+    const n = Object.keys(v).length
+    return n ? `已配置 ${n} 项` : '无'
+  }
+  if (k === 'publish_mode') return labelOf(PUBLISH_MODE_LABELS, v)
+  return String(v)
+}
+const settingsRows = computed(() =>
+  Object.entries(settingsRaw.value)
+    .filter(([k]) => k in FIELD_LABELS)
+    .map(([k, v]) => ({ key: k, label: FIELD_LABELS[k], value: fmtSettingValue(k, v) })),
+)
+const hiddenSettingsCount = computed(
+  () => Object.keys(settingsRaw.value).filter((k) => !(k in FIELD_LABELS)).length,
+)
 
 async function load() {
   loading.value = true
@@ -341,11 +402,13 @@ async function load() {
 }
 
 async function save() {
-  if (!loaded.value) return
+  if (!loaded.value || saving.value) return
   saving.value = true
   try {
+    // 头条关注领域在头条页维护，本页保存不得用旧快照覆盖它
+    const { toutiao_focus_domains: _omit, ...rest } = values
     await put('/api/settings', { values: {
-      ...values,
+      ...rest,
       market_focus_keywords: marketFocusText.value.split(/[,，;；\s]+/).map((x) => x.trim()).filter(Boolean),
     } })
     ElMessage.success('系统配置已保存')
@@ -370,6 +433,7 @@ async function loadBackups() {
 }
 
 async function doBackup() {
+  if (backingUp.value || restoring.value) return
   backingUp.value = true
   try {
     await post('/api/system/backups')
@@ -380,6 +444,53 @@ async function doBackup() {
   } finally {
     backingUp.value = false
   }
+}
+
+async function doRestore(row: any) {
+  if (restoring.value || backingUp.value) return
+  try {
+    const { value } = await ElMessageBox.prompt(
+      `恢复将整库替换现有数据，当前数据会被备份「${row.name}」覆盖且不可撤销。请输入备份文件名确认：`,
+      '恢复备份（危险操作）',
+      {
+        type: 'error',
+        confirmButtonText: '确认恢复',
+        cancelButtonText: '取消',
+        inputPlaceholder: row.name,
+        inputValidator: (v: string) => (v === row.name ? true : '输入的文件名与备份不一致'),
+      },
+    )
+    if (value !== row.name) return
+  } catch (e) { return }
+  restoring.value = row.name
+  try {
+    const res: any = await post('/api/system/backups/restore', { filename: row.name, confirm: true })
+    ElMessage.success(`数据库已恢复（${res?.documents ?? '—'} 条文档），请刷新页面核对`)
+    await Promise.all([load(), loadBackups()])
+  } catch (e) { /* 拦截器已提示 */ } finally { restoring.value = '' }
+}
+
+async function doRotateSecret() {
+  if (rotating.value || restoring.value) return
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '确认已把主密钥设为「新密钥,旧密钥」并重启后端？轮换会把全部模型密钥重加密为新密钥。请输入「轮换」确认：',
+      '密钥轮换重加密',
+      {
+        type: 'warning',
+        confirmButtonText: '确认轮换',
+        cancelButtonText: '取消',
+        inputPlaceholder: '轮换',
+        inputValidator: (v: string) => (v === '轮换' ? true : '请输入「轮换」二字确认'),
+      },
+    )
+    if (value !== '轮换') return
+  } catch (e) { return }
+  rotating.value = true
+  try {
+    const res: any = await post('/api/system/secret/rotate')
+    ElMessage.success(`密钥轮换完成：已重加密 ${res?.rotated ?? 0} 个模型密钥，确认后可去掉旧密钥重启`)
+  } catch (e) { /* 拦截器已提示 */ } finally { rotating.value = false }
 }
 
 onMounted(() => {

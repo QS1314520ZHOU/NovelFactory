@@ -10,7 +10,8 @@
     </PageHeader>
 
     <div v-loading="loading">
-      <div class="nf-card">
+      <AnchorNav :items="[{ id: 'nf-sec-health', label: '系统健康' }, { id: 'nf-sec-core', label: '核心指标' }, { id: 'nf-sec-cost', label: '成本' }, { id: 'nf-sec-charts', label: '趋势分布' }, { id: 'nf-sec-projects', label: '项目卡片' }, { id: 'nf-sec-recent', label: '最近动态' }, { id: 'nf-sec-logs', label: '日志与快捷' }]" />
+    <div class="nf-card" id="nf-sec-health">
         <div class="nf-card-title">
           <span>系统健康</span>
           <el-button size="small" @click="loadHealth">重新检查</el-button>
@@ -45,7 +46,7 @@
         </div>
       </div>
 
-      <div class="nf-card" v-if="data">
+      <div class="nf-card" v-if="data" id="nf-sec-core">
         <div class="nf-card-title">核心指标</div>
         <div class="nf-metrics">
           <div v-for="m in countCards" :key="m.label" class="nf-metric">
@@ -56,7 +57,7 @@
         </div>
       </div>
 
-      <div class="nf-card" v-if="data">
+      <div class="nf-card" v-if="data" id="nf-sec-cost">
         <div class="nf-card-title">成本</div>
         <div class="nf-metrics">
           <div class="nf-metric">
@@ -82,8 +83,8 @@
         </div>
       </div>
 
-      <div class="nf-grid-3" v-if="data">
-        <div class="nf-card">
+      <div class="nf-grid-2" v-if="data">
+        <div class="nf-card" id="nf-sec-charts">
           <div class="nf-card-title">近 14 天成本趋势</div>
           <EChart :option="costOption" height="260px" />
         </div>
@@ -97,12 +98,12 @@
         </div>
       </div>
 
-      <div class="nf-card" v-if="data">
+      <div class="nf-card" v-if="data" id="nf-sec-projects">
         <div class="nf-card-title">
           <span>项目卡片（最近更新 8 个）</span>
           <el-button size="small" type="primary" text @click="$router.push('/projects')">全部项目 →</el-button>
         </div>
-        <el-table :data="data.projects || []" size="small" @row-click="(r: any) => $router.push(`/projects/${r.id}`)" style="cursor: pointer">
+        <el-table :data="data.projects || []" size="small" @row-click="(r: any) => $router.push(`/projects/${r.id}`)" style="cursor: pointer" empty-text="暂无项目">
           <el-table-column label="项目" prop="name" min-width="180" show-overflow-tooltip />
           <el-table-column label="题材" prop="genre" width="110" show-overflow-tooltip>
             <template #default="{ row }">{{ row.genre || '—' }}</template>
@@ -121,13 +122,12 @@
             <template #default="{ row }">{{ fmtTime(row.updated_at) }}</template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!(data.projects || []).length" text="暂无项目" />
       </div>
 
-      <div class="nf-grid-3" v-if="data">
-        <div class="nf-card">
+      <div class="nf-grid-2" v-if="data">
+        <div class="nf-card" id="nf-sec-recent">
           <div class="nf-card-title">模型状态</div>
-          <el-table :data="data.models || []" size="small" max-height="260">
+          <el-table :data="data.models || []" size="small" max-height="260" empty-text="暂无模型配置">
             <el-table-column label="名称" prop="name" min-width="110" show-overflow-tooltip />
             <el-table-column label="模型" prop="model_name" min-width="130" show-overflow-tooltip />
             <el-table-column label="启用" width="70">
@@ -135,21 +135,17 @@
                 <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="默认" width="70">
-              <template #default="{ row }">{{ row.is_default ? '是' : '否' }}</template>
-            </el-table-column>
             <el-table-column label="健康" width="90">
               <template #default="{ row }"><StatusTag :value="row.health_status" /></template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(data.models || []).length" text="暂无模型配置" />
         </div>
 
         <div class="nf-card">
           <div class="nf-card-title">最近任务</div>
-          <el-table :data="data.recent_tasks || []" size="small" max-height="260">
+          <el-table :data="data.recent_tasks || []" size="small" max-height="260" empty-text="暂无任务">
             <el-table-column label="任务" min-width="130" show-overflow-tooltip>
-              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}<br /><span class="text-muted">{{ row.project_name || row.project_id || '未关联项目' }}</span></template>
+              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}<br /><span class="text-muted">{{ row.project_name || '未关联项目' }}</span></template>
             </el-table-column>
             <el-table-column label="状态" width="130">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -158,12 +154,11 @@
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(data.recent_tasks || []).length" text="暂无任务" />
         </div>
 
         <div class="nf-card">
           <div class="nf-card-title">最近章节</div>
-          <el-table :data="data.recent_chapters || []" size="small" max-height="260">
+          <el-table :data="data.recent_chapters || []" size="small" max-height="260" empty-text="暂无章节">
             <el-table-column label="章节" min-width="150" show-overflow-tooltip>
               <template #default="{ row }">{{ row.title || `第${row.chapter_number}章` }}<br /><span class="text-muted">{{ row.project_name }}</span></template>
             </el-table-column>
@@ -174,17 +169,16 @@
               <template #default="{ row }">{{ fmtTime(row.updated_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(data.recent_chapters || []).length" text="暂无章节" />
         </div>
       </div>
 
       <div class="nf-grid-2" v-if="data">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-logs">
           <div class="nf-card-title">
             <span>最近日志</span>
             <el-button size="small" type="primary" text @click="$router.push('/logs')">日志中心 →</el-button>
           </div>
-          <el-table :data="data.recent_logs || []" size="small" max-height="300">
+          <el-table :data="data.recent_logs || []" size="small" max-height="300" empty-text="暂无日志">
             <el-table-column label="级别" width="90">
               <template #default="{ row }"><StatusTag :value="row.level" /></template>
             </el-table-column>
@@ -194,7 +188,6 @@
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(data.recent_logs || []).length" text="暂无日志" />
         </div>
 
         <div class="nf-card">
@@ -216,9 +209,9 @@ import { get } from '../api'
 import { fmtCost, fmtNum, fmtTime } from '../format'
 import { labelOf, LOG_CATEGORY_LABELS, PUBLISH_MODE_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 import EChart from '../components/EChart.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 
 const loading = ref(false)
 const data = ref<any>(null)

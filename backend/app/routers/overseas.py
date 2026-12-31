@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from .. import overseas as ov
 from ..db import Database
 from ..deps import get_db, ok
+from ..netguard import validate_http_url
 from ..utils import now, serialize
 
 router = APIRouter(prefix="/overseas", tags=["overseas"])
@@ -47,7 +48,9 @@ async def overseas_overview(db: Database = Depends(get_db)):
 
 @router.post("/collect")
 async def overseas_collect(db: Database = Depends(get_db)):
-    return ok(await ov.collect(db), "海外榜单采集完成")
+    res = await ov.collect(db)
+    return ok(res, "海外榜单采集正在运行，请稍后刷新"
+              if res.get("already_running") else "海外榜单采集完成")
 
 
 @router.put("/sources/{source_id}")
@@ -56,6 +59,13 @@ async def update_source(source_id: str, payload: SourceUpdate,
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="没有要更新的内容")
+    if "url" in updates:
+        try:
+            updates["url"] = validate_http_url(updates["url"],
+                                               allow_empty=False)
+        except ValueError as e:
+            raise HTTPException(status_code=400,
+                                detail=f"来源 URL 不合法：{e}")
     updates["updated_at"] = now()
     res = await db.col("overseas_sources").update_one(
         {"_id": source_id}, {"$set": updates})
@@ -118,6 +128,11 @@ async def publish_package(work_id: str, db: Database = Depends(get_db)):
 @router.post("/works/{work_id}/performance")
 async def record_performance(work_id: str, payload: PerformanceIn,
                              db: Database = Depends(get_db)):
+    from ..feedback import _date_str
+    try:
+        payload.date = _date_str(payload.date)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     try:
         entry = await ov.record_performance(db, work_id,
                                             **payload.model_dump())

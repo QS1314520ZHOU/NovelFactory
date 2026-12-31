@@ -51,7 +51,7 @@
         <el-button @click="resetFilters">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading" row-key="id">
+      <el-table :data="items" v-loading="loading" row-key="id" empty-text="暂无短故事，点击右上角新建，或从选题候选转入">
         <el-table-column label="标题" min-width="230">
           <template #default="{ row }">
             <el-link type="primary" @click="openDetail(row)">{{ row.title || '未命名短故事' }}</el-link>
@@ -115,7 +115,6 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无短故事，点击右上角新建，或从选题候选转入" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load()" />
     </div>
 
@@ -123,7 +122,7 @@
     <el-dialog
       v-model="formVisible"
       :title="editingId ? '编辑短故事' : '新建短故事'"
-      width="640px"
+      width="min(640px, 94vw)"
       :close-on-click-modal="false"
     >
       <el-form label-width="110px">
@@ -466,7 +465,7 @@
 
             <el-tab-pane :label="`版本${versionsList.length ? '（' + versionsList.length + '）' : ''}`" name="versions">
               <div class="nf-table-scroll">
-                <el-table v-if="versionsList.length" :data="versionsList" size="small">
+                <el-table v-if="versionsList.length" :data="versionsList" size="small" empty-text="暂无版本记录" max-height="420">
                   <el-table-column label="版本" width="90">
                     <template #default="{ row }">
                       v{{ row.version ?? row.version_number ?? '—' }}
@@ -496,7 +495,6 @@
                     </template>
                   </el-table-column>
                 </el-table>
-                <EmptyHint v-else text="暂无版本记录" />
               </div>
               <template v-if="previewVersion?.content">
                 <div class="nf-card-title mt-12">
@@ -673,7 +671,7 @@
                 </el-form-item>
                 <el-form-item label="收益（元）">
                   <el-input-number
-                    v-model="submissionForm.revenue"
+                    v-model="submissionForm.income"
                     :min="0"
                     :precision="2"
                     :step="10"
@@ -700,7 +698,7 @@
     </el-drawer>
     <el-dialog v-model="cleanupVisible" title="清理头条误建短故事" width="min(720px, 94vw)">
       <p class="text-muted">以下为头条选题被自动建成短故事且未投稿的存量稿。勾选后批量删除或归档；已投稿稿不在清单内。</p>
-      <el-table :data="cleanupItems" v-loading="cleanupLoading" @selection-change="(rows: any[]) => cleanupSelected = rows">
+      <el-table :data="cleanupItems" v-loading="cleanupLoading" @selection-change="(rows: any[]) => cleanupSelected = rows" max-height="420" empty-text="没有头条误建的短故事">
         <el-table-column type="selection" width="45" />
         <el-table-column label="标题" min-width="240" prop="title" show-overflow-tooltip />
         <el-table-column label="状态" width="100">
@@ -708,11 +706,10 @@
         </el-table-column>
         <el-table-column label="来源" min-width="160" prop="reason" />
       </el-table>
-      <EmptyHint v-if="!cleanupLoading && !cleanupItems.length" text="没有头条误建的短故事" />
       <template #footer>
         <el-button @click="cleanupVisible = false">取消</el-button>
-        <el-button :disabled="!cleanupSelected.length" @click="doCleanup('archive')">批量归档</el-button>
-        <el-button type="danger" :disabled="!cleanupSelected.length" @click="doCleanup('delete')">批量删除</el-button>
+        <el-button :disabled="!cleanupSelected.length || cleaning" :loading="cleaning" @click="doCleanup('archive')">批量归档</el-button>
+        <el-button type="danger" :disabled="!cleanupSelected.length || cleaning" :loading="cleaning" @click="doCleanup('delete')">批量删除</el-button>
       </template>
     </el-dialog>
   </div>
@@ -782,27 +779,34 @@ const cleanupVisible = ref(false)
 const cleanupLoading = ref(false)
 const cleanupItems = ref<any[]>([])
 const cleanupSelected = ref<any[]>([])
+const cleaning = ref(false)
 async function openCleanup() {
+  if (cleanupLoading.value) return
   cleanupVisible.value = true
   cleanupLoading.value = true
   try {
     const r: any = await get('/api/short-stories/auto-created-toutiao')
     cleanupItems.value = r?.items || []
     cleanupSelected.value = []
-  } finally { cleanupLoading.value = false }
+  } catch (e) { /* 拦截器已提示 */ } finally { cleanupLoading.value = false }
 }
 async function doCleanup(action: string) {
+  if (cleaning.value || !cleanupSelected.value.length) return
   const n = cleanupSelected.value.length
   try {
     await ElMessageBox.confirm(
       `确认${action === 'delete' ? '删除' : '归档'}选中的 ${n} 篇头条误建短故事？`,
       '批量清理', { type: 'warning', confirmButtonText: '确认清理', cancelButtonText: '取消' })
   } catch { return }
-  const r: any = await post('/api/short-stories/auto-created-toutiao/cleanup', {
-    story_ids: cleanupSelected.value.map((x: any) => x.id), action, confirm: true })
-  ElMessage.success(`已清理 ${(r?.done || []).length} 篇`)
-  cleanupVisible.value = false
-  await load()
+  cleaning.value = true
+  try {
+    const r: any = await post('/api/short-stories/auto-created-toutiao/cleanup', {
+      story_ids: cleanupSelected.value.map((x: any) => x.id), action, confirm: true })
+    ElMessage.success(`已清理 ${(r?.done || []).length} 篇`)
+    cleanupVisible.value = false
+    cleanupSelected.value = []
+    await load()
+  } catch (e) { /* 拦截器已提示 */ } finally { cleaning.value = false }
 }
 const loading = ref(false)
 const items = ref<any[]>([])
@@ -1049,8 +1053,8 @@ const submissionForm = reactive<{
   note: string
   reads: number | null
   signed: string
-  revenue: number | null
-}>({ submission_status: 'not_submitted', note: '', reads: null, signed: '', revenue: null })
+  income: number | null
+}>({ submission_status: 'not_submitted', note: '', reads: null, signed: '', income: null })
 /** 上次与后端同步的投稿表单快照；轮询刷新时不覆盖用户正在填写的内容 */
 const submissionSynced = ref(JSON.stringify(submissionForm))
 
@@ -1368,7 +1372,7 @@ async function fetchDetail(id: string, silent = false): Promise<any> {
       submissionForm.note = story.submission_note || ''
       submissionForm.reads = m?.reads ?? null
       submissionForm.signed = m?.signed === true ? 'yes' : m?.signed === false ? 'no' : ''
-      submissionForm.revenue = m?.revenue ?? null
+      submissionForm.income = m?.revenue ?? null
       submissionSynced.value = JSON.stringify(submissionForm)
     }
     if (prevStatus && isActive(prevStatus) && !isActive(story.status)) {
@@ -1515,7 +1519,7 @@ async function saveSubmission() {
     const metrics = {
       reads: submissionForm.reads,
       signed: submissionForm.signed === 'yes' ? true : submissionForm.signed === 'no' ? false : null,
-      revenue: submissionForm.revenue,
+      income: submissionForm.income,
     }
     await post(`/api/short-stories/${id}/submission-status`, {
       submission_status: submissionForm.submission_status,
@@ -1530,7 +1534,7 @@ async function saveSubmission() {
         ...detail.value,
         submission_status: submissionForm.submission_status,
         submission_note: submissionForm.note,
-        metrics,
+        metrics: { ...metrics, revenue: metrics.income },
       }
     }
     await load(true)
@@ -1624,7 +1628,7 @@ onBeforeUnmount(() => {
 }
 .ss-warn {
   color: #e6a23c;
-  font-size: 12px;
+  font-size: 13px;
   margin-top: 2px;
 }
 .ss-actions {

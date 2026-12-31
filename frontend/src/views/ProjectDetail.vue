@@ -199,7 +199,7 @@
             <el-button size="small" @click="addVolume">新增一卷</el-button>
           </span>
         </div>
-        <el-table :data="volumeRows" size="small">
+        <el-table :data="volumeRows" size="small" max-height="420">
           <el-table-column label="卷号" width="100">
             <template #default="{ row }"><el-input-number v-model="row.number" :min="1" :max="200" controls-position="right" style="width: 86px" /></template>
           </el-table-column>
@@ -232,23 +232,21 @@
       <div class="nf-grid-2">
         <div class="nf-card">
           <div class="nf-card-title">章节状态分布</div>
-          <el-table :data="chapterStatusRows" size="small">
+          <el-table :data="chapterStatusRows" size="small" empty-text="暂无章节">
             <el-table-column label="状态" width="180">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
             </el-table-column>
             <el-table-column label="数量" prop="count" />
           </el-table>
-          <EmptyHint v-if="!chapterStatusRows.length" text="暂无章节" />
         </div>
         <div class="nf-card">
           <div class="nf-card-title">任务状态分布</div>
-          <el-table :data="taskStatusRows" size="small">
+          <el-table :data="taskStatusRows" size="small" empty-text="暂无任务">
             <el-table-column label="状态" width="180">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
             </el-table-column>
             <el-table-column label="数量" prop="count" />
           </el-table>
-          <EmptyHint v-if="!taskStatusRows.length" text="暂无任务" />
         </div>
       </div>
 
@@ -258,7 +256,7 @@
             <span>最近章节</span>
             <el-button size="small" type="primary" text @click="$router.push('/chapters')">章节管理 →</el-button>
           </div>
-          <el-table :data="overview.recent_chapters || []" size="small" @row-click="(r: any) => $router.push('/chapters')" style="cursor: pointer">
+          <el-table :data="overview.recent_chapters || []" size="small" @row-click="(r: any) => $router.push('/chapters')" style="cursor: pointer" empty-text="暂无章节">
             <el-table-column label="章节" min-width="170" show-overflow-tooltip>
               <template #default="{ row }">
                 {{ row.volume_display_name ? row.volume_display_name + ' · ' : '' }}第{{ row.chapter_number }}章 · {{ row.title || '未命名' }}
@@ -285,7 +283,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(overview.recent_chapters || []).length" text="暂无章节" />
         </div>
 
         <div class="nf-card">
@@ -293,9 +290,9 @@
             <span>最近任务（操作记录）</span>
             <el-button size="small" type="primary" text @click="$router.push('/tasks')">任务中心 →</el-button>
           </div>
-          <el-table :data="overview.recent_tasks || []" size="small" @row-click="(r: any) => $router.push('/tasks')" style="cursor: pointer">
+          <el-table :data="overview.recent_tasks || []" size="small" @row-click="(r: any) => $router.push('/tasks')" style="cursor: pointer" empty-text="暂无任务">
             <el-table-column label="任务" min-width="130" show-overflow-tooltip>
-              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}<br /><span class="text-muted">{{ row._id }}</span></template>
+              <template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}</template>
             </el-table-column>
             <el-table-column label="状态" width="140">
               <template #default="{ row }"><StatusTag :value="row.status" /></template>
@@ -317,7 +314,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(overview.recent_tasks || []).length" text="暂无任务" />
         </div>
       </div>
     </template>
@@ -325,7 +321,7 @@
     <EmptyHint v-if="!loading && !overview" text="暂无项目概览数据" />
 
     <!-- 编辑项目 -->
-    <el-dialog v-model="editVisible" title="编辑项目" width="680px">
+    <el-dialog v-model="editVisible" title="编辑项目" width="min(680px, 94vw)">
       <el-form v-if="project" :model="editForm" label-width="110px">
         <el-form-item label="项目名称"><el-input v-model="editForm.name" maxlength="60" /></el-form-item>
         <el-form-item label="题材"><el-input v-model="editForm.genre" /></el-form-item>
@@ -351,7 +347,7 @@
     </el-dialog>
 
     <!-- 生产章节 -->
-    <el-dialog v-model="produceVisible" title="生产章节（创建写作任务）" width="480px">
+    <el-dialog v-model="produceVisible" title="生产章节（创建写作任务）" width="min(480px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="章节编号">
           <el-input-number v-model="produceForm.chapter_number" :min="0" :max="100000" placeholder="留空/0 表示自动顺延" />
@@ -367,7 +363,7 @@
     </el-dialog>
 
     <!-- 上下文预览 -->
-    <el-dialog v-model="previewVisible" title="章节上下文预览" width="820px">
+    <el-dialog v-model="previewVisible" title="章节上下文预览" width="min(820px, 94vw)">
       <div class="toolbar">
         <span>章节编号</span>
         <el-input-number v-model="previewChapter" :min="1" />
@@ -378,7 +374,7 @@
     </el-dialog>
 
     <!-- 导出结果 -->
-    <el-dialog v-model="exportVisible" title="导出结果" width="760px">
+    <el-dialog v-model="exportVisible" title="导出结果" width="min(760px, 94vw)">
       <template v-if="exportRes">
         <el-descriptions :column="1" border size="small">
           <el-descriptions-item label="导出目录">{{ exportRes.dir || '—' }}</el-descriptions-item>
@@ -397,7 +393,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { get, post, put } from '../api'
@@ -405,6 +401,7 @@ import { retryFailedChapter } from '../retry'
 import { fmtCost, fmtNum, fmtTime } from '../format'
 import { labelOf, FIELD_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import { copyText } from '../clipboard'
+import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import EmptyHint from '../components/EmptyHint.vue'
@@ -549,13 +546,16 @@ const exportCountRows = computed(() => {
 })
 
 async function loadAll() {
+  const id = projectId.value
+  if (!id) return
   loading.value = true
   try {
     const [p, o, g] = await Promise.all([
-      get(`/api/projects/${projectId.value}`),
-      get(`/api/projects/${projectId.value}/overview`),
-      get(`/api/projects/${projectId.value}/score-guard`),
+      get(`/api/projects/${id}`),
+      get(`/api/projects/${id}/overview`),
+      get(`/api/projects/${id}/score-guard`),
     ])
+    if (projectId.value !== id) return // 路由已切换，丢弃过期结果
     project.value = p
     overview.value = o
     scoreGuard.value = g
@@ -746,7 +746,26 @@ function stopPoll() {
   }
 }
 
+watch(projectId, (id, prev) => {
+  if (!id || id === prev) return
+  // 路由切换项目：清空旧项目数据并重载，同步顶栏当前项目
+  project.value = null
+  overview.value = null
+  scoreGuard.value = null
+  previewData.value = null
+  exportRes.value = null
+  editVisible.value = false
+  produceVisible.value = false
+  previewVisible.value = false
+  exportVisible.value = false
+  if (store.currentProjectId !== id) store.setCurrentProject(id)
+  loadAll()
+})
+
 onMounted(() => {
+  if (projectId.value && store.currentProjectId !== projectId.value) {
+    store.setCurrentProject(projectId.value)
+  }
   loadAll()
   startPoll()
 })
@@ -762,21 +781,21 @@ onBeforeUnmount(stopPoll)
   border: 1px solid var(--nf-border); border-radius: 6px;
   padding: 10px 12px; min-width: 0; background: #fbfcfe;
 }
-.guard-metric-label { font-size: 12px; color: #7b8497; white-space: nowrap; }
+.guard-metric-label { font-size: 13px; color: #7b8497; white-space: nowrap; }
 .guard-metric-value { font-size: 22px; font-weight: 700; color: #1f2937; margin-top: 4px; line-height: 1.2; }
-.guard-metric-unit { font-size: 12px; font-weight: 400; color: #7b8497; margin-left: 2px; }
-.guard-metric-sub { font-size: 12px; color: #7b8497; margin-top: 2px; }
+.guard-metric-unit { font-size: 13px; font-weight: 400; color: #7b8497; margin-left: 2px; }
+.guard-metric-sub { font-size: 13px; color: #7b8497; margin-top: 2px; }
 .guard-metric-sub.is-drop { color: #c45656; }
 .guard-metric-status { font-size: 14px; padding-top: 3px; }
 .guard-section-title {
   font-size: 13px; font-weight: 600; color: #333a4d; margin-bottom: 8px;
   display: flex; align-items: center; gap: 8px;
 }
-.guard-level { font-size: 12px; font-weight: 400; color: #7b8497; }
+.guard-level { font-size: 13px; font-weight: 400; color: #7b8497; }
 .guard-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .guard-chip {
   display: inline-block; border: 1px solid; border-radius: 4px;
-  font-size: 12px; line-height: 1.5; padding: 3px 9px; overflow-wrap: anywhere;
+  font-size: 13px; line-height: 1.5; padding: 3px 9px; overflow-wrap: anywhere;
 }
 .guard-chip-small { padding: 1px 7px; }
 .guard-chip.is-warning { color: #9a6206; background: #fdf6ec; border-color: #f0d9ae; }
@@ -797,7 +816,7 @@ onBeforeUnmount(stopPoll)
 }
 .guard-rows dt { color: #7b8497; }
 .guard-rows dd { margin: 0; color: #333a4d; overflow-wrap: anywhere; }
-.guard-row-sub { display: block; color: #7b8497; font-size: 12px; }
+.guard-row-sub { display: block; color: #7b8497; font-size: 13px; }
 .guard-normal { margin: 0; font-size: 13px; color: #5b6478; }
 @media (max-width: 640px) {
   .guard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }

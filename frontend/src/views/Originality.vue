@@ -22,7 +22,7 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading">
+      <el-table :data="items" v-loading="loading" empty-text="暂无原创性检查记录">
         <el-table-column label="章节" min-width="200" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" @click="openDetail(row)">{{ row.chapter_title || row.chapter_id || '—' }}</el-link>
@@ -53,11 +53,10 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无原创性检查记录" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
-    <el-dialog v-model="detailVisible" title="原创性检查详情" width="880px">
+    <el-dialog v-model="detailVisible" title="原创性检查详情" width="min(880px, 94vw)">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-descriptions :column="2" border size="small">
@@ -71,7 +70,7 @@
           </el-descriptions>
 
           <div class="nf-card-title mt-12">章节内最相似章节</div>
-          <el-table :data="detail.internal_similarity?.top || []" size="small" max-height="240">
+          <el-table :data="detail.internal_similarity?.top || []" size="small" max-height="240" empty-text="暂无数据">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
             </el-table-column>
@@ -82,10 +81,9 @@
               <template #default="{ row }">{{ row.title || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.internal_similarity?.top || []).length" text="暂无数据" />
 
           <div class="nf-card-title mt-12">跨项目最相似章节</div>
-          <el-table :data="detail.cross_similarity?.top || []" size="small" max-height="240">
+          <el-table :data="detail.cross_similarity?.top || []" size="small" max-height="240" empty-text="暂无数据">
             <el-table-column label="相似度" width="110">
               <template #default="{ row }">{{ row.score ?? '—' }}</template>
             </el-table-column>
@@ -96,10 +94,9 @@
               <template #default="{ row }">{{ row.title || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.cross_similarity?.top || []).length" text="暂无数据" />
 
           <div class="nf-card-title mt-12">重复段落（{{ (detail.duplicate_paragraphs || []).length }}）</div>
-          <el-table :data="detail.duplicate_paragraphs || []" size="small" max-height="260">
+          <el-table :data="detail.duplicate_paragraphs || []" size="small" max-height="260" empty-text="无重复段落">
             <el-table-column label="首次段落" width="110" prop="first_paragraph" />
             <el-table-column label="重复段落" width="110" prop="duplicate_paragraph" />
             <el-table-column label="相似度" width="100" prop="similarity" />
@@ -107,7 +104,6 @@
               <template #default="{ row }">{{ row.evidence || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.duplicate_paragraphs || []).length" text="无重复段落" />
 
           <div class="nf-card-title mt-12">问题清单（{{ (detail.issues || []).length }}）</div>
           <div v-for="(it, i) in detail.issues || []" :key="i" class="nf-diff-block nf-diff-removed">
@@ -129,7 +125,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
 import { labelOf, SEVERITY_LABELS } from '../labels'
@@ -193,6 +189,14 @@ async function openDetail(row: any) {
     detailLoading.value = false
   }
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    reload()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

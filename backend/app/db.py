@@ -8,7 +8,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
+from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from . import config
@@ -145,7 +145,43 @@ class Database:
         except Exception:
             return False
 
+    async def recover_interrupted_restore(self) -> int:
+        """启动恢复：上次恢复在换名中途崩溃时，据 journal 把缺失的正式
+        集合从 __rollback_* 换回（staging 残留清理），不让正式集合消失。"""
+        try:
+            journal = await self.db["system_settings"].find_one(
+                {"_id": "__restore_journal__"})
+        except Exception:
+            return 0
+        if not journal:
+            return 0
+        recovered = 0
+        names = set(await self.db.list_collection_names())
+        for name in journal.get("collections") or []:
+            rollback = f"__rollback_{name}"
+            stage = f"__restore_{name}"
+            if name not in names and rollback in names:
+                try:
+                    await self.db[rollback].rename(name)
+                    recovered += 1
+                    names.add(name)
+                except Exception:
+                    logger.exception("recover interrupted restore failed for %s", name)
+            if stage in names:
+                try:
+                    await self.db.drop_collection(stage)
+                except Exception:
+                    pass
+        names = set(await self.db.list_collection_names())
+        if all(n in names for n in journal.get("collections") or []):
+            await self.db["system_settings"].delete_one(
+                {"_id": "__restore_journal__"})
+        if recovered:
+            logger.error("recovered %d collections from interrupted restore", recovered)
+        return recovered
+
     async def init_indexes(self) -> None:
+        await self.recover_interrupted_restore()
         # 确保集合存在（不删除任何已有数据）
         existing = set(await self.db.list_collection_names())
         for name in COLLECTIONS:
@@ -156,9 +192,23 @@ class Database:
                     pass
 
         async def idx(col: str, keys: list[tuple[str, int]], **kw):
+            soft = kw.pop("soft_unique", False)
             try:
                 await self.db[col].create_index(keys, **kw)
             except Exception as e:
+                if kw.get("unique") and soft:
+                    # 新增活跃唯一索引：存量重复已先安全处理；仍建不出（如多个
+                    # 执行中重复无法安全取消）不崩启动，留痕待人工清理，
+                    # 入队层查重+冲突回查仍兜底。
+                    self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
+                    logger.error("soft unique index %s.%s failed (startup continues): %s",
+                                 col, kw.get("name"), e)
+                    try:
+                        await self.log("index", f"活跃唯一索引创建失败（存量重复待人工清理）："
+                                       f"{col}.{kw.get('name')}：{e}", level="ERROR")
+                    except Exception:
+                        pass
+                    return
                 if kw.get("unique"):
                     # 唯一约束建不出来 = 防重复不变量不成立，必须显式失败而非静默降级
                     self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
@@ -168,6 +218,7 @@ class Database:
                 logger.warning("create_index %s %s failed: %s", col, keys, e)
                 self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
 
+        await self._dedupe_active_records()
         await idx("projects", [("name", ASCENDING)], unique=True, name="uq_project_name")
         await idx("projects", [("status", ASCENDING), ("updated_at", DESCENDING)], name="ix_project_status")
         await idx("market_sources", [("name", ASCENDING)], unique=True, name="uq_market_source_name")
@@ -204,6 +255,24 @@ class Database:
         await idx("agent_tasks", [("project_id", ASCENDING), ("status", ASCENDING)], name="ix_task_project_status")
         await idx("agent_tasks", [("project_id", ASCENDING), ("idempotency_key", ASCENDING)], unique=True,
                   partialFilterExpression={"idempotency_key": {"$type": "string"}}, name="uq_task_idempotency")
+        # 活跃任务唯一（部分索引）：并发入队同章/同策划/同短故事只留一个，
+        # 冲突方靠 DuplicateKeyError 回查复用（见 production.enqueue_task）。
+        await idx("agent_tasks", [("project_id", ASCENDING), ("payload.chapter_number", ASCENDING)],
+                  unique=True, soft_unique=True, name="uq_task_active_chapter",
+                  partialFilterExpression={"task_type": "write_chapter",
+                                           "status": {"$in": ["PENDING", "RUNNING", "REVIEWING",
+                                                              "REVISING", "APPROVED", "ARCHIVED",
+                                                              "PUBLISH_PENDING"]}})
+        await idx("agent_tasks", [("project_id", ASCENDING)],
+                  unique=True, soft_unique=True, name="uq_task_active_plan",
+                  partialFilterExpression={"task_type": "plan_novel",
+                                           "status": {"$in": ["PENDING", "RUNNING",
+                                                              "REVIEWING", "REVISING"]}})
+        await idx("agent_tasks", [("payload.story_id", ASCENDING)],
+                  unique=True, soft_unique=True, name="uq_task_active_short_story",
+                  partialFilterExpression={"task_type": "write_short_story",
+                                           "status": {"$in": ["PENDING", "RUNNING",
+                                                              "REVIEWING", "REVISING"]}})
         await idx("agent_runs", [("task_id", ASCENDING), ("created_at", ASCENDING)], name="ix_run_task")
         await idx("agent_runs", [("project_id", ASCENDING), ("agent", ASCENDING), ("created_at", DESCENDING)], name="ix_run_project_agent")
         await idx("reviews", [("chapter_id", ASCENDING), ("created_at", DESCENDING)], name="ix_review_chapter")
@@ -254,6 +323,10 @@ class Database:
         await idx("score_guard_events", [("project_id", ASCENDING), ("status", ASCENDING),
                                          ("created_at", DESCENDING)],
                   name="ix_score_guard_project_status")
+        # 同项目至多一个 observing 守卫事件（并发触发只留一个）
+        await idx("score_guard_events", [("project_id", ASCENDING)],
+                  unique=True, soft_unique=True, name="uq_score_guard_active",
+                  partialFilterExpression={"status": "observing"})
         # 真实数据闭环：统一快照与权重/阈值调整留痕
         await idx("performance_snapshots", [("work_type", ASCENDING), ("work_id", ASCENDING),
                                             ("date", DESCENDING)], name="ix_perf_work_date")
@@ -276,6 +349,83 @@ class Database:
         await idx("overseas_works", [("platform", ASCENDING),
                                      ("status", ASCENDING)],
                   name="ix_overseas_work_platform")
+        # 头条/反馈去重唯一键（模块初始化会先清存量重复；此处软失败不崩启动）
+        await idx("toutiao_entries", [("dedupe_key", ASCENDING)],
+                  unique=True, sparse=True, soft_unique=True, name="uq_toutiao_entry_dedupe")
+        await idx("topic_candidates", [("toutiao_dedupe_key", ASCENDING)],
+                  unique=True, sparse=True, soft_unique=True, name="uq_topic_toutiao_dedupe")
+        await idx("performance_snapshots", [("snapshot_key", ASCENDING)],
+                  unique=True, sparse=True, soft_unique=True, name="uq_perf_snapshot_key")
+
+    async def _dedupe_active_records(self) -> None:
+        """建活跃唯一索引前安全处理存量重复：保留最早/执行中者，
+        其余 PENDING 重复任务取消留痕、重复 observing 守卫事件关闭留痕。
+        多个执行中重复不强杀（索引软失败留痕，待其自然结束后再建）。"""
+        try:
+            groups: dict[tuple, list[dict]] = {}
+            async for t in self.db["agent_tasks"].find(
+                    {"status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING",
+                                        "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]}},
+                    {"project_id": 1, "task_type": 1, "payload": 1, "status": 1,
+                     "locked_by": 1, "created_at": 1}):
+                tt = t.get("task_type")
+                if tt == "write_chapter":
+                    key = (tt, t.get("project_id"),
+                           (t.get("payload") or {}).get("chapter_number"))
+                    if t.get("status") not in ("PENDING", "RUNNING", "REVIEWING",
+                                               "REVISING", "APPROVED", "ARCHIVED",
+                                               "PUBLISH_PENDING"):
+                        continue
+                elif tt == "plan_novel":
+                    if t.get("status") not in ("PENDING", "RUNNING", "REVIEWING", "REVISING"):
+                        continue
+                    key = (tt, t.get("project_id"), None)
+                elif tt == "write_short_story":
+                    if t.get("status") not in ("PENDING", "RUNNING", "REVIEWING", "REVISING"):
+                        continue
+                    key = (tt, (t.get("payload") or {}).get("story_id"), None)
+                else:
+                    continue
+                if key[1] is None:
+                    continue
+                groups.setdefault(key, []).append(t)
+            for key, tasks in groups.items():
+                if len(tasks) < 2:
+                    continue
+                # 执行中优先保留，其次最早创建
+                tasks.sort(key=lambda x: (0 if x.get("locked_by") else 1,
+                                          str(x.get("created_at") or "")))
+                for dup in tasks[1:]:
+                    if dup.get("status") != "PENDING":
+                        continue  # 执行中重复不强杀
+                    res = await self.db["agent_tasks"].update_one(
+                        {"_id": dup["_id"], "status": "PENDING"},
+                        {"$set": {"status": "FAILED", "cancel_requested": True,
+                                  "error": "存量活跃重复任务，建唯一索引前自动取消（保留最早任务）",
+                                  "finished_at": now(), "updated_at": now()}})
+                    if res.matched_count:
+                        await self.db["task_logs"].insert_one({
+                            "_id": new_id("tlog_"), "task_id": dup["_id"],
+                            "project_id": dup.get("project_id"),
+                            "from_status": "PENDING", "to_status": "FAILED",
+                            "reason": "存量活跃重复任务自动取消（保留最早任务）",
+                            "created_at": now()})
+            seen: set = set()
+            async for ev in self.db["score_guard_events"].find(
+                    {"status": "observing"}).sort("created_at", 1):
+                pid = ev.get("project_id")
+                if pid in seen:
+                    await self.db["score_guard_events"].update_one(
+                        {"_id": ev["_id"], "status": "observing"},
+                        {"$set": {"status": "resolved", "resolved_at": now(),
+                                  "observation.result": "superseded_duplicate",
+                                  "updated_at": now()},
+                         "$push": {"history": {"at": now(), "action": "superseded",
+                                               "detail": "存量重复活跃守卫事件，建唯一索引前自动关闭"}}})
+                else:
+                    seen.add(pid)
+        except Exception:
+            logger.exception("dedupe active records failed; indexes will soft-fail if needed")
 
     async def _settings_version(self) -> int | None:
         """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""
@@ -392,10 +542,16 @@ class Database:
             res = await self.db["agent_tasks"].update_one(query, doc)
             if res.matched_count == 0:
                 return False  # 未真正流转不写日志（expect 不符/任务不存在）
-        await self.db["task_logs"].insert_one({
-            "_id": new_id("tlog_"), "task_id": tid, "project_id": pid, "from_status": from_status,
-            "to_status": to_status, "reason": reason, "created_at": timestamp,
-        })
+        try:
+            await self.db["task_logs"].insert_one({
+                "_id": new_id("tlog_"), "task_id": tid, "project_id": pid, "from_status": from_status,
+                "to_status": to_status, "reason": reason, "created_at": timestamp,
+            })
+        except Exception:
+            # 状态已落库：日志失败只告警，绝不误报流转失败（否则调用方
+            # 会重复执行副作用/把成功当失败重试）
+            logger.exception("write task_log failed after transition %s -> %s",
+                             from_status, to_status)
         await self.log("task_state", f"任务状态 {status_cn(from_status)} → {status_cn(to_status)}：{reason or '-'}",
                        project_id=pid, task_id=tid, from_status=from_status, to_status=to_status)
         return True
@@ -405,6 +561,98 @@ class Database:
 
 
 _backup_lock = asyncio.Lock()
+
+# 跨进程维护锁（备份/恢复互斥）+ 恢复期写隔离标记，存 system_settings。
+# 锁带 owner 与过期时间并由心跳续期；进程崩溃后过期自动可抢。
+_MAINT_ID = "__maintenance_lock__"
+_MAINT_TTL_SECONDS = 120
+
+
+async def acquire_maintenance(db: Database, kind: str, *,
+                              block_writes: bool = False) -> str:
+    """跨进程维护锁：已被占用（未过期）抛 RuntimeError，不排队死等。"""
+    owner = new_id("maint_")
+    deadline = now() + timedelta(seconds=_MAINT_TTL_SECONDS)
+    doc = {"_id": _MAINT_ID, "owner": owner, "kind": kind,
+           "block_writes": bool(block_writes), "expires_at": deadline,
+           "started_at": now(), "updated_at": now()}
+    try:
+        await db.db["system_settings"].insert_one(doc)
+        return owner
+    except DuplicateKeyError:
+        pass
+    # 已存在：仅当过期才 CAS 抢占
+    res = await db.db["system_settings"].find_one_and_update(
+        {"_id": _MAINT_ID, "expires_at": {"$lt": now()}},
+        {"$set": {k: v for k, v in doc.items() if k != "_id"}},
+        return_document=ReturnDocument.AFTER)
+    if res and res.get("owner") == owner:
+        return owner
+    cur = await db.db["system_settings"].find_one({"_id": _MAINT_ID})
+    raise RuntimeError(
+        f"维护操作进行中（{(cur or {}).get('kind') or 'unknown'}），请稍后再试")
+
+
+async def _maintenance_heartbeat(db: Database, owner: str) -> None:
+    while True:
+        await asyncio.sleep(_MAINT_TTL_SECONDS / 3)
+        try:
+            await db.db["system_settings"].update_one(
+                {"_id": _MAINT_ID, "owner": owner},
+                {"$set": {"expires_at": now() + timedelta(seconds=_MAINT_TTL_SECONDS),
+                          "updated_at": now()}})
+        except Exception:
+            logger.exception("maintenance heartbeat failed")
+
+
+async def release_maintenance(db: Database, owner: str) -> None:
+    try:
+        await db.db["system_settings"].delete_one({"_id": _MAINT_ID, "owner": owner})
+    except Exception:
+        logger.exception("release maintenance lock failed")
+
+
+async def maintenance_write_blocked(db: Database) -> bool:
+    """恢复期间写隔离：worker 不领取、入队拒绝（见 worker/production）。"""
+    try:
+        doc = await db.db["system_settings"].find_one(
+            {"_id": _MAINT_ID, "block_writes": True,
+             "expires_at": {"$gt": now()}}, {"_id": 1})
+        return doc is not None
+    except Exception:
+        return False
+
+
+class _Maintenance:
+    """async with 上下文：进程内锁 + 跨进程锁 + 心跳续期。"""
+
+    def __init__(self, db: Database, kind: str, block_writes: bool = False):
+        self.db, self.kind, self.block_writes = db, kind, block_writes
+        self.owner: str | None = None
+        self._hb: asyncio.Task | None = None
+
+    async def __aenter__(self):
+        await _backup_lock.acquire()
+        try:
+            self.owner = await acquire_maintenance(
+                self.db, self.kind, block_writes=self.block_writes)
+        except BaseException:
+            _backup_lock.release()
+            raise
+        self._hb = asyncio.create_task(_maintenance_heartbeat(self.db, self.owner))
+        return self
+
+    async def __aexit__(self, *exc):
+        if self._hb:
+            self._hb.cancel()
+            try:
+                await self._hb
+            except (asyncio.CancelledError, Exception):
+                pass
+        if self.owner:
+            await release_maintenance(self.db, self.owner)
+        _backup_lock.release()
+        return False
 BACKUP_FORMAT = "novel_factory_backup_v2"
 BACKUP_KEEP_DEFAULT = 10
 
@@ -438,7 +686,7 @@ async def backup_database(db: Database, keep: int | None = None) -> dict:
         except ValueError:
             keep = BACKUP_KEEP_DEFAULT
     keep = max(1, keep)
-    async with _backup_lock:
+    async with _Maintenance(db, "backup"):
         existing = await db.db.list_collection_names()
         unknown = sorted(n for n in existing
                          if n not in COLLECTIONS and not n.startswith("system."))
@@ -558,7 +806,7 @@ async def restore_database(db: Database, backup_path) -> dict:
         if h.hexdigest() != info.get("sha256"):
             raise ValueError(f"备份集合 {name} 哈希校验失败，拒绝恢复")
         parsed[name] = restored_docs
-    async with _backup_lock:
+    async with _Maintenance(db, "restore", block_writes=True):
         # staging 写入 + 计数校验
         staging: dict[str, str] = {}
         try:
@@ -577,10 +825,21 @@ async def restore_database(db: Database, backup_path) -> dict:
             for stage in staging.values():
                 await db.db.drop_collection(stage)
             raise
+        # 回滚记录先行：换名前先落维护记录（集合清单+阶段），进程崩溃后
+        # init_indexes 可据此把缺失的正式集合从 rollback 换回（见
+        # recover_interrupted_restore），正式集合绝不凭空消失。
+        await db.db["system_settings"].update_one(
+            {"_id": "__restore_journal__"},
+            {"$set": {"collections": sorted(staging), "phase": "swapping",
+                      "backup_file": str(path), "updated_at": now()}},
+            upsert=True)
         # 换名替换：旧集合先改名 rollback，staging 改名正式，全部成功后删 rollback
+        _maint_doc = await db.db["system_settings"].find_one({"_id": _MAINT_ID})
         swapped: list[str] = []
+        current: str | None = None
         try:
             for name, stage in staging.items():
+                current = name
                 rollback = f"__rollback_{name}"
                 await db.db.drop_collection(rollback)
                 existing = await db.db.list_collection_names()
@@ -588,13 +847,33 @@ async def restore_database(db: Database, backup_path) -> dict:
                     await db.db[name].rename(rollback)
                 await db.db[stage].rename(name)
                 swapped.append(name)
+                current = None
+                if name == "system_settings":
+                    # system_settings 本身被换：维护锁与回滚记录随旧集合
+                    # 一起被换走，必须立即在新集合重写，否则写隔离失效、
+                    # 崩溃恢复无据。
+                    if _maint_doc:
+                        await db.db["system_settings"].replace_one(
+                            {"_id": _MAINT_ID}, _maint_doc, upsert=True)
+                    await db.db["system_settings"].update_one(
+                        {"_id": "__restore_journal__"},
+                        {"$set": {"collections": sorted(staging),
+                                  "phase": "swapping",
+                                  "backup_file": str(path), "updated_at": now()}},
+                        upsert=True)
         except BaseException:
-            # 回滚：已换的集合换回旧版
-            for name in swapped:
+            # 回滚：含「正在换的集合」——其正式名可能已改走、staging 未改入，
+            # 必须把 rollback 换回正式名，不能只回滚已完成者。
+            todo = list(swapped)
+            if current and current not in todo:
+                todo.append(current)
+            for name in todo:
                 rollback = f"__rollback_{name}"
                 try:
-                    await db.db.drop_collection(name)
-                    if rollback in await db.db.list_collection_names():
+                    names_now = await db.db.list_collection_names()
+                    if rollback in names_now:
+                        if name in names_now:
+                            await db.db.drop_collection(name)
                         await db.db[rollback].rename(name)
                 except Exception:
                     logger.exception("restore rollback failed for %s", name)
@@ -603,9 +882,15 @@ async def restore_database(db: Database, backup_path) -> dict:
                     await db.db.drop_collection(stage)
                 except Exception:
                     pass
+            # 回滚成功（正式集合齐全）才清 journal；仍有缺失保留供启动恢复
+            names_now = await db.db.list_collection_names()
+            if all(n in names_now for n in staging):
+                await db.db["system_settings"].delete_one(
+                    {"_id": "__restore_journal__"})
             raise
         for name in swapped:
             await db.db.drop_collection(f"__rollback_{name}")
+        await db.db["system_settings"].delete_one({"_id": "__restore_journal__"})
         await db.init_indexes()
         total = sum(len(v) for v in parsed.values())
         return {"file": str(path), "collections": len(parsed),
@@ -613,4 +898,6 @@ async def restore_database(db: Database, backup_path) -> dict:
 
 
 __all__ = ["Database", "COLLECTIONS", "TASK_STATES", "backup_database",
-           "restore_database", "DuplicateKeyError", "timedelta"]
+           "restore_database", "DuplicateKeyError", "timedelta",
+           "acquire_maintenance", "release_maintenance",
+           "maintenance_write_blocked"]

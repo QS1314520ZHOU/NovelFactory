@@ -3,16 +3,17 @@
     <PageHeader title="海外创作" description="KDP / Webnovel / Dreame：榜单研究、套路映射、本地化再创作、英文生成与发布包（人工发布）">
       <template #actions>
         <el-button :loading="collecting" @click="doCollect">立即采集榜单</el-button>
-        <el-button type="primary" @click="workVisible = true">新建海外作品</el-button>
+        <el-button type="primary" @click="openNewWork">新建海外作品</el-button>
       </template>
     </PageHeader>
 
     <div class="notice-banner">{{ data?.note || '仅采集公开榜单元数据，robots 合规；发布与收款人工办理。' }}</div>
 
+        <AnchorNav :items="[{ id: 'nf-sec-heat', label: '题材热度' }, { id: 'nf-sec-entries', label: '榜单趋势' }, { id: 'nf-sec-mapping', label: '套路映射' }, { id: 'nf-sec-works', label: '海外作品' }, { id: 'nf-sec-perf', label: '数据复盘' }]" />
     <div class="nf-grid-2">
-      <div class="nf-card">
+    <div class="nf-card" id="nf-sec-heat">
         <div class="nf-card-title">题材热度排行（套路）</div>
-        <el-table :data="data?.trope_heat || []" size="small">
+        <el-table :data="data?.trope_heat || []" size="small" empty-text="暂无热度数据，点立即采集榜单" max-height="420">
           <el-table-column label="套路" min-width="130">
             <template #default="{ row }">{{ row.name_cn }}<span class="text-muted"> {{ row.name_en }}</span></template>
           </el-table-column>
@@ -23,7 +24,6 @@
           </el-table-column>
           <el-table-column label="头部作品" min-width="160" prop="top_title" show-overflow-tooltip />
         </el-table>
-        <EmptyHint v-if="!loading && !(data?.trope_heat || []).length" text="暂无热度数据，点立即采集榜单" />
       </div>
 
       <div class="nf-card">
@@ -50,9 +50,9 @@
       </div>
     </div>
 
-    <div class="nf-card">
+    <div class="nf-card" id="nf-sec-entries">
       <div class="nf-card-title">海外榜单趋势</div>
-      <el-table :data="data?.entries || []" size="small" max-height="400">
+      <el-table :data="data?.entries || []" size="small" max-height="400" empty-text="暂无榜单条目">
         <el-table-column label="热度分" width="90" prop="heat_score" />
         <el-table-column label="书名" min-width="240" prop="title" show-overflow-tooltip />
         <el-table-column label="平台" width="100" prop="platform" />
@@ -63,11 +63,10 @@
           <template #default="{ row }">{{ tropeName(row.trope_key) }}</template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !(data?.entries || []).length" text="暂无榜单条目" />
     </div>
 
     <div class="nf-grid-2">
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-mapping">
         <div class="nf-card-title">国内题材 → 海外套路映射</div>
         <div v-for="m in data?.mapping || []" :key="m.domestic" class="map-row">
           <b>{{ m.domestic }}</b>
@@ -99,7 +98,7 @@
       </div>
     </div>
 
-    <div class="nf-card">
+    <div class="nf-card" id="nf-sec-works">
       <div class="nf-card-title">海外作品</div>
       <div v-for="w in data?.works || []" :key="w.id" class="work-row">
         <div class="work-head">
@@ -120,21 +119,20 @@
       <EmptyHint v-if="!loading && !(data?.works || []).length" text="暂无海外作品，选套路新建（原创或改编现有中文项目）" />
     </div>
 
-    <div class="nf-card">
+    <div class="nf-card" id="nf-sec-perf">
       <div class="nf-card-title">数据复盘（按套路）</div>
-      <el-table :data="data?.performance_by_trope || []" size="small">
+      <el-table :data="data?.performance_by_trope || []" size="small" empty-text="暂无复盘数据，发布后人工回填" max-height="420">
         <el-table-column label="套路" min-width="140" prop="name_cn" />
         <el-table-column label="作品" width="80" prop="works" />
         <el-table-column label="销量" width="100" prop="sales" />
         <el-table-column label="阅读" width="100" prop="reads" />
         <el-table-column label="收益 USD" width="120" prop="revenue_usd" />
       </el-table>
-      <EmptyHint v-if="!loading && !(data?.performance_by_trope || []).length" text="暂无复盘数据，发布后人工回填" />
     </div>
 
     <el-dialog v-model="workVisible" title="新建海外作品（本地化再创作，非直译）" width="min(620px, 94vw)">
       <el-form label-width="110px">
-        <el-form-item label="套路">
+        <el-form-item label="套路" required>
           <el-select v-model="workForm.trope_key" style="width:100%">
             <el-option v-for="t in data?.tropes || []" :key="t.key" :label="`${t.name_cn} · ${t.name_en}`" :value="t.key" />
           </el-select>
@@ -151,7 +149,7 @@
             <el-radio value="adapt_short">改编短故事</el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item v-if="workForm.source_type !== 'original'" label="来源ID">
+        <el-form-item v-if="workForm.source_type !== 'original'" label="来源ID" required>
           <el-input v-model="workForm.source_id" placeholder="填项目/短故事 ID，只借故事引擎不直译正文" />
         </el-form-item>
         <el-form-item label="故事引擎">
@@ -175,7 +173,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="pkgVisible" title="发布包（人工发布）" width="min(760px, 96vw)">
+    <el-dialog v-model="pkgVisible" title="发布包（人工发布）" width="min(760px, 94vw)">
       <div v-if="pkg">
         <p><b>书名候选：</b>{{ (pkg.title_candidates || []).join(' / ') }}</p>
         <p><b>副标题：</b>{{ pkg.subtitle }}</p>
@@ -193,17 +191,17 @@
         <div class="nf-card-title">发布清单</div>
         <p v-for="c in pkg.checklist" :key="c">· {{ c }}</p>
         <div class="toolbar">
-          <el-button size="small" @click="copyText(pkg.manuscript || '', '英文正文已复制')">复制英文正文</el-button>
-          <el-button size="small" @click="copyText(pkg.blurb || '', '简介已复制')">复制简介</el-button>
-          <el-button size="small" @click="copyText((pkg.keywords || []).join(', '), '关键词已复制')">复制关键词</el-button>
-          <el-button size="small" @click="copyText(pkg.ai_disclosure || '', 'AI披露已复制')">复制AI披露</el-button>
+          <el-button size="small" :disabled="!pkg.manuscript" @click="copyText(pkg.manuscript || '', '英文正文已复制')">复制英文正文</el-button>
+          <el-button size="small" :disabled="!pkg.blurb" @click="copyText(pkg.blurb || '', '简介已复制')">复制简介</el-button>
+          <el-button size="small" :disabled="!(pkg.keywords || []).length" @click="copyText((pkg.keywords || []).join(', '), '关键词已复制')">复制关键词</el-button>
+          <el-button size="small" :disabled="!pkg.ai_disclosure" @click="copyText(pkg.ai_disclosure || '', 'AI披露已复制')">复制AI披露</el-button>
         </div>
       </div>
     </el-dialog>
 
     <el-dialog v-model="perfVisible" title="回填复盘数据" width="min(480px, 94vw)">
       <el-form label-width="90px">
-        <el-form-item label="日期"><el-input v-model="perfForm.date" placeholder="2026-12-31" /></el-form-item>
+        <el-form-item label="日期" required><el-date-picker v-model="perfForm.date" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" style="width: 100%" /></el-form-item>
         <el-form-item label="销量"><el-input-number v-model="perfForm.sales" :min="0" /></el-form-item>
         <el-form-item label="阅读"><el-input-number v-model="perfForm.reads" :min="0" /></el-form-item>
         <el-form-item label="收益USD"><el-input-number v-model="perfForm.revenue_usd" :min="0" :precision="2" /></el-form-item>
@@ -222,6 +220,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { del, get, post, put } from '../api'
 import { copyText } from '../clipboard'
 import PageHeader from '../components/PageHeader.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 
 const loading = ref(false)
@@ -254,6 +253,7 @@ async function load() {
   catch { /* 拦截器已提示 */ } finally { loading.value = false }
 }
 async function doCollect() {
+  if (collecting.value) return
   collecting.value = true
   try { await post('/api/overseas/collect'); ElMessage.success('采集完成'); await load() }
   catch { /* 拦截器已提示 */ } finally { collecting.value = false }
@@ -262,11 +262,28 @@ async function toggleSource(row: any, enabled: any) {
   try { await put(`/api/overseas/sources/${row.id}`, { enabled: !!enabled }); await load() }
   catch { /* 拦截器已提示 */ }
 }
+function resetWorkForm() {
+  Object.assign(workForm, {
+    trope_key: 'fated_mates_werewolf', platform: 'Dreame',
+    source_type: 'original', source_id: '', premise_cn: '',
+    rating: 'steamy', target_chapters: 60, chapter_words: 1500,
+  })
+}
+function openNewWork() {
+  resetWorkForm()
+  workVisible.value = true
+}
 function openWork(row: any) {
+  resetWorkForm()
   workForm.trope_key = row.key
   workVisible.value = true
 }
 async function doWork() {
+  if (working.value) return
+  if (!workForm.trope_key) { ElMessage.warning('请选择套路'); return }
+  if (workForm.source_type !== 'original' && !workForm.source_id.trim()) {
+    ElMessage.warning('改编来源需填写来源ID'); return
+  }
   working.value = true
   try {
     await post('/api/overseas/works', { ...workForm })
@@ -276,6 +293,7 @@ async function doWork() {
   } catch { /* 拦截器已提示 */ } finally { working.value = false }
 }
 async function doChapter(w: any) {
+  if (generating.value) return
   generating.value = w.id
   try {
     const ch: any = await post(`/api/overseas/works/${w.id}/chapters`,
@@ -292,9 +310,12 @@ async function openPackage(w: any) {
 }
 function openPerf(w: any) {
   perfWorkId.value = w.id
+  Object.assign(perfForm, { date: new Date().toISOString().slice(0, 10), sales: 0, reads: 0, revenue_usd: 0 })
   perfVisible.value = true
 }
 async function doPerf() {
+  if (working.value) return
+  if (!perfForm.date) { ElMessage.warning('请选择日期'); return }
   working.value = true
   try {
     await post(`/api/overseas/works/${perfWorkId.value}/performance`, { ...perfForm })

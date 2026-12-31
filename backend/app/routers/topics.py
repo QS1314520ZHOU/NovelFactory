@@ -100,15 +100,34 @@ async def list_topics(page: int = 1, page_size: int = 12, status: str = "", proj
 
 @router.post("/select")
 async def select_shortlist(payload: SelectIn, db: Database = Depends(get_db)):
-    cands = [c async for c in db.col("topic_candidates").find({"batch_id": payload.batch_id}).sort("total_score", -1)]
+    cands = [c async for c in db.col("topic_candidates").find({"batch_id": payload.batch_id})]
     if not cands:
         raise HTTPException(status_code=404, detail="该批次不存在")
+    import math as _math
+    def _score(c):
+        v = c.get("total_score")
+        return float(v) if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) and _math.isfinite(float(v)) else -1.0
+    cands.sort(key=_score, reverse=True)
     selected = []
-    for rank, c in enumerate(cands, start=1):
+    rank = 0
+    for c in cands:
+        if c.get("status") == "adopted":
+            # 已采用绝不被重新选拔覆盖为 shortlisted/rejected
+            selected.append(serialize(c))
+            continue
+        rank += 1
         status = "shortlisted" if rank <= 3 else "rejected"
-        await db.col("topic_candidates").update_one({"_id": c["_id"]}, {"$set": {"ranking": rank, "status": status}})
-        selected.append({**serialize(c), "ranking": rank, "status": status})
-    return ok({"shortlisted": selected[:3], "batch_id": payload.batch_id}, "已按总分选出前 3 名进入策划阶段")
+        res = await db.col("topic_candidates").update_one(
+            {"_id": c["_id"], "status": {"$ne": "adopted"}},
+            {"$set": {"ranking": rank, "status": status}})
+        if res.matched_count == 0:
+            fresh = await db.col("topic_candidates").find_one({"_id": c["_id"]})
+            selected.append(serialize(fresh or c))
+        else:
+            selected.append({**serialize(c), "ranking": rank, "status": status})
+    shortlisted = [x for x in selected if x.get("status") == "shortlisted"][:3]
+    return ok({"shortlisted": shortlisted, "batch_id": payload.batch_id}, "已按总分选出前 3 名进入策划阶段")
 
 
 @router.get("/{topic_id}")

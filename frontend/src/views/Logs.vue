@@ -27,7 +27,7 @@
             <el-button @click="resetLogs">重置</el-button>
           </div>
 
-          <el-table :data="logs" v-loading="loading">
+          <el-table :data="logs" v-loading="loading" empty-text="暂无日志">
             <el-table-column label="时间" width="175">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -49,7 +49,6 @@
               <template #default="{ row }">{{ row.task_id || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !logs.length" text="暂无日志" />
           <Pager v-model:page="logPage" v-model:page-size="logPageSize" :total="logTotal" @change="loadLogs" />
         </div>
       </el-tab-pane>
@@ -65,7 +64,7 @@
             <el-button @click="resetTr">重置</el-button>
           </div>
 
-          <el-table :data="transitions" v-loading="loading">
+          <el-table :data="transitions" v-loading="loading" empty-text="暂无状态变更记录">
             <el-table-column label="时间" width="175">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -90,7 +89,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !transitions.length" text="暂无状态变更记录" />
           <Pager v-model:page="trPage" v-model:page-size="trPageSize" :total="trTotal" @change="loadTr" />
         </div>
       </el-tab-pane>
@@ -99,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
 import { labelOf, LEVEL_LABELS, LOG_CATEGORY_LABELS } from '../labels'
@@ -107,7 +105,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 
 const loading = ref(false)
 const tab = ref('logs')
@@ -185,8 +182,22 @@ async function loadTr() {
   }
 }
 
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    logFilter.project_id = id || ''
+    trFilter.project_id = id || ''
+    reloadLogs()
+    reloadTr()
+  },
+)
+
 onMounted(() => {
   store.loadProjects()
+  if (store.currentProjectId) {
+    logFilter.project_id = store.currentProjectId
+    trFilter.project_id = store.currentProjectId
+  }
   loadLogs()
 })
 </script>

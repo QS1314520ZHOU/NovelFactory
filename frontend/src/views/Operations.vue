@@ -16,7 +16,8 @@
     <div v-if="overview?.data_note" class="notice-banner">{{ overview.data_note }}</div>
 
     <div v-loading="loading">
-      <div class="nf-card" v-if="overview">
+      <AnchorNav :items="[{ id: 'nf-sec-kpi', label: '核心指标' }, { id: 'nf-sec-trend', label: '趋势' }, { id: 'nf-sec-roi', label: '投入产出' }, { id: 'nf-sec-advice', label: '运营建议' }, { id: 'nf-sec-data', label: '数据列表' }]" />
+    <div class="nf-card" v-if="overview" id="nf-sec-kpi">
         <div class="nf-card-title">
           <span>核心指标</span>
           <el-tag size="small">指标数据条数 {{ overview.metric_count ?? 0 }}</el-tag>
@@ -58,7 +59,7 @@
       </div>
 
       <div class="nf-grid-3" v-if="overview">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-trend">
           <div class="nf-card-title">阅读量趋势</div>
           <EChart v-if="(overview.kpis?.reads_trend || []).length" :option="readsOption" height="260px" />
           <EmptyHint v-else text="未知（暂无真实数据）" />
@@ -76,11 +77,11 @@
       </div>
 
       <div class="nf-grid-2" v-if="overview">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-roi">
           <div class="nf-card-title">按项目投入产出</div>
-          <el-table :data="overview.kpis?.roi_by_project || []" size="small">
+          <el-table :data="overview.kpis?.roi_by_project || []" size="small" empty-text="暂无数据" max-height="420">
             <el-table-column label="项目" min-width="160" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.project_name || row.project_id }}</template>
+              <template #default="{ row }">{{ row.project_name || '未关联项目' }}</template>
             </el-table-column>
             <el-table-column label="成本" width="110">
               <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
@@ -95,12 +96,11 @@
               <template #default="{ row }">{{ row.roi != null ? row.roi : '未知' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(overview.kpis?.roi_by_project || []).length" text="暂无数据" />
         </div>
 
         <div class="nf-card">
           <div class="nf-card-title">读者反馈 feedback（最近 {{ (overview.kpis?.feedback || []).length }} 条）</div>
-          <el-table :data="overview.kpis?.feedback || []" size="small" max-height="280">
+          <el-table :data="overview.kpis?.feedback || []" size="small" max-height="280" empty-text="暂无反馈数据">
             <el-table-column label="日期" width="120" prop="date" />
             <el-table-column label="内容" min-width="320" show-overflow-tooltip>
               <template #default="{ row }">{{ row.content || '—' }}</template>
@@ -109,12 +109,11 @@
               <template #default="{ row }">{{ labelOf(SOURCE_LABELS, row.source) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(overview.kpis?.feedback || []).length" text="暂无反馈数据" />
         </div>
       </div>
 
       <!-- 运营建议 -->
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-advice">
         <div class="nf-card-title">
           <span>运营建议</span>
           <div style="display: flex; gap: 8px">
@@ -132,7 +131,7 @@
           </el-descriptions>
 
           <div class="nf-card-title mt-12">发现</div>
-          <el-table :data="advice.advice?.findings || []" size="small">
+          <el-table :data="advice.advice?.findings || []" size="small" empty-text="暂无发现" max-height="420">
             <el-table-column label="指标" width="160" prop="metric" />
             <el-table-column label="观察" min-width="260" show-overflow-tooltip>
               <template #default="{ row }">{{ row.observation || '—' }}</template>
@@ -141,10 +140,9 @@
               <template #default="{ row }">{{ row.evidence || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(advice.advice?.findings || []).length" text="暂无发现" />
 
           <div class="nf-card-title mt-12">建议</div>
-          <el-table :data="advice.advice?.suggestions || []" size="small">
+          <el-table :data="advice.advice?.suggestions || []" size="small" empty-text="暂无建议" max-height="420">
             <el-table-column label="方向" width="110" prop="area" />
             <el-table-column label="优先级" width="90">
               <template #default="{ row }">
@@ -160,20 +158,19 @@
               <template #default="{ row }">{{ row.reason || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(advice.advice?.suggestions || []).length" text="暂无建议" />
         </template>
         <EmptyHint v-else-if="!adviceLoading" text="暂无运营建议，点击“生成运营建议”（需要真实导入数据，会调用模型）" />
       </div>
 
       <!-- 数据列表 -->
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-data">
         <div class="nf-card-title">
           <span>运营数据列表</span>
           <el-select v-model="metricType" placeholder="指标类型" clearable style="width: 190px" @change="reloadMetrics">
             <el-option v-for="t in metricTypes" :key="t" :label="labelOf(METRIC_LABELS, t)" :value="t" />
           </el-select>
         </div>
-        <el-table :data="metrics" v-loading="loading">
+        <el-table :data="metrics" v-loading="loading" empty-text="暂无运营数据，点击右上角导入 CSV">
           <el-table-column label="日期" width="120" prop="date" />
           <el-table-column label="指标" width="150"><template #default="{ row }">{{ labelOf(METRIC_LABELS, row.metric_type) }}</template></el-table-column>
           <el-table-column label="数值" width="130" prop="value" />
@@ -190,13 +187,12 @@
             <template #default="{ row }">{{ fmtTime(row.imported_at || row.created_at) }}</template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!loading && !metrics.length" text="暂无运营数据，点击右上角导入 CSV" />
         <Pager v-model:page="metricPage" v-model:page-size="metricPageSize" :total="metricTotal" @change="loadMetrics" />
       </div>
     </div>
 
     <!-- 导入 -->
-    <el-dialog v-model="importVisible" title="导入运营指标 CSV" width="760px">
+    <el-dialog v-model="importVisible" title="导入运营指标 CSV" width="min(760px, 94vw)">
       <el-form label-width="90px">
         <el-form-item label="来源">
           <el-input v-model="importForm.source" placeholder="如：番茄作家后台导出" />
@@ -224,13 +220,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { fmtCost, fmtTime, itemsOf, orUnknown } from '../format'
 import { labelOf, METRIC_LABELS, PRIORITY_LABELS, SOURCE_LABELS } from '../labels'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 import Pager from '../components/Pager.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import EChart from '../components/EChart.vue'
@@ -358,6 +355,14 @@ function loadAll() {
   loadMetrics()
   if (projectId.value) loadAdvice()
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    loadAll()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

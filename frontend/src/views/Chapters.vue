@@ -25,11 +25,11 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading">
+      <el-table :data="items" v-loading="loading" empty-text="暂无章节">
         <el-table-column label="章节" min-width="220">
           <template #default="{ row }">
             <el-link type="primary" @click="openChapter(row)">{{ row.title || `第${row.chapter_number}章` }}</el-link>
-            <div class="text-muted">{{ row.volume_display_name || '未分卷' }} · 第{{ row.chapter_number }}章 · {{ row.project_name || row.project_id }}</div>
+            <div class="text-muted">{{ row.volume_display_name || '未分卷' }} · 第{{ row.chapter_number }}章 · {{ row.project_name || '未关联项目' }}</div>
             <ModelBadge :source="row" />
           </template>
         </el-table-column>
@@ -62,12 +62,11 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无章节" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
     <!-- 章节详情 -->
-    <el-drawer v-model="drawerVisible" :title="current ? `第${current.chapter_number}章 · ${current.title || '未命名'}` : '章节详情'" size="72%">
+    <el-drawer v-model="drawerVisible" :title="current ? `第${current.chapter_number}章 · ${current.title || '未命名'}` : '章节详情'" size="min(72%, 94vw)">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-alert v-if="detail.status === 'FAILED'" type="error" :closable="false" style="margin-bottom: 12px">
@@ -132,7 +131,7 @@
             </el-tab-pane>
 
             <el-tab-pane label="版本与对比" name="versions">
-              <el-table :data="versions" size="small">
+              <el-table :data="versions" size="small" empty-text="暂无版本" max-height="420">
                 <el-table-column label="版本" width="80">
                   <template #default="{ row }">v{{ row.version_number }}</template>
                 </el-table-column>
@@ -152,7 +151,6 @@
                   <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
                 </el-table-column>
               </el-table>
-              <EmptyHint v-if="!versions.length" text="暂无版本" />
 
               <div class="nf-card-title mt-12">版本对比</div>
               <div class="toolbar">
@@ -276,7 +274,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { get } from '../api'
 import { retryFailedChapter } from '../retry'
 import { ElMessage } from 'element-plus'
@@ -475,6 +473,14 @@ function severityTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 
 function severityClass(s: string): string {
   return ({ critical: 'nf-diff-removed', major: 'nf-diff-changed', minor: 'nf-diff-equal' } as any)[s] || 'nf-diff-equal'
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    onProjectChange()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

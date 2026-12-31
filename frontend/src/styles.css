@@ -49,7 +49,7 @@ body,
 }
 
 .nf-brand .nf-brand-sub {
-  font-size: 11px;
+  font-size: 13px;
   color: #8b93a7;
   margin-top: 4px;
 }
@@ -106,7 +106,7 @@ body,
 }
 
 .nf-topbar .nf-health {
-  font-size: 12px;
+  font-size: 13px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -173,7 +173,7 @@ body,
 }
 
 .nf-metric .nf-metric-label {
-  font-size: 12px;
+  font-size: 13px;
   color: #7b8497;
 }
 
@@ -185,7 +185,7 @@ body,
 }
 
 .nf-metric .nf-metric-sub {
-  font-size: 11px;
+  font-size: 13px;
   color: #9aa3b5;
   margin-top: 4px;
 }
@@ -225,7 +225,7 @@ body,
 }
 
 .nf-page-header .nf-page-desc {
-  font-size: 12px;
+  font-size: 13px;
   color: #7b8497;
   margin-top: 4px;
 }
@@ -249,7 +249,7 @@ body,
   background: #0f172a;
   color: #d7e1f5;
   font-family: Consolas, 'Courier New', monospace;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
   padding: 12px 14px;
   border-radius: 6px;
@@ -335,7 +335,7 @@ body,
 
 .text-muted {
   color: #8a92a6;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .el-table th.el-table__cell {
@@ -453,4 +453,145 @@ img, canvas, svg { max-width: 100%; }
   font-size: 16px; line-height: 1.6; color: inherit;
   background: var(--el-fill-color-blank, #fff);
   -webkit-user-select: text; user-select: text;
+}
+
+/* ---------- 长页锚点 / 吸底保存 / 筛选标签 ---------- */
+.nf-anchor-nav {
+  position: sticky;
+  top: -18px;
+  z-index: 20;
+  display: flex;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 10px 2px;
+  margin-bottom: 12px;
+  background: var(--nf-content-bg);
+  scrollbar-width: none;
+}
+.nf-anchor-nav::-webkit-scrollbar { display: none; }
+.nf-anchor-btn {
+  flex: 0 0 auto;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid var(--nf-border);
+  border-radius: 999px;
+  background: #fff;
+  color: #4b5568;
+  font-size: 13px;
+  cursor: pointer;
+}
+.nf-anchor-btn:hover, .nf-anchor-btn:focus-visible {
+  border-color: #409eff;
+  color: #409eff;
+  outline: none;
+}
+[id^='nf-sec-'] { scroll-margin-top: 64px; }
+.nf-sticky-save {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 4px calc(12px + env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, var(--nf-content-bg) 30%);
+}
+.nf-filter-tag {
+  cursor: pointer;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  font-size: 13px;
+  user-select: none;
+}
+.nf-filter-tag.is-selected {
+  background: #409eff !important;
+  border-color: #409eff !important;
+  color: #fff !important;
+  font-weight: 600;
+}
+.nf-pager {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+/* 小字下限 13px（含 Element Plus small 控件） */
+.el-table--small, .el-descriptions--small, .el-button--small,
+.el-tag--small, .el-form-item--small .el-form-item__label {
+  font-size: 13px;
+}
+.el-menu-item-group__title {
+  color: #6f7890;
+  font-size: 13px;
+  padding-top: 14px;
+}
+/* 操作列按钮换行不挤压 */
+.el-table .cell .el-button { margin: 2px 4px 2px 0; }
+.el-table .cell .el-button + .el-button { margin-left: 0; }
+
+@media (max-width: 768px) {
+  .nf-anchor-nav { top: -12px; }
+  /* 固定操作列取消粘性，随表格横滚，不再遮挡正文列 */
+  .el-table .el-table__header-wrapper tr th.el-table-fixed-column--right,
+  .el-table .el-table__header-wrapper tr th.el-table-fixed-column--left,
+  .el-table .el-table__body-wrapper tr td.el-table-fixed-column--right,
+  .el-table .el-table__body-wrapper tr td.el-table-fixed-column--left,
+  .el-table .el-table__footer-wrapper tr td.el-table-fixed-column--right,
+  .el-table .el-table__footer-wrapper tr td.el-table-fixed-column--left {
+    position: static !important;
+    right: auto !important;
+    left: auto !important;
+    box-shadow: none !important;
+  }
+  .el-table .cell { white-space: normal; }
+  /* descriptions 响应式单列 */
+  .el-descriptions__body table,
+  .el-descriptions__body tbody,
+  .el-descriptions__body tr {
+    display: block;
+    width: 100%;
+  }
+  .el-descriptions__body th,
+  .el-descriptions__body td {
+    display: block;
+    width: 100% !important;
+    box-sizing: border-box;
+  }
+  .el-descriptions__label { border-bottom: none !important; }
+  /* 触控目标 */
+  .el-tag, .el-checkbox, .el-radio, .el-switch, .el-link,
+  .el-pagination button, .el-pagination .el-pager li {
+    min-height: 40px;
+  }
+  .el-checkbox, .el-radio { display: inline-flex; align-items: center; }
+  .el-pagination { justify-content: center; }
+  .nf-pager { justify-content: center; }
+  /* 健康点移动可点（顶栏只剩圆点时也要有足够热区） */
+  .nf-topbar .nf-health {
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .nf-topbar .nf-health .dot { width: 12px; height: 12px; }
+  /* 图表移动降高 */
+  .nf-chart { height: 200px !important; }
+  .nf-sticky-save .el-button { flex: 1; }
+}
+button.nf-health {
+  background: none;
+  border: none;
+  padding: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+@media (max-width: 768px) {
+  .nf-topbar .nf-health { font-size: 13px; }
+  .nf-topbar .nf-health-text { display: none; }
+  .nf-sidebar .el-menu-item-group__title { padding-left: 20px; }
+}
+@media (max-width: 1024px) and (min-width: 769px) {
+  .nf-sidebar .el-menu-item-group__title { display: none; }
 }

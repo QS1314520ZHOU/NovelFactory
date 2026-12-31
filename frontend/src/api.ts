@@ -62,15 +62,28 @@ function formatDetail(detail: any): string {
   if (detail == null) return ''
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
-    return detail
-      .map((i: any) => {
-        const loc = Array.isArray(i?.loc) ? i.loc.join('.') : ''
-        return loc ? `${loc}: ${i?.msg ?? ''}` : (i?.msg ?? JSON.stringify(i))
-      })
-      .join('；')
+    // 422 校验错误：不直出字段路径/英文 msg，给中文兜底（具体字段由表单校验提示）
+    return '填写内容不符合要求，请检查必填项与数值范围后重试'
   }
-  if (typeof detail === 'object') return detail.message || JSON.stringify(detail)
+  if (typeof detail === 'object') return detail.message || detail.msg || ''
   return String(detail)
+}
+
+/** 从响应体提取错误文案：兼容 detail / message / error.message / error 字符串 */
+function extractErrorMessage(data: any, status?: number): string {
+  if (!data || typeof data !== 'object') return ''
+  const fromDetail = formatDetail(data.detail)
+  if (fromDetail) return fromDetail
+  if (typeof data.message === 'string' && data.message) return data.message
+  const err = data.error
+  if (typeof err === 'string' && err) return err
+  if (err && typeof err === 'object') {
+    if (typeof err.message === 'string' && err.message) return err.message
+    const nested = formatDetail(err.detail)
+    if (nested) return nested
+  }
+  if (status === 422) return '填写内容不符合要求，请检查必填项与数值范围后重试'
+  return ''
 }
 
 /**
@@ -105,14 +118,19 @@ instance.interceptors.response.use(
     const data = resp?.data
     let msg = ''
     if (data && typeof data !== 'string' && !(data instanceof Blob)) {
-      msg = formatDetail(data.detail) || data.message || ''
+      msg = extractErrorMessage(data, resp?.status)
     } else if (data instanceof Blob) {
       try {
         const parsed = JSON.parse(await data.text())
-        msg = formatDetail(parsed.detail) || parsed.message || ''
+        msg = extractErrorMessage(parsed, resp?.status)
       } catch {
         msg = ''
       }
+    } else if (typeof data === 'string' && data && resp?.status !== 422) {
+      msg = ''
+    }
+    if (!msg && resp?.status === 422) {
+      msg = '填写内容不符合要求，请检查必填项与数值范围后重试'
     }
     if (!msg) {
       if (err?.code === 'ECONNABORTED') msg = '请求超时，请稍后重试'

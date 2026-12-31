@@ -8,14 +8,17 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import math
 import re
 import statistics
 from datetime import datetime
 
-from .db import Database
+from .db import Database, DuplicateKeyError
 from .utils import new_id, now, serialize
+
+MAX_IMPORT_ROWS = 5000
 
 WORK_TYPES = {
     "novel": "长篇", "short_story": "短故事", "toutiao": "头条", "overseas": "海外",
@@ -59,7 +62,8 @@ HEADER_ALIASES = {
     "retention": "follow_rate", "留存率": "follow_rate", "留存": "follow_rate",
     "signed_status": "signed_status", "签约状态": "signed_status", "签约": "signed_status",
     "状态": "signed_status",
-    "revenue": "revenue", "收益": "revenue", "收入": "revenue", "稿费": "revenue",
+    "revenue": "revenue", "income": "revenue", "earnings": "revenue",
+    "收益": "revenue", "收入": "revenue", "稿费": "revenue",
     "currency": "currency", "币种": "currency",
     "review_score": "review_score", "审稿分": "review_score", "质量分": "review_score",
     "分数": "review_score",
@@ -105,13 +109,20 @@ def parse_rate(v) -> float | None:
 
 
 def _date_str(v) -> str:
+    """严格日期校验：空=今天；2026-13-40/乱码直接 ValueError 不落库。"""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d")
     s = str(v or "").strip().replace("/", "-")
     if not s:
         return datetime.now().strftime("%Y-%m-%d")
-    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
-    if m:
-        return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-    return s[:10]
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?", s)
+    if not m:
+        raise ValueError(f"日期格式无效：{s[:20]}（需 YYYY-MM-DD）")
+    try:
+        d = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        raise ValueError(f"日期不存在：{s[:20]}") from None
+    return d.strftime("%Y-%m-%d")
 
 
 def normalize_snapshot(raw: dict) -> dict:
@@ -128,8 +139,17 @@ def normalize_snapshot(raw: dict) -> dict:
     if isinstance(raw.get("dimensions"), dict):
         for k, v in raw["dimensions"].items():
             n = _num(v)
-            if n is not None:
-                dims[str(k)] = round(n, 2)
+            if n is not None and 0 <= n <= 100:
+                dims[str(k)[:40]] = round(n, 2)
+
+    def _nonneg(v):
+        n = _num(v)
+        return n if n is not None and n >= 0 else None
+
+    revenue_raw = raw.get("revenue")
+    if revenue_raw is None:
+        revenue_raw = raw.get("income", raw.get("earnings"))
+    score = _num(raw.get("review_score"))
     return {
         "work_type": wt,
         "work_id": str(raw.get("work_id") or "").strip(),
@@ -138,16 +158,18 @@ def normalize_snapshot(raw: dict) -> dict:
         "platform": str(raw.get("platform") or "").strip()[:40],
         "date": _date_str(raw.get("date")),
         "published_at": _date_str(raw.get("published_at")) if raw.get("published_at") else "",
-        "reads": _num(raw.get("reads")),
+        "reads": _nonneg(raw.get("reads")),
         "completion_rate": parse_rate(raw.get("completion_rate")),
         "follow_rate": parse_rate(raw.get("follow_rate")),
         "signed_status": signed,
-        "revenue": _num(raw.get("revenue")),
+        "revenue": _nonneg(revenue_raw),
+        "income": _nonneg(revenue_raw),
         "currency": str(raw.get("currency") or "CNY").strip().upper()[:8] or "CNY",
-        "review_score": _num(raw.get("review_score")),
+        "review_score": score if score is not None and 0 <= score <= 100
+        else None,
         "dimensions": dims,
         "model_name": str(raw.get("model_name") or "").strip()[:80],
-        "cost": _num(raw.get("cost")),
+        "cost": _nonneg(raw.get("cost")),
         "note": str(raw.get("note") or "").strip()[:300],
         "source": str(raw.get("source") or "手工回填").strip()[:40],
     }
@@ -157,32 +179,84 @@ def snapshot_key(s: dict) -> tuple:
     return (s.get("work_type"), s.get("work_id") or s.get("title"), s.get("date"))
 
 
+def _snapshot_key_str(s: dict) -> str:
+    wt, wid, date = snapshot_key(s)
+    return hashlib.sha1(f"{wt}|{wid}|{date}".encode()).hexdigest()
+
+
+async def ensure_snapshot_index(db: Database) -> None:
+    """模块内安全建唯一索引：先存量去重（保留最新、合并非空字段）
+    并回填 snapshot_key，再建唯一索引。db.py 索引清单未含此项，
+    主线合并时可移入 init_indexes（uq_perf_snapshot_key）。"""
+    if getattr(db, "_nf_snapshot_index_ready", False):
+        return
+    col = db.col("performance_snapshots")
+    groups: dict[str, list[dict]] = {}
+    async for doc in col.find({}):
+        try:
+            key = _snapshot_key_str(normalize_snapshot(doc))
+        except ValueError:
+            continue  # 存量坏日期不参与唯一键，保留待人工处理
+        groups.setdefault(key, []).append(doc)
+    for key, docs in groups.items():
+        docs.sort(key=lambda d: str(d.get("updated_at")
+                                    or d.get("created_at") or ""))
+        keeper = docs[-1]
+        merged: dict = {}
+        for doc in docs:  # 旧→新合并非空，最新值胜出
+            for k, v in doc.items():
+                if k not in ("_id", "created_at") \
+                        and v not in (None, "", {}, "unknown"):
+                    merged[k] = v
+        merged["snapshot_key"] = key
+        await col.update_one({"_id": keeper["_id"]}, {"$set": merged})
+        for doc in docs[:-1]:
+            await col.delete_one({"_id": doc["_id"]})
+    await col.create_index([("snapshot_key", 1)], unique=True, sparse=True,
+                           name="uq_perf_snapshot_key")
+    db._nf_snapshot_index_ready = True  # type: ignore[attr-defined]
+
+
 async def upsert_snapshot(db: Database, raw: dict, *, overwrite: bool = True) -> dict:
-    """落统一快照。overwrite=False 且同键已存在时跳过（导入不静默覆盖）。"""
+    """落统一快照：唯一键原子 upsert，空值不清空已有字段。
+
+    overwrite=False 且同键已存在时跳过（导入不静默覆盖）。
+    """
     snap = normalize_snapshot(raw)
     if not snap["work_type"]:
         raise ValueError("作品类型无效（长篇/短故事/头条/海外）")
     if not snap["work_id"] and not snap["title"]:
         raise ValueError("作品 ID 与标题至少填一个")
-    q = {"work_type": snap["work_type"], "date": snap["date"]}
-    if snap["work_id"]:
-        q["work_id"] = snap["work_id"]
-    else:
-        q["title"] = snap["title"]
-    existing = await db.col("performance_snapshots").find_one(q)
-    if existing and not overwrite:
-        return {"status": "skipped_exists", "snapshot": serialize(existing)}
-    snap["updated_at"] = now()
-    if existing:
-        await db.col("performance_snapshots").update_one(
-            {"_id": existing["_id"]}, {"$set": snap})
-        return {"status": "updated",
-                "snapshot": serialize(await db.col("performance_snapshots").find_one(
-                    {"_id": existing["_id"]}))}
-    snap["_id"] = new_id("perf_")
-    snap["created_at"] = now()
-    await db.col("performance_snapshots").insert_one(snap)
-    return {"status": "inserted", "snapshot": serialize(snap)}
+    await ensure_snapshot_index(db)
+    key = _snapshot_key_str(snap)
+    snap["snapshot_key"] = key
+    ts = now()
+    col = db.col("performance_snapshots")
+    if not overwrite:
+        res = await col.update_one(
+            {"snapshot_key": key},
+            {"$setOnInsert": {**snap, "_id": new_id("perf_"),
+                              "created_at": ts, "updated_at": ts}},
+            upsert=True)
+        doc = await col.find_one({"snapshot_key": key})
+        return {"status": "inserted" if res.upserted_id
+                else "skipped_exists", "snapshot": serialize(doc)}
+    # 只写有意义的值：None/空串/空 dict/unknown 不覆盖已有真实数据
+    set_fields = {k: v for k, v in snap.items()
+                  if v not in (None, "", {}, "unknown")}
+    if not str(raw.get("source") or "").strip():
+        set_fields.pop("source", None)
+    if not str(raw.get("currency") or "").strip():
+        set_fields.pop("currency", None)
+    set_fields["updated_at"] = ts
+    insert_only = {k: v for k, v in snap.items() if k not in set_fields}
+    insert_only.update({"_id": new_id("perf_"), "created_at": ts})
+    res = await col.update_one(
+        {"snapshot_key": key},
+        {"$set": set_fields, "$setOnInsert": insert_only}, upsert=True)
+    doc = await col.find_one({"snapshot_key": key})
+    return {"status": "inserted" if res.upserted_id else "updated",
+            "snapshot": serialize(doc)}
 
 
 def parse_import_text(text: str) -> tuple[list[dict], list[str]]:
@@ -204,19 +278,32 @@ def parse_import_text(text: str) -> tuple[list[dict], list[str]]:
     if not headers:
         return [], ["表头无法识别：请包含类型/标题/阅读量等列（中英文均可）"]
     rows, errors = [], []
-    for i, r in enumerate(reader, start=2):
-        raw = {headers[k]: v for k, v in r.items() if k in headers}
-        if not any(str(v or "").strip() for v in raw.values()):
-            continue
-        snap = normalize_snapshot(raw)
-        if not snap["work_type"]:
-            errors.append(f"第{i}行类型无效（长篇/短故事/头条/海外）")
-            continue
-        if not snap["work_id"] and not snap["title"]:
-            errors.append(f"第{i}行缺少作品 ID 或标题")
-            continue
-        rows.append(snap)
-    return rows, errors
+    try:
+        for i, r in enumerate(reader, start=2):
+            raw = {headers[k]: v for k, v in r.items() if k in headers}
+            if not any(str(v or "").strip() for v in raw.values()):
+                continue
+            try:
+                snap = normalize_snapshot(raw)
+            except ValueError as e:
+                errors.append(f"第{i}行{e}")
+                continue
+            if not snap["work_type"]:
+                errors.append(f"第{i}行类型无效（长篇/短故事/头条/海外）")
+                continue
+            if not snap["work_id"] and not snap["title"]:
+                errors.append(f"第{i}行缺少作品 ID 或标题")
+                continue
+            rows.append(snap)
+            if len(rows) >= MAX_IMPORT_ROWS:
+                # 边读边停：预览/确认上限一致，超限明示不静默截断导入
+                errors.append(
+                    f"导入行数超过 {MAX_IMPORT_ROWS} 行上限，已截断预览，"
+                    "请分批导入其余行")
+                break
+    except csv.Error as e:
+        errors.append(f"CSV 格式无效：{e}")
+    return rows, errors[:100]
 
 
 # ---------- 作品清单与存量汇总 ----------
@@ -267,7 +354,10 @@ async def collect_records(db: Database) -> list[dict]:
         snapshots[(s.get("work_type"), s.get("work_id") or s.get("title"))] = s
     records: dict[tuple, dict] = {}
     for s in snapshots.values():
-        rec = normalize_snapshot(s)
+        try:
+            rec = normalize_snapshot(s)
+        except ValueError:
+            continue  # 存量坏日期快照跳过，不打死整体分析
         rec.update({"work_id": s.get("work_id") or "", "source": s.get("source") or "统一回填",
                     "snapshot_id": s["_id"]})
         records[(rec["work_type"], rec["work_id"] or rec["title"])] = rec
@@ -305,12 +395,14 @@ async def collect_records(db: Database) -> list[dict]:
         key = ("short_story", s["_id"])
         m = s.get("submission_metrics") or {}
         q = s.get("submission_quality") or {}
-        if key not in records and (m.get("reads") is not None or m.get("income") is not None
+        _rev = m.get("revenue") if m.get("revenue") is not None \
+            else m.get("income", m.get("earnings"))
+        if key not in records and (m.get("reads") is not None or _rev is not None
                                    or s.get("submission_status") in ("signed", "rejected", "submitted")):
             records[key] = normalize_snapshot({
                 "work_type": "short_story", "work_id": s["_id"], "title": s.get("title") or "",
                 "genre": s.get("genre") or "", "platform": "番茄短故事",
-                "reads": m.get("reads"), "revenue": m.get("income"),
+                "reads": m.get("reads"), "revenue": _rev,
                 "signed_status": s.get("submission_status"),
                 "review_score": q.get("score"), "source": "存量短故事复盘"})
         rec = records.get(key)
@@ -584,38 +676,99 @@ def analyze(records: list[dict], settings: dict) -> dict:
 
 # ---------- 反哺：题材权重与调整留痕 ----------
 
+def sanitize_weights(weights) -> dict:
+    """脏权重清洗：非 dict/空键/非有限数/布尔一律丢弃，值钳制有界。"""
+    out = {}
+    if not isinstance(weights, dict):
+        return out
+    for k, v in weights.items():
+        key = str(k or "").strip()[:60]
+        if not key or isinstance(v, bool):
+            continue
+        n = _num(v)
+        if n is None:
+            continue
+        out[key] = round(max(WEIGHT_MIN, min(WEIGHT_MAX, n)), 3)
+    return out
+
+
 async def current_genre_weights(db: Database) -> dict:
     settings = await db.get_settings()
-    weights = settings.get("feedback_genre_weights")
-    return weights if isinstance(weights, dict) else {}
+    return sanitize_weights(settings.get("feedback_genre_weights"))
+
+
+async def _cas_setting(db: Database, key: str, expected, value) -> bool:
+    """设置 CAS：仅当现值仍为 expected 才写（防刷新/回滚并发互覆盖）。"""
+    col = db.col("system_settings")
+    doc = await col.find_one({"_id": key})
+    if doc is None:
+        if expected not in (None, {}, ""):
+            return False
+        try:
+            await col.insert_one({"_id": key, "value": value,
+                                  "updated_at": now()})
+        except DuplicateKeyError:
+            return False
+    else:
+        res = await col.update_one(
+            {"_id": key, "value": expected},
+            {"$set": {"value": value, "updated_at": now()}})
+        if not res.matched_count:
+            return False
+    await col.update_one({"_id": "__settings_version__"},
+                         {"$inc": {"value": 1},
+                          "$set": {"updated_at": now()}}, upsert=True)
+    db._settings_cache = None  # type: ignore[attr-defined]
+    return True
+
+
+
+async def _raw_setting(db: Database, key: str):
+    doc = await db.col("system_settings").find_one({"_id": key})
+    return doc.get("value") if doc else None
 
 
 async def refresh_genre_weights(db: Database, *, actor: str = "系统") -> dict:
-    """按真实数据重算题材权重并留痕；无变化不写。返回新权重。"""
+    """按真实数据重算题材权重并留痕；CAS 写防并发刷新/回滚互覆盖。"""
     records = await collect_records(db)
-    new_weights = {g["genre"]: g["weight"] for g in genre_ranking(records)
-                   if g["count"] >= 1}
-    old = await current_genre_weights(db)
-    if new_weights == old:
-        return {"weights": new_weights, "changed": False}
-    await db.set_setting("feedback_genre_weights", new_weights)
-    await db.col("feedback_adjustments").insert_one({
-        "_id": new_id("fadj_"), "kind": "genre_weights", "actor": actor,
-        "before": old, "after": new_weights,
-        "sample_works": len(records), "created_at": now(),
-        "note": "按真实收益/完读重算题材权重（0.8-1.25，小样本收缩）"})
-    return {"weights": new_weights, "changed": True, "before": old}
+    new_weights = sanitize_weights(
+        {g["genre"]: g["weight"] for g in genre_ranking(records)
+         if g["count"] >= 1 and g.get("genre")})
+    for _ in range(3):
+        raw_old = await _raw_setting(db, "feedback_genre_weights")
+        old = sanitize_weights(raw_old)
+        if new_weights == old:
+            return {"weights": new_weights, "changed": False}
+        expected = raw_old if raw_old is not None else {}
+        if await _cas_setting(db, "feedback_genre_weights",
+                              expected, new_weights):
+            await db.col("feedback_adjustments").insert_one({
+                "_id": new_id("fadj_"), "kind": "genre_weights",
+                "actor": actor, "before": old, "after": new_weights,
+                "sample_works": len(records), "created_at": now(),
+                "note": "按真实收益/完读重算题材权重（0.8-1.25，小样本收缩）"})
+            return {"weights": new_weights, "changed": True, "before": old}
+    raise ValueError("题材权重刚被其他操作更新，请刷新后重试")
 
 
 def apply_genre_weight(candidate: dict, weights: dict) -> dict:
-    """选题候选总分叠加真实题材权重（有界），保留原始分可追溯。"""
-    genre = str(candidate.get("genre") or "")
+    """选题候选总分叠加真实题材权重（有界），保留原始分可追溯。
+
+    空题材不匹配任何权重（旧逻辑 genre="" 时 "" in key 恒真误配）；
+    脏权重（字符串/NaN/布尔）跳过不崩。精确匹配优先于子串匹配。
+    """
+    genre = str(candidate.get("genre") or "").strip()
+    clean = sanitize_weights(weights)
     weight = 1.0
-    for key, w in (weights or {}).items():
-        if key and (key in genre or genre in key):
-            weight = max(WEIGHT_MIN, min(WEIGHT_MAX, float(w)))
-            break
-    base = float(candidate.get("total_score") or 0)
+    if genre:
+        if genre in clean:
+            weight = clean[genre]
+        else:
+            for key, w in clean.items():
+                if key in genre or genre in key:
+                    weight = w
+                    break
+    base = _num(candidate.get("total_score")) or 0.0
     candidate["base_total_score"] = base
     candidate["genre_weight"] = weight
     candidate["total_score"] = round(max(0.0, min(100.0, base * weight)), 1)
@@ -623,12 +776,27 @@ def apply_genre_weight(candidate: dict, weights: dict) -> dict:
 
 
 async def rollback_adjustment(db: Database, adjustment_id: str) -> dict:
+    """回滚带版本守卫：现值已被后续调整改过时拒绝回滚旧记录，
+    防把新权重/新阈值静默覆盖回旧值。"""
     adj = await db.col("feedback_adjustments").find_one({"_id": adjustment_id})
     if not adj:
         raise ValueError("调整记录不存在")
     if adj.get("kind") == "genre_weights":
-        await db.set_setting("feedback_genre_weights", adj.get("before") or {})
+        raw_cur = await _raw_setting(db, "feedback_genre_weights")
+        if sanitize_weights(raw_cur) != sanitize_weights(adj.get("after")):
+            raise ValueError(
+                "题材权重已被后续调整更新，不能回滚这条旧记录；"
+                "请回滚最新一条或重新刷新权重")
+        expected = raw_cur if raw_cur is not None else {}
+        if not await _cas_setting(db, "feedback_genre_weights", expected,
+                                  sanitize_weights(adj.get("before"))):
+            raise ValueError("题材权重刚被其他操作更新，请刷新后重试")
     elif adj.get("kind") == "threshold":
+        settings = await db.get_settings()
+        cur = settings.get(adj["setting_key"])
+        if _num(cur) != _num(adj.get("after")):
+            raise ValueError(
+                "该阈值已被后续调整更新，不能回滚这条旧记录")
         await db.set_setting(adj["setting_key"], adj.get("before"))
     else:
         raise ValueError("该调整类型不可回滚")
@@ -643,16 +811,17 @@ async def confirm_threshold(db: Database, setting_key: str, value: float) -> dic
     """阈值建议须用户确认才调用此处生效，并留痕可回滚。"""
     if setting_key not in ("quality_pass_score", "short_story_pass_score"):
         raise ValueError("不支持的阈值项")
-    if not 50 <= float(value) <= 100:
+    num = _num(value)
+    if num is None or not 50 <= num <= 100:
         raise ValueError("阈值须在 50-100 之间")
     settings = await db.get_settings()
     before = settings.get(setting_key)
-    await db.set_setting(setting_key, float(value))
+    await db.set_setting(setting_key, float(num))
     await db.col("feedback_adjustments").insert_one({
         "_id": new_id("fadj_"), "kind": "threshold", "actor": "用户确认",
-        "setting_key": setting_key, "before": before, "after": float(value),
+        "setting_key": setting_key, "before": before, "after": float(num),
         "created_at": now(), "note": "真实数据校准建议，用户确认后生效"})
-    return {"setting_key": setting_key, "before": before, "after": float(value)}
+    return {"setting_key": setting_key, "before": before, "after": float(num)}
 
 
 def completion_drop_hint(records: list[dict], project_id: str) -> dict | None:

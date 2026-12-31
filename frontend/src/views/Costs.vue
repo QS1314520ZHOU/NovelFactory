@@ -69,7 +69,7 @@
       <div class="nf-grid-2" v-if="summary">
         <div class="nf-card">
           <div class="nf-card-title">按智能体</div>
-          <el-table :data="summary.by_agent || []" size="small">
+          <el-table :data="summary.by_agent || []" size="small" empty-text="暂无数据" max-height="420">
             <el-table-column label="智能体" min-width="160"><template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template></el-table-column>
             <el-table-column label="调用" width="90" prop="calls" />
             <el-table-column label="词元量" width="120">
@@ -79,11 +79,10 @@
               <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(summary.by_agent || []).length" text="暂无数据" />
         </div>
         <div class="nf-card">
           <div class="nf-card-title">按任务类型</div>
-          <el-table :data="summary.by_task_type || []" size="small">
+          <el-table :data="summary.by_task_type || []" size="small" empty-text="暂无数据" max-height="420">
             <el-table-column label="任务类型" min-width="160"><template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}</template></el-table-column>
             <el-table-column label="调用" width="90" prop="calls" />
             <el-table-column label="词元量" width="120">
@@ -93,7 +92,6 @@
               <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(summary.by_task_type || []).length" text="暂无数据" />
         </div>
       </div>
 
@@ -116,7 +114,7 @@
           <el-input v-model="usageFilter.task_id" placeholder="任务 ID" clearable style="width: 240px" @keyup.enter="reloadUsage" />
           <el-button type="primary" @click="reloadUsage">查询</el-button>
         </div>
-        <el-table :data="usageItems" size="small">
+        <el-table :data="usageItems" size="small" empty-text="暂无调用明细">
           <el-table-column label="时间" width="165">
             <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
           </el-table-column>
@@ -164,7 +162,6 @@
             </template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!loading && !usageItems.length" text="暂无调用明细" />
         <Pager v-model:page="usagePage" v-model:page-size="usagePageSize" :total="usageTotal" @change="loadUsage" />
       </div>
     </div>
@@ -172,7 +169,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { get } from '../api'
 import { fmtCost, fmtNum, fmtTime, itemsOf } from '../format'
 import { labelOf, AGENT_LABELS, TASK_TYPE_LABELS } from '../labels'
@@ -180,7 +177,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import EChart from '../components/EChart.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 import ModelSummary from '../components/ModelSummary.vue'
@@ -281,6 +277,14 @@ function loadAll() {
   loadSummary()
   loadUsage()
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    loadAll()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

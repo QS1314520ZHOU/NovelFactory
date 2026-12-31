@@ -568,8 +568,10 @@ async def evaluate_score_guard(db: Database, project_id: str,
     try:
         await db.col("score_guard_events").insert_one(event)
     except DuplicateKeyError:
-        existing = await db.col("score_guard_events").find_one(
-            {"project_id": project_id, "trigger_key": trigger_key})
+        # 触发键或活跃唯一索引冲突：复用胜者事件（活跃优先）
+        existing = await _active_event(db, project_id) or \
+            await db.col("score_guard_events").find_one(
+                {"project_id": project_id, "trigger_key": trigger_key})
         return {"enabled": True, "applicable": True, "event": existing,
                 "trend": trend, "action": "already_recorded"}
     await db.log("score_guard",
@@ -595,7 +597,8 @@ async def _observe(db: Database, event: dict, points: list[dict], trend: dict,
     if len(observed) < required:
         if obs_chapters != obs.get("chapters"):
             await db.col("score_guard_events").update_one(
-                {"_id": event["_id"]},
+                {"_id": event["_id"], "status": "observing",
+                 "version": event.get("version", 1)},
                 {"$set": {"observation.chapters": obs_chapters,
                           "observation.result": "pending", "updated_at": now()},
                  "$inc": {"version": 1}})
@@ -616,8 +619,9 @@ async def _observe(db: Database, event: dict, points: list[dict], trend: dict,
             and window[-1]["total"] > event.get("baseline_latest", 0))
     last_chapter = window[-1]["chapter_number"]
     if recovered:
-        await db.col("score_guard_events").update_one(
-            {"_id": event["_id"], "status": "observing"},
+        _rr = await db.col("score_guard_events").update_one(
+            {"_id": event["_id"], "status": "observing",
+             "version": event.get("version", 1)},
             {"$set": {"status": "resolved", "resolved_at": now(),
                       "resolved_chapter": last_chapter,
                       "observation.chapters": obs_chapters,
@@ -627,6 +631,10 @@ async def _observe(db: Database, event: dict, points: list[dict], trend: dict,
                                    "detail": f"观察{required}章均分{obs_avg}，"
                                              f"高于触发时均分{baseline}或连降中断，守卫解除"}},
              "$inc": {"version": 1}})
+        if _rr.matched_count == 0:
+            event = await db.col("score_guard_events").find_one({"_id": event["_id"]})
+            return {"enabled": True, "applicable": True, "event": event,
+                    "trend": trend, "action": "observing"}
         await db.log("score_guard",
                      f"分数趋势守卫解除：观察章均分{obs_avg}（触发时均分{baseline}），"
                      "恢复常规生产策略。",
@@ -649,8 +657,9 @@ async def _observe(db: Database, event: dict, points: list[dict], trend: dict,
         "applications": (event.get("strategy") or {}).get("applications") or [],
         "applied_chapters": sorted(applied),
     }
-    await db.col("score_guard_events").update_one(
-        {"_id": event["_id"], "status": "observing"},
+    _er = await db.col("score_guard_events").update_one(
+        {"_id": event["_id"], "status": "observing",
+         "version": event.get("version", 1)},
         {"$set": {"level": level, "strategy": strategy, "baseline_avg": obs_avg,
                   "baseline_latest": window[-1]["total"],
                   "observation": {"required": required, "chapters": [],
@@ -661,6 +670,10 @@ async def _observe(db: Database, event: dict, points: list[dict], trend: dict,
                                "detail": f"观察{required}章均分{obs_avg}未回升，"
                                          f"策略升级到等级{level}，继续生产不停链"}},
          "$inc": {"version": 1}})
+    if _er.matched_count == 0:
+        event = await db.col("score_guard_events").find_one({"_id": event["_id"]})
+        return {"enabled": True, "applicable": True, "event": event,
+                "trend": trend, "action": "observing"}
     await db.log("score_guard",
                  f"分数趋势守卫升级到等级{level}：观察均分{obs_avg}未回升，"
                  "已加强计划刷新与上下文压缩，继续生产。",

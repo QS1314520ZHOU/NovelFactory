@@ -23,7 +23,7 @@
               <span>主线 / 支线</span>
               <el-button size="small" type="primary" @click="openArc()">新增剧情线</el-button>
             </div>
-            <el-table :data="arcs" v-loading="loading">
+            <el-table :data="arcs" v-loading="loading" empty-text="暂无剧情线" max-height="420">
               <el-table-column label="类型" width="90">
                 <template #default="{ row }">
                   <el-tag size="small" :type="row.arc_type === 'main' ? 'danger' : 'info'">{{ labelOf(ARC_TYPE_LABELS, row.arc_type) }}</el-tag>
@@ -63,7 +63,6 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !arcs.length" text="暂无剧情线" />
           </div>
         </el-tab-pane>
 
@@ -78,7 +77,7 @@
                 <el-button size="small" type="success" :loading="generating" @click="generatePlans">生成计划</el-button>
               </div>
             </div>
-            <el-table :data="plans" v-loading="loading">
+            <el-table :data="plans" v-loading="loading" empty-text="暂无章节计划，可点右上角生成" max-height="420">
               <el-table-column label="章" width="70" prop="chapter_number" />
               <el-table-column label="标题" min-width="160" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.title || '—' }}</template>
@@ -104,7 +103,6 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !plans.length" text="暂无章节计划，可点右上角生成" />
             <Pager v-model:page="planPage" v-model:page-size="planPageSize" :total="planTotal" @change="loadPlans" />
           </div>
         </el-tab-pane>
@@ -121,7 +119,7 @@
                 <el-button size="small" type="primary" @click="openFs()">新增伏笔</el-button>
               </div>
             </div>
-            <el-table :data="foreshadows" v-loading="loading">
+            <el-table :data="foreshadows" v-loading="loading" empty-text="暂无伏笔" max-height="420">
               <el-table-column label="标题" min-width="180" show-overflow-tooltip>
                 <template #default="{ row }"><b>{{ row.title }}</b></template>
               </el-table-column>
@@ -152,7 +150,6 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !foreshadows.length" text="暂无伏笔" />
           </div>
         </el-tab-pane>
 
@@ -160,7 +157,7 @@
         <el-tab-pane label="剧情事件" name="events">
           <div class="nf-card">
             <div class="nf-card-title">剧情事件（按章节排序）</div>
-            <el-table :data="events" v-loading="loading">
+            <el-table :data="events" v-loading="loading" empty-text="暂无剧情事件" max-height="420">
               <el-table-column label="章" width="70" prop="chapter_number" />
               <el-table-column label="事件" min-width="240" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.title || row.event || row.summary || JSON.stringify(row) }}</template>
@@ -175,7 +172,6 @@
                 <template #default="{ row }"><ModelBadge :source="row" /></template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !events.length" text="暂无剧情事件" />
             <Pager v-model:page="eventPage" v-model:page-size="eventPageSize" :total="eventTotal" @change="loadEvents" />
           </div>
         </el-tab-pane>
@@ -184,7 +180,7 @@
         <el-tab-pane label="记忆" name="memories">
           <div class="nf-card">
             <div class="nf-card-title">长期记忆</div>
-            <el-table :data="memories" v-loading="loading">
+            <el-table :data="memories" v-loading="loading" empty-text="暂无记忆记录" max-height="420">
               <el-table-column label="章" width="70" prop="chapter_number" />
               <el-table-column label="版本" width="70">
                 <template #default="{ row }">v{{ row.version ?? 1 }}</template>
@@ -221,7 +217,6 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !memories.length" text="暂无记忆记录" />
             <Pager v-model:page="memPage" v-model:page-size="memPageSize" :total="memTotal" @change="loadMemories" />
           </div>
         </el-tab-pane>
@@ -229,7 +224,7 @@
     </template>
 
     <!-- 剧情线编辑 -->
-    <el-dialog v-model="arcVisible" :title="arcForm._id ? '编辑剧情线' : '新增剧情线'" width="640px">
+    <el-dialog v-model="arcVisible" :title="arcForm._id ? '编辑剧情线' : '新增剧情线'" width="min(640px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="类型">
           <el-radio-group v-model="arcForm.arc_type">
@@ -257,7 +252,7 @@
     </el-dialog>
 
     <!-- 章节计划编辑 -->
-    <el-dialog v-model="planVisible" title="编辑章节计划" width="720px">
+    <el-dialog v-model="planVisible" title="编辑章节计划" width="min(720px, 94vw)">
       <el-form label-width="100px">
         <el-form-item label="标题"><el-input v-model="planForm.title" /></el-form-item>
         <el-form-item label="目标"><el-input v-model="planForm.goal" type="textarea" :rows="2" /></el-form-item>
@@ -285,7 +280,7 @@
     </el-dialog>
 
     <!-- 伏笔编辑 -->
-    <el-dialog v-model="fsVisible" :title="fsForm._id ? '编辑伏笔' : '新增伏笔'" width="560px">
+    <el-dialog v-model="fsVisible" :title="fsForm._id ? '编辑伏笔' : '新增伏笔'" width="min(560px, 94vw)">
       <el-form label-width="120px">
         <el-form-item label="标题" required><el-input v-model="fsForm.title" /></el-form-item>
         <el-form-item label="描述"><el-input v-model="fsForm.description" type="textarea" :rows="3" /></el-form-item>
@@ -305,7 +300,7 @@
     </el-dialog>
 
     <!-- 记忆详情 -->
-    <el-dialog v-model="memVisible" title="记忆详情" width="820px">
+    <el-dialog v-model="memVisible" title="记忆详情" width="min(820px, 94vw)">
       <template v-if="memCurrent">
         <div class="nf-card-title">
           <span>摘要</span>
@@ -335,7 +330,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 

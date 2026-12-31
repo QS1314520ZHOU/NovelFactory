@@ -13,7 +13,7 @@
     <el-tabs v-model="tab" @tab-change="onTab">
       <el-tab-pane label="模型列表" name="models">
         <div class="nf-card" v-loading="loading">
-          <el-table :data="models">
+          <el-table :data="models" empty-text="暂无模型配置" max-height="420">
             <el-table-column label="名称" min-width="150" show-overflow-tooltip>
               <template #default="{ row }">
                 <b>{{ row.name }}</b>
@@ -21,7 +21,6 @@
                   {{ labelOf(MODEL_ROLE_LABELS, row.role || 'primary') }}模型
                 </el-tag>
                 <el-tag v-if="row.is_default" size="small" type="warning" style="margin-left: 4px">默认</el-tag>
-                <div class="text-muted">{{ row._id }}</div>
               </template>
             </el-table-column>
             <el-table-column label="模型" min-width="160" show-overflow-tooltip>
@@ -42,7 +41,7 @@
             </el-table-column>
             <el-table-column label="启用" width="80">
               <template #default="{ row }">
-                <el-switch :model-value="row.enabled" @change="toggleEnabled(row)" />
+                <el-switch :model-value="row.enabled" :disabled="!!actingKey" @change="toggleEnabled(row)" />
               </template>
             </el-table-column>
             <el-table-column label="健康" width="110">
@@ -79,17 +78,16 @@
             </el-table-column>
             <el-table-column label="操作" width="320" fixed="right">
               <template #default="{ row }">
-                <el-button size="small" type="primary" text @click="openEdit(row)">编辑</el-button>
-                <el-button size="small" text @click="probe(row)">探测</el-button>
-                <el-button size="small" text @click="health(row)">体检</el-button>
-                <el-button size="small" text :disabled="row.is_default" @click="makeDefault(row)">设为默认</el-button>
+                <el-button size="small" type="primary" text :disabled="!!actingKey" @click="openEdit(row)">编辑</el-button>
+                <el-button size="small" text :disabled="!!actingKey" :loading="actingKey === row._id + ':probe'" @click="probe(row)">探测</el-button>
+                <el-button size="small" text :disabled="!!actingKey" :loading="actingKey === row._id + ':health'" @click="health(row)">体检</el-button>
+                <el-button size="small" text :disabled="row.is_default || !!actingKey" :loading="actingKey === row._id + ':default'" @click="makeDefault(row)">设为默认</el-button>
                 <el-popconfirm title="确定删除该模型配置？" @confirm="remove(row)">
-                  <template #reference><el-button size="small" type="danger" text>删除</el-button></template>
+                  <template #reference><el-button size="small" type="danger" text :disabled="!!actingKey" :loading="actingKey === row._id + ':remove'">删除</el-button></template>
                 </el-popconfirm>
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !models.length" text="暂无模型配置" />
         </div>
       </el-tab-pane>
 
@@ -99,7 +97,7 @@
             <span>配置分配：每个任务类型可指定模型，留空表示“跟随默认”；实际使用以真实调用记录为准，备用切换时两者会不一致</span>
             <el-button size="small" type="primary" :loading="assignSaving" @click="saveAssignments">保存分配</el-button>
           </div>
-          <el-table :data="taskTypes" size="small">
+          <el-table :data="taskTypes" size="small" max-height="420">
             <el-table-column label="任务类型" prop="label" min-width="220" />
             <el-table-column label="配置分配模型" min-width="260">
               <template #default="{ row }">
@@ -147,7 +145,7 @@
     </el-tabs>
 
     <!-- 新增/编辑模型 -->
-    <el-dialog v-model="formVisible" :title="form._id ? '编辑模型配置' : '新增模型配置'" width="720px">
+    <el-dialog v-model="formVisible" :title="form._id ? '编辑模型配置' : '新增模型配置'" width="min(720px, 94vw)">
       <el-form label-width="130px">
         <el-row :gutter="12">
           <el-col :span="12">
@@ -162,11 +160,11 @@
           </el-col>
           <el-col :span="24">
             <el-form-item label="接口地址" required>
-              <el-input v-model="form.base_url" placeholder="https://api.example.com/v1" />
+              <el-input v-model="form.base_url" maxlength="500" placeholder="https://api.example.com/v1" />
             </el-form-item>
           </el-col>
           <el-col :span="24">
-            <el-form-item label="模型名" required><el-input v-model="form.model_name" /></el-form-item>
+            <el-form-item label="模型名" required><el-input v-model="form.model_name" maxlength="200" /></el-form-item>
           </el-col>
           <el-col :span="24">
             <el-form-item :label="form._id ? 'API Key（留空不修改）' : 'API Key'" :required="!form._id">
@@ -186,19 +184,19 @@
             </el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="上下文长度"><el-input-number v-model="form.context_length" :min="1000" :max="10000000" style="width: 100%" /></el-form-item>
+            <el-form-item label="上下文长度（1024-2000000）"><el-input-number v-model="form.context_length" :min="1024" :max="2000000" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="最大输出"><el-input-number v-model="form.max_output_tokens" :min="256" :max="1000000" style="width: 100%" /></el-form-item>
+            <el-form-item label="最大输出（1-128000）"><el-input-number v-model="form.max_output_tokens" :min="1" :max="128000" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="输入单价（每千词元）"><el-input-number v-model="form.input_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+            <el-form-item label="输入单价（每千词元，0-1000）"><el-input-number v-model="form.input_cost_per_1k" :min="0" :max="1000" :step="0.1" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="输出单价（每千词元）"><el-input-number v-model="form.output_cost_per_1k" :min="0" :step="0.1" style="width: 100%" /></el-form-item>
+            <el-form-item label="输出单价（每千词元，0-1000）"><el-input-number v-model="form.output_cost_per_1k" :min="0" :max="1000" :step="0.1" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="超时(秒)"><el-input-number v-model="form.timeout_seconds" :min="5" :max="3600" style="width: 100%" /></el-form-item>
+            <el-form-item label="超时(秒，1-3600)"><el-input-number v-model="form.timeout_seconds" :min="1" :max="3600" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="思考模式">
@@ -224,7 +222,7 @@
             <el-form-item label="最大重试"><el-input-number v-model="form.max_retries" :min="0" :max="5" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
-            <el-form-item label="优先级"><el-input-number v-model="form.priority" :min="1" :max="1000" style="width: 100%" /></el-form-item>
+            <el-form-item label="优先级（-100 到 1000）"><el-input-number v-model="form.priority" :min="-100" :max="1000" style="width: 100%" /></el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="角色">
@@ -250,7 +248,7 @@
     </el-dialog>
 
     <!-- 探测/体检结果 -->
-    <el-dialog v-model="resultVisible" :title="resultTitle" width="620px">
+    <el-dialog v-model="resultVisible" :title="resultTitle" width="min(620px, 94vw)">
       <template v-if="result">
         <el-descriptions :column="2" border size="small">
           <template v-for="(v, k) in result" :key="k">
@@ -274,7 +272,6 @@ import { fmtCost, fmtNum, fmtTime } from '../format'
 import { labelOf, FIELD_LABELS, MODEL_ROLE_LABELS, PROVIDER_LABELS, TASK_TYPE_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 
@@ -296,6 +293,7 @@ const saving = ref(false)
 const keyTouched = ref(false)
 const form = reactive<any>({})
 
+const actingKey = ref('')
 const resultVisible = ref(false)
 const resultTitle = ref('')
 const result = ref<any>(null)
@@ -488,6 +486,11 @@ function openEdit(row: any) {
 }
 
 async function save() {
+  if (saving.value) return
+  if (!String(form.name || '').trim()) { ElMessage.warning('请填写名称'); return }
+  if (!String(form.base_url || '').trim()) { ElMessage.warning('请填写接口地址'); return }
+  if (!String(form.model_name || '').trim()) { ElMessage.warning('请填写模型名'); return }
+  if (!form._id && !String(form.api_key || '').trim()) { ElMessage.warning('请填写 API Key'); return }
   const body: any = {
     name: form.name,
     provider_type: form.provider_type,
@@ -530,57 +533,54 @@ async function save() {
   }
 }
 
+async function runRowAction(row: any, action: string, fn: () => Promise<void>) {
+  if (actingKey.value) return
+  actingKey.value = `${row._id}:${action}`
+  try { await fn() } catch (e) { /* 拦截器已提示 */ } finally { actingKey.value = '' }
+}
+
 async function remove(row: any) {
-  try {
+  await runRowAction(row, 'remove', async () => {
     await del(`/api/models/${row._id}`)
     ElMessage.success('模型配置已删除')
     load()
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
+  })
 }
 
 async function toggleEnabled(row: any) {
-  try {
+  await runRowAction(row, 'toggle', async () => {
     await put(`/api/models/${row._id}`, { enabled: !row.enabled })
     ElMessage.success('已更新启用状态')
     load()
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
+  })
 }
 
 async function makeDefault(row: any) {
-  try {
+  await runRowAction(row, 'default', async () => {
     await put(`/api/models/${row._id}`, { is_default: true })
     ElMessage.success('已设为默认模型')
     load()
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
+  })
 }
 
 async function probe(row: any) {
-  try {
+  await runRowAction(row, 'probe', async () => {
     result.value = await post(`/api/models/${row._id}/probe`)
     resultTitle.value = `能力探测 · ${row.name}`
     resultVisible.value = true
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
+  })
 }
 
 async function health(row: any) {
-  try {
+  await runRowAction(row, 'health', async () => {
     result.value = await post(`/api/models/${row._id}/health`)
     resultTitle.value = `健康检查 · ${row.name}`
     resultVisible.value = true
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
+  })
 }
 
 async function saveAssignments() {
+  if (assignSaving.value) return
   assignSaving.value = true
   try {
     await put('/api/models/assignments', {

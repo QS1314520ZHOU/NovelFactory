@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from datetime import timedelta
@@ -17,6 +18,7 @@ from .attribution import attribution_from_result
 from .db import Database, DuplicateKeyError
 from .market_auto import (MarketFetchError, classify_fetch_error,
                           fetch_public_html, parse_ranking_html)
+from .netguard import is_valid_http_url
 from .utils import new_id, now, serialize
 
 PLATFORMS = ["KDP", "Webnovel", "Dreame"]
@@ -226,16 +228,34 @@ async def ensure_preset_sources(db: Database) -> int:
             inserted += 1
         except DuplicateKeyError:
             continue
-    await db.col("system_settings").insert_one(
-        {"_id": SEED_MARKER_ID, "seeded_at": ts})
+    try:
+        await db.col("system_settings").insert_one(
+            {"_id": SEED_MARKER_ID, "seeded_at": ts})
+    except DuplicateKeyError:
+        pass  # 并发首启另一进程已落标记，不崩
     return inserted
+
+
+_collect_lock = asyncio.Lock()
 
 
 Fetcher = Callable[[str], Awaitable[tuple[str, str]]]
 
 
 async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
-    """采集启用来源公开榜单；单来源失败留痕不编造、不打死整体。"""
+    """采集启用来源公开榜单；单来源失败留痕不编造、不打死整体。
+
+    采集互斥：已有采集在跑时返回 already_running，不并发重复抓。
+    """
+    if _collect_lock.locked():
+        return {"results": [], "inserted": 0, "already_running": True,
+                "collected_at": serialize(now())}
+    async with _collect_lock:
+        return await _collect_locked(db, fetcher=fetcher)
+
+
+async def _collect_locked(db: Database, *,
+                          fetcher: Fetcher | None = None) -> dict:
     await ensure_preset_sources(db)
     fetch = fetcher or (lambda url: fetch_public_html(url))
     sources = [s async for s in db.col("overseas_sources").find(
@@ -295,7 +315,8 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
                     "heat_score": heat_score(rank=it.get("rank"),
                                              rank_delta=rank_delta,
                                              cross_platforms=cross),
-                    "source_url": it.get("source_url") or "",
+                    "source_url": it.get("source_url")
+                    if is_valid_http_url(it.get("source_url") or "") else "",
                     "collected_at": ts, "created_at": ts, "updated_at": ts})
                 inserted += 1
             except DuplicateKeyError:
@@ -571,8 +592,9 @@ async def generate_chapter(db: Database, work_id: str, *,
     beat = next((b for b in beats if b.get("number") == chapter_number),
                 {"title": f"Chapter {chapter_number}", "beat": "",
                  "hook": trope["hook"], "paywall": False})
-    prev = [c for c in work.get("chapters") or []
-            if c["number"] < chapter_number]
+    prev = sorted((c for c in work.get("chapters") or []
+                   if c["number"] < chapter_number),
+                  key=lambda c: c["number"])
     prev_tail = (prev[-1]["text"][-600:] if prev else "")
     caller = llm_caller
     if caller is None:
@@ -612,13 +634,20 @@ async def generate_chapter(db: Database, work_id: str, *,
             stage="overseas_chapter"),
         "created_at": now(),
     }
-    chapters = [c for c in work.get("chapters") or []
-                if c["number"] != chapter_number] + [chapter]
-    chapters.sort(key=lambda c: c["number"])
-    await db.col("overseas_works").update_one(
-        {"_id": work_id},
-        {"$set": {"chapters": chapters, "status": "writing",
-                  "updated_at": now()}})
+    # 原子写章：新章号 $push、已有章号定位替换，并发生成不同章不互丢；
+    # 两步都未命中说明作品已被删除，如实报错不假成功
+    col = db.col("overseas_works")
+    res = await col.update_one(
+        {"_id": work_id, "chapters.number": {"$ne": chapter_number}},
+        {"$push": {"chapters": chapter},
+         "$set": {"status": "writing", "updated_at": now()}})
+    if not res.matched_count:
+        res = await col.update_one(
+            {"_id": work_id, "chapters.number": chapter_number},
+            {"$set": {"chapters.$": chapter, "status": "writing",
+                      "updated_at": now()}})
+    if not res.matched_count:
+        raise ValueError("海外作品不存在（生成期间已被删除），章节未落稿")
     return serialize(chapter)
 
 
@@ -641,11 +670,14 @@ def build_publish_package(work: dict) -> dict:
     """KDP 发布包 + Webnovel/Dreame 差异；正文不带模型归属。"""
     trope = TROPE_BY_KEY[work["trope_key"]]
     outline = work.get("outline") or {}
-    chapters = work.get("chapters") or []
-    manuscript = "\n\n".join(
-        f"{c['title']}\n\n{c['text']}" for c in chapters)
+    chapters = sorted(work.get("chapters") or [],
+                      key=lambda c: c.get("number") or 0)
     blocked = [c["number"] for c in chapters
                if (c.get("compliance") or {}).get("blocked")]
+    # 合规阻断章绝不进发布包正文（只在 blocked_chapters 明示）
+    publishable = [c for c in chapters if c["number"] not in blocked]
+    manuscript = "\n\n".join(
+        f"{c['title']}\n\n{c['text']}" for c in publishable)
     pkg = {
         "platform": work["platform"],
         "title_candidates": outline.get("title_candidates") or [],
@@ -662,8 +694,9 @@ def build_publish_package(work: dict) -> dict:
                           "Kindle Unlimited 需 KDP Select 独家 90 天，"
                           "按 KENP 页数分成，独家期间不得在其他平台上架电子版"),
         "manuscript": manuscript,
-        "chapter_count": len(chapters),
-        "word_count": sum(c.get("word_count") or 0 for c in chapters),
+        "chapter_count": len(publishable),
+        "total_chapter_count": len(chapters),
+        "word_count": sum(c.get("word_count") or 0 for c in publishable),
         "blocked_chapters": blocked,
         "checklist": [
             "人工核对书名/简介/关键词与正文一致，不堆砌无关热词",
@@ -682,7 +715,7 @@ def build_publish_package(work: dict) -> dict:
         },
         "serial_notes": {
             "chapter_words": work.get("chapter_words"),
-            "paywall_chapters": [c["number"] for c in chapters
+            "paywall_chapters": [c["number"] for c in publishable
                                  if c.get("paywall")],
             "cadence": "连载平台建议日更 1 章、固定时间更新，存稿 10 章再开书",
         },
@@ -699,9 +732,11 @@ async def record_performance(db: Database, work_id: str, *,
     entry = {"date": date, "sales": int(sales), "reads": int(reads),
              "revenue_usd": round(float(revenue_usd), 2),
              "recorded_at": now()}
-    await db.col("overseas_works").update_one(
+    res = await db.col("overseas_works").update_one(
         {"_id": work_id},
         {"$push": {"performance": entry}, "$set": {"updated_at": now()}})
+    if not res.matched_count:
+        raise ValueError("海外作品不存在（回填期间已被删除）")
     return serialize(entry)
 
 

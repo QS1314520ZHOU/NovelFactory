@@ -12,7 +12,7 @@
 
     <div class="notice-banner">
       <b>未获得番茄小说平台正式授权：</b>系统仅生成发布包并停留在待发布状态，自动发布一律被拒绝，
-      需人工在官方作者后台发布后回填结果。任何“尝试自动发布”操作都会被后端拒绝。
+      需人工在官方作者后台发布后回填结果。
     </div>
 
     <el-tabs v-model="tab" @tab-change="loadTab">
@@ -27,11 +27,11 @@
             </el-select>
             <el-button type="primary" @click="reloadJobs">查询</el-button>
           </div>
-          <el-table :data="jobs" v-loading="loading">
+          <el-table :data="jobs" v-loading="loading" empty-text="暂无发布任务，点击右上角生成发布包">
             <el-table-column label="任务" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">
-                <el-link type="primary" @click="openJob(row)">{{ row._id }}</el-link>
-                <div class="text-muted">{{ row.project_name || row.project_id }}</div>
+                <el-link type="primary" @click="openJob(row)">发布包任务</el-link>
+                <div class="text-muted">{{ row.project_name || '未关联项目' }}</div>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="160">
@@ -54,7 +54,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !jobs.length" text="暂无发布任务，点击右上角生成发布包" />
           <Pager v-model:page="jobPage" v-model:page-size="jobPageSize" :total="jobTotal" @change="loadJobs" />
         </div>
       </el-tab-pane>
@@ -66,13 +65,13 @@
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
             <el-button type="primary" :loading="prechecking" @click="doPrecheck">全书扫描预检</el-button>
-            <el-button :loading="fixingTitles" @click="doFixTitles">一键改重复标题</el-button>
+            <el-button :loading="fixingTitles" :disabled="prechecking" @click="doFixTitles">一键改重复标题</el-button>
             <el-button @click="exportReport">导出扫描报告</el-button>
           </div>
           <template v-if="precheck">
             <el-alert :type="precheck.all_passed ? 'success' : 'error'" :closable="false"
               :title="precheck.all_passed ? '预检通过' : '预检未通过，不合格项见下表'" style="margin-bottom:12px" />
-            <el-table :data="precheck.items || []" size="small">
+            <el-table :data="precheck.items || []" size="small" max-height="420">
               <el-table-column label="检查项" width="180" prop="label" />
               <el-table-column label="结果" width="90">
                 <template #default="{ row }">
@@ -85,7 +84,7 @@
             </el-table>
             <template v-if="(precheck.duplicate_title_groups || []).length">
               <div class="nf-card-title mt-12">重复标题改名建议（保留最早章）</div>
-              <el-table :data="renameRows" size="small">
+              <el-table :data="renameRows" size="small" max-height="420">
                 <el-table-column label="章节" width="90">
                   <template #default="{ row }">第{{ row.chapter_number }}章</template>
                 </el-table-column>
@@ -94,15 +93,14 @@
                 <el-table-column label="操作" width="170">
                   <template #default="{ row }">
                     <span v-if="row.published" class="muted">已发布，去番茄后台改</span>
-                    <el-button v-else size="small" type="primary" text @click="doRename(row)">按建议改名</el-button>
+                    <el-button v-else size="small" type="primary" text :loading="renamingId === row.chapter_id" :disabled="!!renamingId" @click="doRename(row)">按建议改名</el-button>
                   </template>
                 </el-table-column>
               </el-table>
             </template>
-          </template>
             <template v-if="(precheck.repair_suggestions || []).length">
               <div class="nf-card-title mt-12">修复提示（保留哪章、改哪章、情节怎么改）</div>
-              <el-table :data="precheck.repair_suggestions" size="small">
+              <el-table :data="precheck.repair_suggestions" size="small" max-height="420">
                 <el-table-column label="章节" width="90">
                   <template #default="{ row }">第{{ row.chapter_number }}章</template>
                 </el-table-column>
@@ -110,6 +108,7 @@
                 <el-table-column label="处理" min-width="300" prop="action" show-overflow-tooltip />
               </el-table>
             </template>
+          </template>
           <EmptyHint v-else text="选项目后点全书扫描：重复标题、章号、分卷、字数、错别字、首句、段落、情节重复一次查清" />
         </div>
       </el-tab-pane>
@@ -122,7 +121,8 @@
               :key="s"
               :type="stateTag(String(s))"
               effect="plain"
-              style="cursor: pointer; margin-right: 6px"
+              class="nf-filter-tag"
+              :class="{ 'is-selected': recordFilter.status === String(s) }"
               @click="toggleRecordStatus(String(s))"
             >
               {{ labelOf(STATUS_LABELS, String(s)) }} ({{ n }})
@@ -135,11 +135,11 @@
             </el-select>
             <el-button type="primary" @click="reloadRecords">查询</el-button>
           </div>
-          <el-table :data="records" v-loading="loading">
+          <el-table :data="records" v-loading="loading" empty-text="暂无发布记录">
             <el-table-column label="章节" min-width="170" show-overflow-tooltip>
               <template #default="{ row }">
                 第{{ row.chapter_number ?? '—' }}章
-                <div class="text-muted">{{ row.project_name || row.project_id }}</div>
+                <div class="text-muted">{{ row.project_name || '未关联项目' }}</div>
               </template>
             </el-table-column>
             <el-table-column label="所属卷" width="170" show-overflow-tooltip>
@@ -153,7 +153,7 @@
             </el-table-column>
             <el-table-column label="发布 URL" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">
-                <a v-if="row.url" :href="row.url" target="_blank" style="color: #409eff">{{ row.url }}</a>
+                <a v-if="recordUrl(row)" :href="recordUrl(row)" target="_blank" rel="noopener noreferrer" style="color: #409eff">{{ recordUrl(row) }}</a>
                 <span v-else class="text-muted">—</span>
               </template>
             </el-table-column>
@@ -171,18 +171,16 @@
                 <el-button size="small" type="primary" text @click="copyChapter(row)">复制正文</el-button>
               <el-button size="small" type="success" text @click="openMarkPublished(row)">回填已发布</el-button>
                 <el-button size="small" type="warning" text @click="openMarkFailed(row)">记录失败</el-button>
-                <el-button size="small" type="danger" text @click="attemptAuto(row)">尝试自动发布</el-button>
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !records.length" text="暂无发布记录" />
           <Pager v-model:page="recPage" v-model:page-size="recPageSize" :total="recTotal" @change="loadRecords" />
         </div>
       </el-tab-pane>
     </el-tabs>
 
     <!-- 准备发布包 -->
-    <el-dialog v-model="prepareVisible" title="生成发布包" width="520px">
+    <el-dialog v-model="prepareVisible" title="生成发布包" width="min(520px, 94vw)">
       <el-form label-width="100px">
         <el-form-item label="选择项目" required>
           <el-select v-model="prepareProjectId" filterable>
@@ -198,11 +196,10 @@
     </el-dialog>
 
     <!-- 任务详情 -->
-    <el-dialog v-model="jobVisible" title="发布任务详情" width="860px">
+    <el-dialog v-model="jobVisible" title="发布任务详情" width="min(860px, 94vw)">
       <div v-loading="jobLoading">
         <template v-if="jobDetail">
           <el-descriptions :column="2" border size="small">
-            <el-descriptions-item label="任务 ID" :span="2">{{ jobDetail._id }}</el-descriptions-item>
             <el-descriptions-item label="状态"><StatusTag :value="jobDetail.status" /></el-descriptions-item>
             <el-descriptions-item label="章节数">{{ (jobDetail.records || []).length }}</el-descriptions-item>
             <el-descriptions-item label="包路径" :span="2">{{ jobDetail.package_path || '尚未生成' }}</el-descriptions-item>
@@ -227,7 +224,10 @@
                 <template #default="{ row }">{{ row.title || row.chapter_title || '—' }}</template>
               </el-table-column>
               <el-table-column label="URL" min-width="180" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.url || '—' }}</template>
+                <template #default="{ row }">
+                  <a v-if="recordUrl(row)" :href="recordUrl(row)" target="_blank" rel="noopener noreferrer" style="color: #409eff">{{ recordUrl(row) }}</a>
+                  <span v-else>—</span>
+                </template>
               </el-table-column>
             </el-table>
           </template>
@@ -237,7 +237,7 @@
     </el-dialog>
 
     <!-- 发布包 -->
-    <el-dialog v-model="pkgVisible" title="发布包内容" width="900px">
+    <el-dialog v-model="pkgVisible" title="发布包内容" width="min(900px, 94vw)">
       <div v-loading="pkgLoading">
         <template v-if="pkg">
           <div class="notice-banner">{{ pkg.note || '自动发布不可用，需人工在官方作者后台发布。' }}</div>
@@ -297,7 +297,7 @@
     </el-dialog>
 
     <!-- 回填已发布 -->
-    <el-dialog v-model="markPubVisible" title="回填已发布结果" width="560px">
+    <el-dialog v-model="markPubVisible" title="回填已发布结果" width="min(560px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="发布结果">
           <el-input v-model="markPubForm.result" placeholder="如：已发布、部分发布" />
@@ -313,7 +313,7 @@
     </el-dialog>
 
     <!-- 记录失败 -->
-    <el-dialog v-model="markFailVisible" title="记录发布失败" width="560px">
+    <el-dialog v-model="markFailVisible" title="记录发布失败" width="min(560px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="失败原因" required>
           <el-input v-model="markFailForm.failure_reason" type="textarea" :rows="4" />
@@ -325,22 +325,12 @@
       </template>
     </el-dialog>
 
-    <!-- 自动发布被拒绝 -->
-    <el-dialog v-model="denyVisible" title="自动发布被拒绝" width="640px">
-      <div class="notice-banner" style="white-space: pre-wrap">{{ denyText }}</div>
-      <div class="text-muted">
-        系统不提供任何非官方自动发布能力：请在官方作者后台人工发布后，使用“回填已发布”记录结果。
-      </div>
-      <template #footer>
-        <el-button type="primary" @click="denyVisible = false">我知道了</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
 import { fmtTime, itemsOf, publishText } from '../format'
 import { labelOf, STATUS_LABELS } from '../labels'
@@ -397,32 +387,53 @@ const prechecking = ref(false)
 const fixingTitles = ref(false)
 const renameRows = computed(() => (precheck.value?.duplicate_title_groups || [])
   .flatMap((g: any) => g.rename_suggestions || []))
+const renamingId = ref('')
+function recordUrl(row: any): string {
+  return String(row?.external_url || row?.url || '')
+}
 async function doPrecheck() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  if (prechecking.value) return
   prechecking.value = true
   try { precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck`) }
+  catch (e) { /* 拦截器已提示 */ }
   finally { prechecking.value = false }
 }
 async function doFixTitles() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  if (fixingTitles.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将按建议批量改名重复标题（保留最早章，已发布章节不会改）。确认继续？',
+      '一键改重复标题', { type: 'warning', confirmButtonText: '确认改名', cancelButtonText: '取消' })
+  } catch (e) { return }
   fixingTitles.value = true
   try {
     const r: any = await post(`/api/publishing/projects/${precheckProjectId.value}/fix-duplicate-titles`, {})
     ElMessage.success(`已自动改名 ${(r?.fixed || []).length} 章`)
     await doPrecheck()
-  } finally { fixingTitles.value = false }
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { fixingTitles.value = false }
 }
 async function exportReport() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
   await downloadBlob(`/api/publishing/projects/${precheckProjectId.value}/precheck/report.md`, undefined, 'publish-precheck-report.md')
 }
 async function doRename(row: any) {
-  await post(`/api/publishing/chapters/${row.chapter_id}/rename-title`, { title: row.suggested_title })
-  ElMessage.success('已改名')
-  await doPrecheck()
+  if (renamingId.value) return
+  try {
+    await ElMessageBox.confirm(
+      `第${row.chapter_number}章标题由「${row.old_title}」改为「${row.suggested_title}」？`,
+      '确认改名', { type: 'warning', confirmButtonText: '确认改名', cancelButtonText: '取消' })
+  } catch (e) { return }
+  renamingId.value = String(row.chapter_id || '')
+  try {
+    await post(`/api/publishing/chapters/${row.chapter_id}/rename-title`, { title: row.suggested_title })
+    ElMessage.success('已改名')
+    await doPrecheck()
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { renamingId.value = '' }
 }
-const denyVisible = ref(false)
-const denyText = ref('')
 
 const jobRecordGroups = computed(() => {
   const groups: any[] = []
@@ -477,7 +488,10 @@ function toggleRecordStatus(s: string) {
 
 function loadTab() {
   if (tab.value === 'jobs') loadJobs()
-  else loadRecords()
+  else if (tab.value === 'precheck') {
+    if (!precheckProjectId.value) precheckProjectId.value = store.currentProjectId
+    if (precheckProjectId.value) doPrecheck()
+  } else loadRecords()
 }
 
 async function loadJobs() {
@@ -523,6 +537,7 @@ function openPrepare() {
 }
 
 async function doPrepare() {
+  if (preparing.value) return
   if (!prepareProjectId.value) {
     ElMessage.warning('请选择项目')
     return
@@ -569,6 +584,7 @@ async function openPackage(row: any) {
 }
 
 async function download(row: any) {
+  if (downloading.value) return
   downloading.value = row._id
   try {
     const ok = await downloadBlob(`/api/publishing/jobs/${row._id}/download`, undefined, `publish_${row._id}.zip`)
@@ -586,6 +602,7 @@ function openMarkPublished(row: any) {
 }
 
 async function doMarkPublished() {
+  if (marking.value || !markTarget.value) return
   marking.value = true
   try {
     await post(`/api/publishing/records/${markTarget.value._id}/mark-published`, {
@@ -613,6 +630,7 @@ async function doMarkFailed() {
     ElMessage.warning('请填写失败原因')
     return
   }
+  if (marking.value || !markTarget.value) return
   marking.value = true
   try {
     await post(`/api/publishing/records/${markTarget.value._id}/mark-failed`, {
@@ -628,24 +646,26 @@ async function doMarkFailed() {
   }
 }
 
-async function attemptAuto(row: any) {
-  try {
-    await post(`/api/publishing/records/${row._id}/attempt-auto`, undefined, { silent: true })
-  } catch (e: any) {
-    // 后端必定返回 409；请求已 silent，只用对话框完整展示 detail，不双重提示
-    const detail = e?.response?.data?.detail
-    denyText.value =
-      typeof detail === 'string'
-        ? detail
-        : Array.isArray(detail)
-          ? detail.map((d: any) => d.msg || JSON.stringify(d)).join('\n')
-          : '自动发布不可用：未获得平台正式授权。'
-    denyVisible.value = true
-  }
-}
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    jobFilter.project_id = id || ''
+    recordFilter.project_id = id || ''
+    precheckProjectId.value = id || ''
+    precheck.value = null
+    reloadJobs()
+    reloadRecords()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()
+  if (store.currentProjectId) {
+    jobFilter.project_id = store.currentProjectId
+    recordFilter.project_id = store.currentProjectId
+    precheckProjectId.value = store.currentProjectId
+  }
   loadJobs()
   loadRecords()
 })

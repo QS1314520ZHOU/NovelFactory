@@ -12,7 +12,9 @@
       只用你回填的真实数据校准；样本不足时明示样本量、不下结论。题材权重有界 0.8–1.25、小样本收缩，调整留痕可回滚。
     </div>
 
-    <div class="nf-card" v-if="data">
+        <AnchorNav :items="[{ id: 'nf-sec-sample', label: '样本与校准' }, { id: 'nf-sec-genres', label: '题材与阈值' }, { id: 'nf-sec-models', label: '模型与标题' }, { id: 'nf-sec-records', label: '已回填记录' }, { id: 'nf-sec-adjust', label: '调整记录' }]" />
+    <div class="nf-card" v-if="data" id="nf-sec-sample">
+
       <div class="nf-card-title">样本与校准结论</div>
       <div class="nf-metrics">
         <div class="nf-metric">
@@ -49,9 +51,9 @@
     </div>
 
     <div class="nf-grid-2" v-if="data">
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-genres">
         <div class="nf-card-title">题材真实排行与权重</div>
-        <el-table :data="data.genres || []" size="small" max-height="380">
+        <el-table :data="data.genres || []" size="small" max-height="380" empty-text="暂无真实数据，先回填已发布作品的阅读/完读/收益">
           <el-table-column label="题材" min-width="120" prop="genre" />
           <el-table-column label="作品" width="70" prop="count" />
           <el-table-column label="平均完读" width="100">
@@ -64,7 +66,6 @@
             </template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!loading && !(data.genres || []).length" text="暂无真实数据，先回填已发布作品的阅读/完读/收益" />
         <div class="toolbar" style="margin-top:8px">
           <el-button size="small" :loading="refreshing" @click="refreshWeights">按真实数据重算权重</el-button>
           <span class="text-muted">新选题候选分自动叠加权重，原始分保留可查</span>
@@ -82,12 +83,12 @@
           </div>
           <div class="text-muted">{{ s.reason }}</div>
           <el-button v-if="s.conclusive && s.suggested != null && s.suggested !== s.current"
-                     size="small" type="primary" @click="confirmThreshold(s)">
+                     size="small" type="primary" :disabled="!!actingKey" :loading="actingKey === 'threshold:' + s.setting_key" @click="confirmThreshold(s)">
             确认调整为 {{ s.suggested }} 分
           </el-button>
         </div>
         <div class="nf-card-title" style="margin-top:16px">维度预测力（对完读）</div>
-        <el-table :data="data.dimensions || []" size="small">
+        <el-table :data="data.dimensions || []" size="small" empty-text="暂无维度与完读的配对数据" max-height="420">
           <el-table-column label="维度" min-width="140">
             <template #default="{ row }">{{ dimLabel(row.dimension) }}</template>
           </el-table-column>
@@ -96,14 +97,13 @@
           </el-table-column>
           <el-table-column label="样本" width="80" prop="sample" />
         </el-table>
-        <EmptyHint v-if="!loading && !(data.dimensions || []).length" text="暂无维度与完读的配对数据" />
       </div>
     </div>
 
     <div class="nf-grid-2" v-if="data">
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-models">
         <div class="nf-card-title">模型产出比</div>
-        <el-table :data="data.models || []" size="small" max-height="340">
+        <el-table :data="data.models || []" size="small" max-height="340" empty-text="暂无带模型归属的真实数据">
           <el-table-column label="模型" min-width="150" prop="model_name" show-overflow-tooltip />
           <el-table-column label="作品" width="70" prop="works" />
           <el-table-column label="成本" width="90" prop="total_cost" />
@@ -115,7 +115,6 @@
             <template #default="{ row }">{{ fmtRate(row.publishable_rate) }}</template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!loading && !(data.models || []).length" text="暂无带模型归属的真实数据" />
       </div>
 
       <div class="nf-card">
@@ -123,7 +122,7 @@
         <div class="text-muted" v-if="!data.titles?.conclusive">
           样本 {{ data.titles?.sample ?? 0 }} 篇（需 5 篇以上才下结论），以下仅展示原始统计。
         </div>
-        <el-table :data="titleRows" size="small">
+        <el-table :data="titleRows" size="small" max-height="420">
           <el-table-column label="分组" min-width="150" prop="label" />
           <el-table-column label="篇数" width="80" prop="count" />
           <el-table-column label="平均阅读" width="110" prop="avg_reads" />
@@ -140,9 +139,9 @@
       </div>
     </div>
 
-    <div class="nf-card" v-if="data">
+    <div class="nf-card" v-if="data" id="nf-sec-records">
       <div class="nf-card-title">已回填记录（最新快照）</div>
-      <el-table :data="data.records || []" size="small" max-height="420">
+      <el-table :data="data.records || []" size="small" max-height="420" empty-text="暂无回填记录，发布后把阅读/完读/签约/收益填进来">
         <el-table-column label="类型" width="90">
           <template #default="{ row }">{{ typeLabel(row.work_type) }}</template>
         </el-table-column>
@@ -159,12 +158,11 @@
         <el-table-column label="收益" width="110" prop="revenue" />
         <el-table-column label="来源" min-width="130" prop="source" />
       </el-table>
-      <EmptyHint v-if="!loading && !(data.records || []).length" text="暂无回填记录，发布后把阅读/完读/签约/收益填进来" />
     </div>
 
-    <div class="nf-card" v-if="data">
+    <div class="nf-card" v-if="data" id="nf-sec-adjust">
       <div class="nf-card-title">权重与阈值调整记录</div>
-      <el-table :data="data.adjustments || []" size="small" max-height="320">
+      <el-table :data="data.adjustments || []" size="small" max-height="320" empty-text="暂无调整记录">
         <el-table-column label="时间" min-width="160">
           <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
         </el-table-column>
@@ -174,11 +172,10 @@
         <el-table-column label="说明" min-width="260" prop="note" show-overflow-tooltip />
         <el-table-column label="操作" width="100">
           <template #default="{ row }">
-            <el-button v-if="row.kind !== 'rollback'" size="small" @click="rollback(row)">回滚</el-button>
+            <el-button v-if="row.kind !== 'rollback'" size="small" :disabled="!!actingKey" :loading="actingKey === 'rollback:' + row.id" @click="rollback(row)">回滚</el-button>
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !(data.adjustments || []).length" text="暂无调整记录" />
     </div>
 
     <el-dialog v-model="snapshotVisible" title="回填真实数据" width="min(620px, 94vw)">
@@ -225,7 +222,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="importVisible" title="批量导入真实数据" width="min(760px, 96vw)">
+    <el-dialog v-model="importVisible" title="批量导入真实数据" width="min(760px, 94vw)">
       <div class="text-muted" style="margin-bottom:8px">
         粘贴 CSV 或表格（制表符分隔均可），表头中英文都行，如：类型,标题,题材,阅读量,完读率,签约状态,收益。
         先预览确认，不会静默覆盖已有记录。
@@ -273,7 +270,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post } from '../api'
 import PageHeader from '../components/PageHeader.vue'
-import EmptyHint from '../components/EmptyHint.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -291,6 +288,7 @@ const snap = reactive<any>({
   completion_pct: null, follow_pct: null, signed_status: '',
   revenue: null, note: '',
 })
+const actingKey = ref('')
 const importText = ref('')
 const preview = ref<any>(null)
 const confirmOverwrite = ref(false)
@@ -335,12 +333,21 @@ async function loadAll() {
     ])
     data.value = overview
     works.value = worksRes.works || []
+  } catch (e) {
+    /* 拦截器已提示，保留旧数据不白屏 */
   } finally {
     loading.value = false
   }
 }
 
 function openSnapshot() {
+  snapWorkKey.value = ''
+  Object.assign(snap, {
+    work_type: '', work_id: '', title: '', genre: '', platform: '',
+    date: new Date().toISOString().slice(0, 10), reads: null,
+    completion_pct: null, follow_pct: null, signed_status: '',
+    revenue: null, note: '',
+  })
   snapshotVisible.value = true
 }
 
@@ -355,6 +362,7 @@ function onPickWork(key: string) {
 }
 
 async function saveSnapshot() {
+  if (saving.value) return
   if (!snap.work_type || !snap.work_id) {
     ElMessage.warning('先选择作品')
     return
@@ -372,21 +380,28 @@ async function saveSnapshot() {
     ElMessage.success('真实数据已回填')
     snapshotVisible.value = false
     await loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
   } finally {
     saving.value = false
   }
 }
 
 async function doPreview() {
+  if (previewing.value) return
+  if (!importText.value.trim()) { ElMessage.warning('先粘贴要导入的数据'); return }
   previewing.value = true
   try {
     preview.value = await post('/api/feedback/import/preview', { text: importText.value })
+  } catch (e) {
+    /* 拦截器已提示 */
   } finally {
     previewing.value = false
   }
 }
 
 async function doImport() {
+  if (importing.value || !preview.value?.rows?.length) return
   importing.value = true
   try {
     const res = await post('/api/feedback/import/confirm', {
@@ -396,38 +411,55 @@ async function doImport() {
     importVisible.value = false
     preview.value = null
     await loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
   } finally {
     importing.value = false
   }
 }
 
 async function refreshWeights() {
+  if (refreshing.value) return
   refreshing.value = true
   try {
     await post('/api/feedback/weights/refresh')
     ElMessage.success('题材权重已重算')
     await loadAll()
+  } catch (e) {
+    /* 拦截器已提示 */
   } finally {
     refreshing.value = false
   }
 }
 
 async function confirmThreshold(s: any) {
-  await ElMessageBox.confirm(
-    `${s.label}由 ${s.current} 分调整为 ${s.suggested} 分？依据：${s.reason}`,
-    '确认调整阈值', { type: 'warning' })
-  await post('/api/feedback/threshold/confirm', {
-    setting_key: s.setting_key, value: s.suggested,
-  })
-  ElMessage.success('阈值已生效，可在调整记录回滚')
-  await loadAll()
+  if (actingKey.value) return
+  try {
+    await ElMessageBox.confirm(
+      `${s.label}由 ${s.current} 分调整为 ${s.suggested} 分？依据：${s.reason}`,
+      '确认调整阈值', { type: 'warning' })
+  } catch (e) { return }
+  actingKey.value = 'threshold:' + s.setting_key
+  try {
+    await post('/api/feedback/threshold/confirm', {
+      setting_key: s.setting_key, value: s.suggested,
+    })
+    ElMessage.success('阈值已生效，可在调整记录回滚')
+    await loadAll()
+  } catch (e) { /* 拦截器已提示 */ } finally { actingKey.value = '' }
 }
 
 async function rollback(row: any) {
-  await ElMessageBox.confirm('回滚到这次调整之前？', '确认回滚', { type: 'warning' })
-  await post(`/api/feedback/adjustments/${row.id}/rollback`)
-  ElMessage.success('已回滚')
-  await loadAll()
+  if (actingKey.value) return
+  try {
+    await ElMessageBox.confirm('回滚到这次调整之前？', '确认回滚', { type: 'warning' })
+  } catch (e) { return }
+  actingKey.value = 'rollback:' + row.id
+  try {
+    await post(`/api/feedback/adjustments/${row.id}/rollback`)
+    ElMessage.success('已回滚')
+    await loadAll()
+  } catch (e) { /* 拦截器已提示 */ } finally { actingKey.value = '' }
 }
 
 onMounted(loadAll)

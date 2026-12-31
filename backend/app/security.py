@@ -106,7 +106,17 @@ def redact(text: str, secrets: list[str] | None = None) -> str:
         if s and len(s) >= 6:
             out = out.replace(s, "***REDACTED***")
     import re
-    out = re.sub(r"sk-[A-Za-z0-9_\-]{6,}", "sk-***REDACTED***", out)
+    # 常见厂商密钥前缀（nvapi=NVIDIA、sk-ant/sk-proj、xai/gsk/pplx/hf 等）
+    out = re.sub(
+        r"(?i)\b(?:nvapi|sk-ant|sk-proj|sk|xai|gsk|pplx|hf|ghp|gho|ghu|"
+        r"ghs|ghr|github_pat|AIza|AKIA|ASIA|glpat|dop_v1|sk_live|rk_live)"
+        r"[-_][A-Za-z0-9_\-]{6,}",
+        "***REDACTED***", out)
+    out = re.sub(r"\bAIza[0-9A-Za-z_\-]{20,}", "***REDACTED***", out)
+    out = re.sub(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "***REDACTED***", out)
+    out = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+                 r"(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+                 "***REDACTED***", out)
     out = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)\S+", r"\1***REDACTED***", out)
     out = re.sub(r"(?i)(\bbasic\s+)[A-Za-z0-9+/=]{8,}", r"\1***REDACTED***", out)
     out = re.sub(r"(?i)((?:cookie|set-cookie)\s*[:=]\s*)[^\r\n]+", r"\1***REDACTED***", out)
@@ -133,7 +143,9 @@ def redact_value(value, key: str = ""):
     if _SENSITIVE_KEY is None:
         import re
         _SENSITIVE_KEY = re.compile(
-            r"(?i)api[_-]?key|x-api-key|token|secret|password|passwd|authorization|credential|cookie|execution_token")
+            r"(?i)api[_-]?key|x-api-key|token|secret|password|passwd|"
+            r"authorization|credential|cookie|execution_token|"
+            r"(?:^|_)key$|private[_-]?key")
     if key and _SENSITIVE_KEY.search(key):
         return "***REDACTED***"
     if isinstance(value, dict):
@@ -146,7 +158,12 @@ def redact_value(value, key: str = ""):
 
 
 class RedactingLogFilter:
-    """全局日志脱敏 filter：格式化前对 msg/args 做 redact。"""
+    """全局日志脱敏 filter：msg/args/异常堆栈/stack_info 全脱敏。
+
+    logger.exception 的堆栈由 Formatter 在 filter 之后才拼，异常消息里
+    带的密钥（上游报错回显 key 等）若不处理会原样进日志文件：此处先
+    格式化堆栈、脱敏后写入 exc_text 并清 exc_info，Formatter 直接用它。
+    """
 
     def filter(self, record) -> bool:  # noqa: ANN001
         try:
@@ -154,11 +171,20 @@ class RedactingLogFilter:
                 record.msg = redact(record.msg)
             if record.args:
                 if isinstance(record.args, dict):
-                    record.args = {k: redact(v) if isinstance(v, str) else v
+                    record.args = {k: redact_value(v)
                                    for k, v in record.args.items()}
                 else:
-                    record.args = tuple(
-                        redact(a) if isinstance(a, str) else a for a in record.args)
+                    record.args = tuple(redact_value(a) for a in record.args)
+            if getattr(record, "exc_info", None) and record.exc_info[0]:
+                import traceback
+                text = "".join(traceback.format_exception(
+                    *record.exc_info))
+                record.exc_text = redact(text)
+                record.exc_info = None
+            elif getattr(record, "exc_text", None):
+                record.exc_text = redact(record.exc_text)
+            if getattr(record, "stack_info", None):
+                record.stack_info = redact(record.stack_info)
         except Exception:
             pass
         return True

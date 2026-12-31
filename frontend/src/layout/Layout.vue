@@ -13,10 +13,12 @@
         active-text-color="#ffffff"
         @select="onSelect"
       >
-        <el-menu-item v-for="m in menus" :key="m.path" :index="m.path">
-          <el-icon><component :is="m.icon" /></el-icon>
-          <span>{{ m.title }}</span>
-        </el-menu-item>
+        <el-menu-item-group v-for="g in menuGroups" :key="g.title" :title="g.title">
+          <el-menu-item v-for="m in g.items" :key="m.path" :index="m.path" :title="m.title">
+            <el-icon><component :is="m.icon" /></el-icon>
+            <span>{{ m.title }}</span>
+          </el-menu-item>
+        </el-menu-item-group>
       </el-menu>
     </aside>
 
@@ -26,10 +28,17 @@
           <el-icon :size="22"><Menu /></el-icon>
         </el-button>
         <span class="nf-topbar-title">{{ currentTitle }}</span>
-        <span class="nf-health" :class="healthCls" :title="healthText">
+        <button
+          type="button"
+          class="nf-health"
+          :class="healthCls"
+          :title="`${healthText}（点击重新检查）`"
+          :aria-label="`${healthText}，点击重新检查`"
+          @click="loadHealth"
+        >
           <span class="dot" />
-          {{ healthText }}
-        </span>
+          <span class="nf-health-text">{{ healthText }}</span>
+        </button>
         <span class="spacer" />
         <el-select
           :model-value="store.currentProjectId"
@@ -69,30 +78,58 @@ const drawerOpen = ref(false)
 watch(() => route.path, () => { drawerOpen.value = false })
 function onResize() { if (window.innerWidth > 768) drawerOpen.value = false }
 
-const menus = [
-  { path: '/dashboard', title: '系统总览', icon: 'Odometer' },
-  { path: '/projects', title: '项目列表', icon: 'FolderOpened' },
-  { path: '/project-detail', title: '项目详情', icon: 'Document' },
-  { path: '/toutiao', title: '头条创作', icon: 'TrendCharts' },
-  { path: '/market', title: '市场研究', icon: 'TrendCharts' },
-  { path: '/topics', title: '题材选题', icon: 'Star' },
-  { path: '/bible', title: '故事圣经', icon: 'Reading' },
-  { path: '/characters', title: '人物', icon: 'User' },
-  { path: '/plot', title: '剧情', icon: 'Share' },
-  { path: '/chapters', title: '章节', icon: 'Files' },
-  { path: '/short-stories', title: '短故事', icon: 'Collection' },
-  { path: '/agents', title: '智能体', icon: 'Cpu' },
-  { path: '/tasks', title: '任务中心', icon: 'Operation' },
-  { path: '/reviews', title: '质量审查', icon: 'Stamp' },
-  { path: '/originality', title: '原创性审查', icon: 'MagicStick' },
-  { path: '/compliance', title: '合规审查', icon: 'ShieldChecked' },
-  { path: '/publishing', title: '发布管理', icon: 'Promotion' },
-  { path: '/operations', title: '运营分析', icon: 'DataLine' },
-  { path: '/models', title: '模型管理', icon: 'Platform' },
-  { path: '/costs', title: '成本管理', icon: 'Money' },
-  { path: '/settings', title: '系统配置', icon: 'Setting' },
-  { path: '/logs', title: '日志中心', icon: 'Notebook' },
+const menuGroups = [
+  {
+    title: '总览与项目',
+    items: [
+      { path: '/dashboard', title: '系统总览', icon: 'Odometer' },
+      { path: '/projects', title: '项目列表', icon: 'FolderOpened' },
+      { path: '/project-detail', title: '项目详情', icon: 'Document' },
+    ],
+  },
+  {
+    title: '选题与创作',
+    items: [
+      { path: '/market', title: '市场研究', icon: 'TrendCharts' },
+      { path: '/topics', title: '题材选题', icon: 'Star' },
+      { path: '/bible', title: '故事圣经', icon: 'Reading' },
+      { path: '/characters', title: '人物', icon: 'User' },
+      { path: '/plot', title: '剧情', icon: 'Share' },
+      { path: '/chapters', title: '章节', icon: 'Files' },
+      { path: '/short-stories', title: '短故事', icon: 'Collection' },
+      { path: '/toutiao', title: '头条创作', icon: 'TrendCharts' },
+      { path: '/overseas', title: '海外创作', icon: 'Promotion' },
+    ],
+  },
+  {
+    title: '生产与审查',
+    items: [
+      { path: '/agents', title: '智能体', icon: 'Cpu' },
+      { path: '/tasks', title: '任务中心', icon: 'Operation' },
+      { path: '/reviews', title: '质量审查', icon: 'Stamp' },
+      { path: '/originality', title: '原创性审查', icon: 'MagicStick' },
+      { path: '/compliance', title: '合规审查', icon: 'ShieldChecked' },
+    ],
+  },
+  {
+    title: '发布与运营',
+    items: [
+      { path: '/publishing', title: '发布管理', icon: 'Promotion' },
+      { path: '/operations', title: '运营分析', icon: 'DataLine' },
+      { path: '/feedback', title: '数据闭环', icon: 'Refresh' },
+    ],
+  },
+  {
+    title: '系统',
+    items: [
+      { path: '/models', title: '模型管理', icon: 'Platform' },
+      { path: '/costs', title: '成本管理', icon: 'Money' },
+      { path: '/settings', title: '系统配置', icon: 'Setting' },
+      { path: '/logs', title: '日志中心', icon: 'Notebook' },
+    ],
+  },
 ]
+const menus = menuGroups.flatMap((g) => g.items)
 
 const activeMenu = computed(() => {
   if (route.path.startsWith('/projects/')) return '/project-detail'
@@ -101,6 +138,8 @@ const activeMenu = computed(() => {
 
 const currentTitle = computed(() => {
   if (route.path.startsWith('/projects/')) return '项目详情'
+  const metaTitle = (route.meta as any)?.title
+  if (metaTitle) return String(metaTitle)
   const m = menus.find((x) => x.path === route.path)
   return m ? m.title : '小说生产工厂'
 })
@@ -120,6 +159,10 @@ function onSelect(index: string) {
 
 function onProjectChange(id: string) {
   store.setCurrentProject(id || '')
+  // 在项目详情页切换顶栏项目时，同步跳到新项目详情（页面内 watch 负责重载）
+  if (id && route.path.startsWith('/projects/') && route.path !== `/projects/${id}`) {
+    router.push(`/projects/${id}`)
+  }
 }
 
 const health = ref<any>(null)

@@ -17,7 +17,8 @@
           v-for="s in allStates"
           :key="s"
           :type="stateTag(s)"
-          style="cursor: pointer; margin-right: 6px"
+          class="nf-filter-tag"
+          :class="{ 'is-selected': status === s }"
           effect="plain"
           @click="toggleState(s)"
         >
@@ -36,10 +37,11 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading">
-        <el-table-column label="任务 ID" min-width="180" show-overflow-tooltip>
+      <el-table :data="items" v-loading="loading" empty-text="暂无任务">
+        <el-table-column label="任务" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
-            <el-link type="primary" @click="openDetail(row)">{{ row._id }}</el-link>
+            <el-link type="primary" :title="row._id" @click="openDetail(row)">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}</el-link>
+            <div class="text-muted">{{ row.project_name || '未关联项目' }}</div>
           </template>
         </el-table-column>
         <el-table-column label="类型" width="140"><template #default="{ row }">{{ labelOf(TASK_TYPE_LABELS, row.task_type) }}</template></el-table-column>
@@ -70,30 +72,31 @@
         <el-table-column label="操作" width="310" fixed="right">
           <template #default="{ row }">
             <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
-            <el-button size="small" text :disabled="row.paused" @click="act(row, 'pause')">暂停</el-button>
-            <el-button size="small" text @click="act(row, 'resume')">恢复</el-button>
+            <el-button size="small" text :disabled="!canPause(row) || !!actingKey" :loading="actingKey === row._id + ':pause'" @click="act(row, 'pause')">暂停</el-button>
+            <el-button size="small" text :disabled="!canResume(row) || !!actingKey" :loading="actingKey === row._id + ':resume'" @click="act(row, 'resume')">恢复</el-button>
             <el-button
               size="small"
               :type="row.status === 'FAILED' ? 'primary' : undefined"
               :plain="row.status === 'FAILED'"
+              :disabled="!canRetry(row) || !!actingKey"
+              :loading="actingKey === row._id + ':retry'"
               @click="act(row, 'retry')"
             >重试</el-button>
-            <el-button size="small" type="danger" text @click="act(row, 'cancel')">取消</el-button>
+            <el-button size="small" type="danger" text :disabled="!canCancel(row) || !!actingKey" :loading="actingKey === row._id + ':cancel'" @click="act(row, 'cancel')">取消</el-button>
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无任务" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
     <!-- 详情 -->
-    <el-drawer v-model="detailVisible" :title="`任务详情 ${current?._id || ''}`" size="70%">
+    <el-drawer v-model="detailVisible" title="任务详情" size="min(70%, 94vw)">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="状态"><StatusTag :value="detail.status" /></el-descriptions-item>
             <el-descriptions-item label="类型">{{ labelOf(TASK_TYPE_LABELS, detail.task_type) }}</el-descriptions-item>
-            <el-descriptions-item label="项目">{{ detail.project_name || detail.project_id || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="项目">{{ detail.project_name || '未关联项目' }}</el-descriptions-item>
             <el-descriptions-item label="优先级">{{ detail.priority ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="进度">
               <el-progress :percentage="Math.min(100, Number(detail.progress) || 0)" />
@@ -114,7 +117,7 @@
           <el-alert v-if="detail.status === 'FAILED'" type="error" :closable="false" style="margin-top: 12px">
             <template #title>
               <span>任务已失败：{{ detail.error || '未知原因' }}</span>
-              <el-button size="small" type="primary" style="margin-left: 12px" @click="act(detail, 'retry')">重试任务</el-button>
+              <el-button size="small" type="primary" style="margin-left: 12px" :disabled="!!actingKey" :loading="actingKey === detail._id + ':retry'" @click="act(detail, 'retry')">重试任务</el-button>
             </template>
           </el-alert>
 
@@ -122,7 +125,7 @@
           <JsonBlock :value="detail.payload || {}" />
 
           <div class="nf-card-title mt-12">状态流转日志（{{ (detail.logs || []).length }}）</div>
-          <el-table :data="detail.logs || []" size="small" max-height="260">
+          <el-table :data="detail.logs || []" size="small" max-height="260" empty-text="暂无状态流转日志">
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -136,10 +139,9 @@
               <template #default="{ row }">{{ row.reason || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.logs || []).length" text="暂无状态流转日志" />
 
           <div class="nf-card-title mt-12">智能体运行记录（{{ (detail.runs || []).length }}）</div>
-          <el-table :data="detail.runs || []" size="small" max-height="240">
+          <el-table :data="detail.runs || []" size="small" max-height="240" empty-text="暂无运行记录">
             <el-table-column label="智能体" width="150"><template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template></el-table-column>
             <el-table-column label="阶段" width="130">
               <template #default="{ row }">{{ labelOf(STAGE_LABELS, row.stage) }}</template>
@@ -157,7 +159,6 @@
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.runs || []).length" text="暂无运行记录" />
 
           <ModelSummary
             class="mt-12"
@@ -167,7 +168,7 @@
           />
 
           <div class="nf-card-title mt-12">模型调用（{{ (detail.llm_calls || []).length }}）</div>
-          <el-table :data="detail.llm_calls || []" size="small" max-height="260">
+          <el-table :data="detail.llm_calls || []" size="small" max-height="260" empty-text="暂无模型调用记录">
             <el-table-column label="时间" width="165">
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
@@ -196,13 +197,12 @@
               <template #default="{ row }"><StatusTag :value="row.success" /></template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.llm_calls || []).length" text="暂无模型调用记录" />
         </template>
       </div>
     </el-drawer>
 
     <!-- 新建任务 -->
-    <el-dialog v-model="createVisible" title="新建任务" width="600px">
+    <el-dialog v-model="createVisible" title="新建任务" width="min(600px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="项目" required>
           <el-select v-model="createForm.project_id" filterable placeholder="选择项目">
@@ -214,7 +214,7 @@
             <el-option v-for="t in ['write_chapter', 'plan_novel', 'publish_prepare']" :key="t" :label="labelOf(TASK_TYPE_LABELS, t)" :value="t" />
           </el-select>
         </el-form-item>
-        <el-form-item label="优先级"><el-input-number v-model="createForm.priority" :min="1" :max="10" /></el-form-item>
+        <el-form-item label="优先级（-100 到 1000）"><el-input-number v-model="createForm.priority" :min="-100" :max="1000" /></el-form-item>
         <el-form-item label="幂等键">
           <el-input v-model="createForm.idempotency_key" placeholder="可留空；相同键的任务不会重复创建" />
         </el-form-item>
@@ -231,9 +231,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post } from '../api'
 import { fmtCost, fmtNum, fmtTime, itemsOf } from '../format'
 import { labelOf, AGENT_LABELS, STAGE_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
@@ -241,7 +241,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 import ModelSummary from '../components/ModelSummary.vue'
@@ -257,7 +256,8 @@ const projectId = ref('')
 const taskType = ref('')
 const statusCounts = ref<Record<string, number>>({})
 const states = ref<string[]>([])
-const taskTypes = ['write_chapter', 'plan_novel', 'publish_prepare', 'quality_review', 'originality_review', 'compliance_review']
+// 与后端 agent_tasks.task_type 对齐（审查类是模型调用类型，不是任务类型）
+const taskTypes = ['write_chapter', 'plan_novel', 'publish_prepare', 'write_short_story']
 
 const autoRefresh = ref(true)
 let timer: any = null
@@ -355,7 +355,25 @@ async function openDetail(row: any) {
   }
 }
 
+const actingKey = ref('')
+const IN_PROGRESS = ['PENDING', 'RUNNING', 'REVIEWING', 'REVISING', 'APPROVED', 'ARCHIVED']
+function canPause(row: any) { return IN_PROGRESS.includes(row?.status) && !row?.paused }
+function canResume(row: any) {
+  return row?.status !== 'QUARANTINED' && (!!row?.paused || ['FAILED', 'PENDING'].includes(row?.status))
+}
+function canRetry(row: any) { return ['FAILED', 'PENDING', 'APPROVED', 'ARCHIVED'].includes(row?.status) }
+function canCancel(row: any) { return IN_PROGRESS.includes(row?.status) }
+
 async function act(row: any, action: 'pause' | 'resume' | 'retry' | 'cancel') {
+  if (actingKey.value) return
+  if (action === 'cancel') {
+    try {
+      await ElMessageBox.confirm(
+        `确认取消该${labelOf(TASK_TYPE_LABELS, row.task_type)}任务？进行中的任务将在检查点停止。`,
+        '取消任务', { type: 'warning', confirmButtonText: '确认取消', cancelButtonText: '不取消' })
+    } catch (e) { return }
+  }
+  actingKey.value = `${row._id}:${action}`
   try {
     await post(`/api/tasks/${row._id}/${action}`)
     ElMessage.success(`已执行：${{ pause: '暂停', resume: '恢复', retry: '重试', cancel: '取消' }[action]}`)
@@ -363,6 +381,8 @@ async function act(row: any, action: 'pause' | 'resume' | 'retry' | 'cancel') {
     if (detailVisible.value && current.value?._id === row._id) openDetail(row)
   } catch (e) {
     /* 拦截器已提示（409 会展示原因） */
+  } finally {
+    actingKey.value = ''
   }
 }
 
@@ -378,6 +398,8 @@ function openCreate() {
 }
 
 async function create() {
+  if (creating.value) return
+  if (!createForm.project_id) { ElMessage.warning('请选择项目'); return }
   let payload: any = {}
   try {
     payload = JSON.parse(createForm.payload_text || '{}')
@@ -418,10 +440,26 @@ function stopPoll() {
   }
 }
 
+watch(
+  () => route.query.task_id,
+  (tid) => {
+    search.value = String(tid || '')
+    reload()
+  },
+)
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    reload()
+  },
+)
+
 onMounted(() => {
   store.loadProjects()
   const tid = String(route.query.task_id || '')
   if (tid) search.value = tid
+  if (store.currentProjectId) projectId.value = store.currentProjectId
   load()
   startPoll()
 })

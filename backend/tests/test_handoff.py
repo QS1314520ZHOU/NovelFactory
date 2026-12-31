@@ -423,7 +423,7 @@ async def test_auto_continue_enable_kickstarts_next_chapter(api):
 
 @pytest.mark.anyio
 async def test_auto_continue_enable_recovers_paused_pending_task(api):
-    """已存在的 PENDING 任务若 paused=True/带残留锁，开启续写必须恢复它，否则永远不领取。"""
+    """开启续写只清残留锁，不清用户暂停意图（全面审计定版）。"""
     client, base, db = api["client"], api["api"], api["db"]
     p = await create_project(api, "开启续写恢复暂停任务", target_chapters=10)
     await db.col("chapters").insert_one({
@@ -441,22 +441,22 @@ async def test_auto_continue_enable_recovers_paused_pending_task(api):
         "auto_continue": True, "auto_continue_max_chapters": 5})
     assert r.status_code == 200
     task = await db.col("agent_tasks").find_one({"_id": stale["_id"]})
-    assert task["status"] == "PENDING" and task["paused"] is False
+    assert task["status"] == "PENDING" and task["paused"] is True
     assert task.get("locked_by") is None and task.get("execution_token") is None
     await process_auto_continue_pending(db)
     proj = await db.col("projects").find_one({"_id": p["id"]})
     assert proj.get("auto_continue_pending") is None
     task = await db.col("agent_tasks").find_one({"_id": stale["_id"]})
-    assert task["status"] == "PENDING" and task["paused"] is False
+    assert task["status"] == "PENDING" and task["paused"] is True
     assert await db.col("agent_tasks").count_documents(
         {"project_id": p["id"], "task_type": "write_chapter",
          "payload.chapter_number": 2}) == 1, "恢复旧任务而非重复排新任务"
-    # 直接走 maybe_auto_continue 也能恢复被暂停的下一章任务
+    # maybe_auto_continue 复用既有任务但不擅自取消用户暂停
     await db.col("agent_tasks").update_one(
         {"_id": stale["_id"]}, {"$set": {"paused": True}})
     resumed = await maybe_auto_continue(db, p["id"], 1)
     assert resumed and resumed["_id"] == stale["_id"]
-    assert resumed["paused"] is False
+    assert resumed["paused"] is True
 
 
 @pytest.mark.anyio

@@ -31,7 +31,7 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading" row-key="_id">
+      <el-table :data="items" v-loading="loading" row-key="_id" empty-text="暂无选题候选，点击右上角生成选题">
         <el-table-column type="expand">
           <template #default="{ row }">
             <div style="padding: 12px 20px; background: #f8fafd">
@@ -63,7 +63,7 @@
         <el-table-column label="标题" min-width="200">
           <template #default="{ row }">
             <b>{{ row.title }}</b>
-            <div class="text-muted">{{ row.genre || '—' }} · 第{{ row.round ?? '?' }}轮 · {{ row.batch_id }}</div>
+            <div class="text-muted">{{ row.genre || '—' }} · 第{{ row.round ?? '?' }}轮</div>
             <ModelBadge :source="row" show-missing />
           </template>
         </el-table-column>
@@ -94,12 +94,11 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无选题候选，点击右上角生成选题" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
     <!-- 生成 -->
-    <el-dialog v-model="generateVisible" title="生成选题候选（每轮 10 个）" width="560px">
+    <el-dialog v-model="generateVisible" title="生成选题候选（每轮 10 个）" width="min(560px, 94vw)">
       <el-form label-width="110px">
         <el-form-item label="轮次"><el-input-number v-model="generateForm.round" :min="1" /></el-form-item>
         <el-form-item label="绑定项目">
@@ -116,10 +115,10 @@
     </el-dialog>
 
     <!-- 生成结果 -->
-    <el-dialog v-model="resultVisible" title="生成结果" width="860px">
+    <el-dialog v-model="resultVisible" title="生成结果" width="min(860px, 94vw)">
       <template v-if="generateResult">
         <div class="text-muted" style="margin-bottom: 8px">
-          批次 {{ generateResult.batch_id }}：候选 {{ (generateResult.candidates || []).length }} 个，
+          本轮候选 {{ (generateResult.candidates || []).length }} 个，
           入围 {{ (generateResult.shortlisted || []).length }} 个
         </div>
         <el-table :data="generateResult.shortlisted || []" size="small" max-height="260">
@@ -148,7 +147,7 @@
     </el-dialog>
 
     <!-- 采用 -->
-    <el-dialog v-model="adoptVisible" title="采用选题" width="520px">
+    <el-dialog v-model="adoptVisible" title="采用选题" width="min(520px, 94vw)">
       <div class="text-muted" style="margin-bottom: 10px">
         将采用《{{ adoptTarget?.title }}》（总分 {{ adoptTarget?.total_score ?? '—' }}）。
       </div>
@@ -168,7 +167,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { itemsOf } from '../format'
@@ -177,7 +176,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)
@@ -283,6 +281,14 @@ async function adopt() {
     adopting.value = false
   }
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    reload()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

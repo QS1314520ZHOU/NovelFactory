@@ -1,11 +1,11 @@
 <template>
-  <div style="display: flex; justify-content: flex-end; margin-top: 12px">
+  <div class="nf-pager">
     <el-pagination
       v-model:current-page="page"
       v-model:page-size="pageSize"
       :total="total"
       :page-sizes="pageSizes"
-      layout="total, sizes, prev, pager, next, jumper"
+      :layout="layout" :pager-count="pagerCount"
       background
       @current-change="emitChange"
       @size-change="emitChange"
@@ -14,7 +14,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -40,6 +40,14 @@ const pageSize = computed({
   get: () => props.pageSize,
   set: (v: number) => emit('update:pageSize', v),
 })
+
+const isMobile = ref(typeof window !== 'undefined' && window.innerWidth <= 768)
+function onResize() { isMobile.value = window.innerWidth <= 768 }
+onMounted(() => window.addEventListener('resize', onResize))
+onBeforeUnmount(() => window.removeEventListener('resize', onResize))
+const layout = computed(() =>
+  isMobile.value ? 'prev, pager, next' : 'total, sizes, prev, pager, next, jumper')
+const pagerCount = computed(() => (isMobile.value ? 5 : 7))
 
 function emitChange() {
   emit('change')

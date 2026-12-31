@@ -25,7 +25,7 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading">
+      <el-table :data="items" v-loading="loading" empty-text="暂无审稿记录">
         <el-table-column label="章节" min-width="200" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" @click="openDetail(row)">{{ row.chapter_title || row.chapter_id || '—' }}</el-link>
@@ -60,11 +60,10 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无审稿记录" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
-    <el-dialog v-model="detailVisible" title="审稿详情" width="820px">
+    <el-dialog v-model="detailVisible" title="审稿详情" width="min(820px, 94vw)">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-descriptions :column="2" border size="small">
@@ -109,7 +108,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { get } from '../api'
 import { fmtTime, itemsOf } from '../format'
 import { labelOf, SCORE_LABELS, SEVERITY_LABELS } from '../labels'
@@ -184,6 +183,14 @@ function severityTag(s: string): 'primary' | 'success' | 'warning' | 'danger' | 
 function severityClass(s: string): string {
   return ({ critical: 'nf-diff-removed', major: 'nf-diff-changed', minor: 'nf-diff-equal' } as any)[s] || 'nf-diff-equal'
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    reload()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

@@ -65,7 +65,7 @@
 
         <div class="nf-card">
           <div class="nf-card-title">来源健康</div>
-          <el-table :data="autoStatus?.sources || []" size="small" v-loading="loading">
+          <el-table :data="autoStatus?.sources || []" size="small" v-loading="loading" max-height="420">
             <el-table-column label="来源" min-width="210" show-overflow-tooltip>
               <template #default="{ row }">
                 <div>{{ row.name }} <el-tag v-if="row.is_preset" size="small" type="info">预置</el-tag></div>
@@ -105,7 +105,7 @@
               <span>最新趋势</span>
               <el-button size="small" text type="primary" @click="tab = 'analysis'; loadAnalysis()">查看分析</el-button>
             </div>
-            <el-table :data="(analysis?.genres || []).slice(0, 8)" size="small">
+            <el-table :data="(analysis?.genres || []).slice(0, 8)" size="small" empty-text="暂无趋势数据，点击立即研究主动采集公开榜单">
               <el-table-column label="题材" prop="genre" min-width="110" />
               <el-table-column label="条目" prop="entries" width="70" />
               <el-table-column label="趋势" width="90">
@@ -113,7 +113,6 @@
               </el-table-column>
               <el-table-column label="热度" prop="heat" width="80" />
             </el-table>
-            <EmptyHint v-if="!loading && !(analysis?.genres || []).length" text="暂无趋势数据，点击立即研究主动采集公开榜单" />
             <div v-if="(autoStatus?.rank_movements || []).length" class="text-muted" style="margin-top: 10px">
               排名变化：
               <span v-for="m in autoStatus.rank_movements.slice(0, 5)" :key="m.id">
@@ -145,7 +144,7 @@
             <span>市场研究选题候选（未自动采用）</span>
             <router-link to="/topics"><el-button size="small" text type="primary">去选题池处理</el-button></router-link>
           </div>
-          <el-table :data="autoStatus?.candidates || []" size="small">
+          <el-table :data="autoStatus?.candidates || []" size="small" empty-text="暂无自动选题候选" max-height="420">
             <el-table-column label="方向" prop="title" min-width="220" show-overflow-tooltip />
             <el-table-column label="题材" prop="genre" width="120" />
             <el-table-column label="总分" prop="total_score" width="80" />
@@ -162,7 +161,6 @@
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !(autoStatus?.candidates || []).length" text="暂无自动选题候选" />
         </div>
       </el-tab-pane>
 
@@ -178,7 +176,7 @@
             </el-select>
             <el-button type="primary" @click="reloadEntries">查询</el-button>
           </div>
-          <el-table :data="entries" v-loading="loading">
+          <el-table :data="entries" v-loading="loading" empty-text="暂无市场数据，点击立即研究主动采集公开榜单">
             <el-table-column label="书名" prop="title" min-width="180" show-overflow-tooltip />
             <el-table-column label="作者" prop="author" width="120" show-overflow-tooltip>
               <template #default="{ row }">{{ row.author || '—' }}</template>
@@ -211,7 +209,6 @@
               <template #default="{ row }">{{ fmtTime(row.collected_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !entries.length" text="暂无市场数据，点击立即研究主动采集公开榜单" />
           <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="loadEntries" />
         </div>
       </el-tab-pane>
@@ -222,7 +219,7 @@
             <span>数据来源（{{ sources.length }}）</span>
             <el-button size="small" type="primary" @click="openSource()">新增来源</el-button>
           </div>
-          <el-table :data="sources" v-loading="loading">
+          <el-table :data="sources" v-loading="loading" empty-text="暂无来源">
             <el-table-column label="名称" prop="name" min-width="160" show-overflow-tooltip />
             <el-table-column label="URL" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">{{ row.url || '—' }}</template>
@@ -263,7 +260,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !sources.length" text="暂无来源" />
         </div>
       </el-tab-pane>
 
@@ -332,7 +328,7 @@
 
           <div class="nf-card">
             <div class="nf-card-title">竞争分析</div>
-            <el-table :data="analysis.competition || []" size="small">
+            <el-table :data="analysis.competition || []" size="small" max-height="420">
               <el-table-column label="题材" prop="genre" width="140" />
               <el-table-column label="条目数" prop="entries" width="90" />
               <el-table-column label="占比" width="90">
@@ -360,7 +356,7 @@
             <span>报告列表</span>
             <el-button size="small" type="primary" :loading="generating" @click="generateVisible = true">生成报告</el-button>
           </div>
-          <el-table :data="reports" v-loading="loading">
+          <el-table :data="reports" v-loading="loading" empty-text="暂无报告，点击右上角生成">
             <el-table-column label="标题" prop="title" min-width="220" show-overflow-tooltip />
             <el-table-column label="周期" width="150">
               <template #default="{ row }">{{ row.period || '—' }}</template>
@@ -386,14 +382,13 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !reports.length" text="暂无报告，点击右上角生成" />
           <Pager v-model:page="reportPage" v-model:page-size="reportPageSize" :total="reportTotal" @change="loadReports" />
         </div>
       </el-tab-pane>
     </el-tabs>
 
     <!-- 导入 -->
-    <el-dialog v-model="importVisible" title="导入市场数据 CSV" width="760px">
+    <el-dialog v-model="importVisible" title="导入市场数据 CSV" width="min(760px, 94vw)">
       <el-form label-width="100px">
         <el-form-item label="来源名称">
           <el-input v-model="importForm.source_name" placeholder="如：番茄榜单（不存在会自动创建）" />
@@ -420,7 +415,7 @@
     </el-dialog>
 
     <!-- 导出 -->
-    <el-dialog v-model="exportVisible" title="导出市场数据 CSV" width="820px">
+    <el-dialog v-model="exportVisible" title="导出市场数据 CSV" width="min(820px, 94vw)">
       <template v-if="exportRes">
         <div class="text-muted" style="margin-bottom: 8px">
           共 {{ exportRes.rows }} 行，文件名：{{ exportRes.filename }}
@@ -434,7 +429,7 @@
     </el-dialog>
 
     <!-- 来源编辑 -->
-    <el-dialog v-model="sourceVisible" :title="sourceForm._id ? '编辑来源' : '新增来源'" width="560px">
+    <el-dialog v-model="sourceVisible" :title="sourceForm._id ? '编辑来源' : '新增来源'" width="min(560px, 94vw)">
       <el-form label-width="90px">
         <el-form-item label="名称" required><el-input v-model="sourceForm.name" /></el-form-item>
         <el-form-item label="URL"><el-input v-model="sourceForm.url" placeholder="可留空" /></el-form-item>
@@ -462,7 +457,7 @@
     </el-dialog>
 
     <!-- 合规采集 -->
-    <el-dialog v-model="collectVisible" title="合规采集公开页面（遵守 robots.txt，不登录、不采个人信息）" width="640px">
+    <el-dialog v-model="collectVisible" title="合规采集公开页面（遵守 robots.txt，不登录、不采个人信息）" width="min(640px, 94vw)">
       <el-form label-width="100px">
         <el-form-item label="页面 URL" required>
           <el-input v-model="collectForm.url" placeholder="http(s)://..." />
@@ -479,7 +474,7 @@
     </el-dialog>
 
     <!-- 生成报告 -->
-    <el-dialog v-model="generateVisible" title="生成市场研究报告" width="520px">
+    <el-dialog v-model="generateVisible" title="生成市场研究报告" width="min(520px, 94vw)">
       <el-form label-width="100px">
         <el-form-item label="时间范围(天)"><el-input-number v-model="reportForm.days" :min="1" :max="365" /></el-form-item>
         <el-form-item label="样本上限"><el-input-number v-model="reportForm.limit" :min="1" :max="200" /></el-form-item>
@@ -492,7 +487,7 @@
     </el-dialog>
 
     <!-- 报告详情 -->
-    <el-dialog v-model="reportVisible" title="市场报告详情" width="880px">
+    <el-dialog v-model="reportVisible" title="市场报告详情" width="min(880px, 94vw)">
       <div v-if="report">
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="标题" :span="2">{{ report.title || '—' }}</el-descriptions-item>

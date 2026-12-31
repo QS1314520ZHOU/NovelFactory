@@ -14,9 +14,8 @@ from pydantic import BaseModel, Field
 
 from .. import short_story as ss
 from ..attribution import ensure_attribution, model_summary
-from ..db import Database
+from ..db import Database, DuplicateKeyError
 from ..deps import get_db, ok
-from ..production import enqueue_task
 from ..utils import new_id, now, page_args, paged, serialize
 
 router = APIRouter(prefix="/short-stories", tags=["short-stories"])
@@ -50,6 +49,9 @@ class SubmissionMetricsIn(BaseModel):
     reads: float | None = Field(default=None, ge=0)
     signed: bool | None = None
     income: float | None = Field(default=None, ge=0)
+    # 前端字段名为 revenue，与 income 同义双收双写
+    revenue: float | None = Field(default=None, ge=0)
+    earnings: float | None = Field(default=None, ge=0)
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -316,22 +318,27 @@ async def cleanup_miscreated_toutiao(payload: CleanupIn,
         if sid not in eligible:
             skipped.append(sid)
             continue
-        # 取消活跃生成任务，防删后 worker 继续写
+        # 先墓碑归档（条件写：仍未投稿才动）再取消任务：worker 的
+        # fencing 写回随即失效，防删后继续写/复活；竞态下已投稿跳过
+        tomb = await db.col("short_stories").update_one(
+            {"_id": sid, "status": {"$ne": "archived"},
+             "submission_status": {"$nin": ["submitted", "signed"]}},
+            {"$set": {"status": "archived", "active_task_id": None,
+                      "updated_at": now()}})
+        if not tomb.matched_count:
+            skipped.append(sid)
+            continue
         await db.col("agent_tasks").update_many(
             {"task_type": "write_short_story", "payload.story_id": sid,
              "status": {"$in": ACTIVE_TASK_STATUSES}},
             {"$set": {"cancel_requested": True, "updated_at": now()}})
-        if payload.action == "archive":
-            await db.col("short_stories").update_one(
-                {"_id": sid},
-                {"$set": {"status": "archived", "active_task_id": None,
-                          "updated_at": now()}})
-        else:
-            await db.col("short_story_versions").delete_many(
-                {"story_id": sid})
-            for col in ("agent_tasks", "task_logs", "agent_runs"):
-                await db.col(col).delete_many({"project_id": sid})
-            await db.col("short_stories").delete_one({"_id": sid})
+        if payload.action == "delete":
+            for _ in range(2):  # 删故事前后各扫一遍子集合，防竞态孤儿
+                await db.col("short_story_versions").delete_many(
+                    {"story_id": sid})
+                for col in ("agent_tasks", "task_logs", "agent_runs"):
+                    await db.col(col).delete_many({"project_id": sid})
+                await db.col("short_stories").delete_one({"_id": sid})
             await db.col("topic_candidates").update_many(
                 {"short_story_id": sid},
                 {"$unset": {"short_story_id": "", "short_story_at": ""},
@@ -448,8 +455,14 @@ async def update_short_story(story_id: str, payload: ShortStoryUpdate,
             clean["status"] = "draft"
             clean["elimination"] = None
     clean["updated_at"] = now()
-    await db.col("short_stories").update_one({"_id": story_id},
-                                             {"$set": clean})
+    query: dict = {"_id": story_id,
+                   "status": {"$nin": list(ss.ACTIVE_STATUSES)}}
+    if story.get("updated_at") is not None:
+        query["updated_at"] = story["updated_at"]
+    res = await db.col("short_stories").update_one(query, {"$set": clean})
+    if not res.matched_count:
+        raise HTTPException(status_code=409,
+                            detail="短故事刚被更新或已开始生成，请刷新后重试")
     story = await _get_story(db, story_id)
     task = await _latest_task(db, story_id)
     return ok(ss.serialize_story(story, detail=True, task=task),
@@ -463,16 +476,27 @@ async def delete_short_story(story_id: str, db: Database = Depends(get_db)):
             or await _active_task(db, story_id):
         raise HTTPException(status_code=409,
                             detail="短故事生成中不可删除，请先取消任务")
+    # 先墓碑归档占位（条件写防与生成认领竞态），再删子集合与故事，
+    # 最后二次清扫竞态期间可能落的子记录，无孤儿
+    tomb = await db.col("short_stories").update_one(
+        {"_id": story_id, "status": {"$nin": list(ss.ACTIVE_STATUSES)}},
+        {"$set": {"status": "archived", "active_task_id": None,
+                  "updated_at": now()}})
+    if not tomb.matched_count:
+        raise HTTPException(status_code=409,
+                            detail="短故事生成中不可删除，请先取消任务")
     removed = {}
-    res = await db.col("short_story_versions").delete_many(
-        {"story_id": story_id})
-    if res.deleted_count:
-        removed["short_story_versions"] = res.deleted_count
-    for col in ("agent_tasks", "task_logs", "agent_runs"):
-        res = await db.col(col).delete_many({"project_id": story_id})
+    for _ in range(2):
+        res = await db.col("short_story_versions").delete_many(
+            {"story_id": story_id})
         if res.deleted_count:
-            removed[col] = res.deleted_count
-    await db.col("short_stories").delete_one({"_id": story_id})
+            removed["short_story_versions"] = \
+                removed.get("short_story_versions", 0) + res.deleted_count
+        for col in ("agent_tasks", "task_logs", "agent_runs"):
+            res = await db.col(col).delete_many({"project_id": story_id})
+            if res.deleted_count:
+                removed[col] = removed.get(col, 0) + res.deleted_count
+        await db.col("short_stories").delete_one({"_id": story_id})
     await db.log("short_story", f"删除短故事《{story.get('title')}》",
                  level="WARNING", project_id=story_id, removed=removed)
     return ok({"removed": removed}, "短故事已删除")
@@ -493,45 +517,92 @@ async def generate_short_story(story_id: str,
     resume = not regenerate and bool(
         story.get("outline") or story.get("content")
         or story.get("generation_segments"))
-    updates = {"status": "queued", "error": None, "updated_at": now()}
+    # 断点检查点入队前先取，任务文档一次落库带 checkpoint，
+    # worker 领到即带断点（旧流程入队后补写 checkpoint 有竞态窗口）
+    prev_cp: dict = {}
+    if resume:
+        prev = await db.col("agent_tasks").find_one(
+            {"project_id": story_id, "task_type": "write_short_story",
+             "checkpoint": {"$exists": True}},
+            sort=[("created_at", -1)])
+        prev_cp = dict((prev or {}).get("checkpoint") or {})
+        if prev_cp.get("stage") in (None, "done"):
+            prev_cp = {}
+        elif prev_cp.get("stage") in ("failed", "eliminated"):
+            prev_cp = {**prev_cp, "stage":
+                       "review" if prev_cp.get("current_content")
+                       else "generating", "rework_count": 0}
+    task_id = new_id("task_")
+    updates = {"status": "queued", "error": None, "updated_at": now(),
+               "active_task_id": task_id}
     if not resume:
         updates.update({"stage": "outline",
                         "progress": {"stage": "outline", "percent": 5,
-                                     "segments_done": 0, "segments_total": 5}})
+                                     "segments_done": 0,
+                                     "segments_total": 5}})
     if regenerate:
-        # 重新生成：清大纲/分段/淘汰标记，旧版本保留可查
         updates.update({"outline": None, "setting_card": None,
                         "generation_segments": {}, "generation_key": None,
                         "elimination": None, "ready_at": None})
-    await db.col("short_stories").update_one({"_id": story_id},
-                                             {"$set": updates})
-    task, created = await enqueue_task(
-        db, story_id, "write_short_story", {"story_id": story_id},
-        priority=6, agent="orchestrator")
-    if created and resume:
-        # 失败可恢复：复制上一任务检查点（大纲/分段/当前稿/轮次），
-        # 从断点或压缩状态续，不从头烧调用
-        prev = await db.col("agent_tasks").find_one(
-            {"project_id": story_id, "task_type": "write_short_story",
-             "_id": {"$ne": task["_id"]},
-             "checkpoint": {"$exists": True}},
-            sort=[("created_at", -1)])
-        prev_cp = (prev or {}).get("checkpoint") or {}
-        if prev_cp.get("stage") not in (None, "done"):
-            if prev_cp.get("stage") in ("failed", "eliminated"):
-                prev_cp = {**prev_cp, "stage":
-                           "review" if prev_cp.get("current_content")
-                           else "generating", "rework_count": 0}
-            await db.col("agent_tasks").update_one(
-                {"_id": task["_id"]}, {"$set": {"checkpoint": prev_cp}})
-            task = {**task, "checkpoint": prev_cp}
-    await db.col("short_stories").update_one(
-        {"_id": story_id}, {"$set": {"active_task_id": task["_id"],
-                                     "updated_at": now()}})
+    # 原子认领故事（CAS 状态+updated_at）：并发 generate 只有一个胜出，
+    # 胜者 active_task_id 预指向将插入的任务，worker fencing 天然匹配
+    claim_q: dict = {"_id": story_id, "status": story.get("status")}
+    if story.get("updated_at") is not None:
+        claim_q["updated_at"] = story["updated_at"]
+    claim = await db.col("short_stories").update_one(
+        claim_q, {"$set": updates})
+    if not claim.matched_count:
+        active = await _active_task(db, story_id)
+        if active:
+            fresh = await _get_story(db, story_id)
+            return ok({"task": serialize(active), "created": False,
+                       "story": ss.serialize_story(fresh)},
+                      "已有活跃生成任务，已防重复入队")
+        raise HTTPException(status_code=409,
+                            detail="短故事状态刚变化，请刷新后重试")
+    settings = await db.get_settings()
+    task = {
+        "_id": task_id, "project_id": story_id,
+        "task_type": "write_short_story", "status": "PENDING",
+        "priority": 6, "payload": {"story_id": story_id},
+        "checkpoint": prev_cp, "progress": 0, "attempts": 0,
+        "max_attempts": 3, "rework_count": 0,
+        "max_rework": int(settings.get("max_rework_rounds", 3) or 3),
+        "max_rework_explicit": False, "execution_token": None,
+        "paused": False, "cancel_requested": False, "locked_by": None,
+        "lease_expires_at": None, "error": None, "result": None,
+        "cost": 0.0, "tokens": 0,
+        "idempotency_key": f"short-story:{task_id}",
+        "parent_task_id": None, "agent": "orchestrator",
+        "created_at": now(), "updated_at": now(),
+        "started_at": None, "finished_at": None, "resume_count": 0,
+    }
+    try:
+        await db.col("agent_tasks").insert_one(task)
+    except DuplicateKeyError:
+        # 活跃任务唯一索引兜底：回滚认领，返回胜者任务
+        await db.col("short_stories").update_one(
+            {"_id": story_id, "active_task_id": task_id},
+            {"$set": {"active_task_id": None,
+                      "status": story.get("status"),
+                      "updated_at": now()}})
+        active = await _active_task(db, story_id)
+        if active:
+            fresh = await _get_story(db, story_id)
+            return ok({"task": serialize(active), "created": False,
+                       "story": ss.serialize_story(fresh)},
+                      "已有活跃生成任务，已防重复入队")
+        raise HTTPException(status_code=409,
+                            detail="生成任务入队冲突，请刷新后重试")
+    await db.col("task_logs").insert_one({
+        "_id": new_id("tlog_"), "task_id": task_id,
+        "project_id": story_id, "from_status": None,
+        "to_status": "PENDING", "reason": "创建任务：短故事生产",
+        "created_at": now()})
     story = await _get_story(db, story_id)
-    return ok({"task": serialize(task), "created": created,
+    return ok({"task": serialize(task), "created": True,
                "story": ss.serialize_story(story)},
-              "短故事生成任务已入队" if created else "已有活跃生成任务")
+              "短故事生成任务已入队")
 
 
 @router.post("/{story_id}/submission-status")
@@ -577,10 +648,18 @@ async def update_submission_status(story_id: str,
         updates["stage"] = "data_review"
     if payload.metrics is not None:
         metrics = dict(story.get("submission_metrics") or {})
-        for key in ("reads", "signed", "income", "note"):
+        for key in ("reads", "signed", "note"):
             value = getattr(payload.metrics, key)
             if value is not None:
                 metrics[key] = value
+        revenue = payload.metrics.revenue
+        if revenue is None:
+            revenue = payload.metrics.income
+        if revenue is None:
+            revenue = payload.metrics.earnings
+        if revenue is not None:
+            metrics["income"] = revenue
+            metrics["revenue"] = revenue
         metrics["updated_at"] = now()
         updates["submission_metrics"] = metrics
         updates["stage"] = "data_review"
@@ -593,8 +672,13 @@ async def update_submission_status(story_id: str,
                                 if payload.metrics is not None else None),
                     "at": now()})
     updates["submission_history"] = history[-50:]
-    await db.col("short_stories").update_one({"_id": story_id},
-                                             {"$set": updates})
+    query = {"_id": story_id}
+    if story.get("updated_at") is not None:
+        query["updated_at"] = story["updated_at"]
+    res = await db.col("short_stories").update_one(query, {"$set": updates})
+    if not res.matched_count:
+        raise HTTPException(status_code=409,
+                            detail="短故事刚被更新，请刷新后重试")
     story = await _get_story(db, story_id)
     task = await _latest_task(db, story_id)
     return ok(ss.serialize_story(story, detail=True, task=task),

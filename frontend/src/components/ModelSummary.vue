@@ -160,7 +160,7 @@ function fmtLatency(ms: number): string {
   border-radius: 4px;
   background: #fdf6ec;
   color: #b88230;
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.6;
   white-space: nowrap;
 }

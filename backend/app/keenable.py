@@ -1,10 +1,13 @@
 """Keenable MCP 网页搜索，供市场研究模型共享。"""
+import json
 import os
 
 import httpx
 
 from . import config
 from .security import decrypt_secret
+
+MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 def _key() -> str:
@@ -25,12 +28,38 @@ async def market_search(focus: list[str]) -> str:
                "params": {"name": "search_web_pages", "arguments": {
                    "query": query, "max_results": 5,
                    "objective": "查找近期公开可核实的番茄小说短故事榜单和题材趋势。优先采用有日期和原始出处的页面。"}}}
-    async with httpx.AsyncClient(timeout=45) as client:
-        response = await client.post("https://api.keenable.ai/mcp", headers=headers, json=payload)
-        response.raise_for_status()
-        data = response.json()
+    # trust_env=False：不吃环境代理（防代理劫持带 key 请求）；
+    # follow_redirects=False：不跟随重定向（防带 key 跳第三方/内网）；
+    # 流式限大小：异常网关超大 body 不撑爆内存。
+    async with httpx.AsyncClient(timeout=45, trust_env=False,
+                                 follow_redirects=False) as client:
+        async with client.stream("POST", "https://api.keenable.ai/mcp",
+                                 headers=headers, json=payload) as response:
+            if response.status_code >= 400:
+                return ""
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    return ""
+                chunks.append(chunk)
+            raw = b"".join(chunks).decode("utf-8", "replace")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                try:
+                    data = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+    if not isinstance(data, dict):
+        return ""
     result = data.get("result") or {}
-    if result.get("isError") or data.get("error"):
+    if not isinstance(result, dict) or result.get("isError") \
+            or data.get("error"):
         return ""
     return "\n".join(c.get("text", "") for c in result.get("content", [])
-                     if c.get("type") == "text")[:6000]
+                     if isinstance(c, dict) and c.get("type") == "text")[:6000]

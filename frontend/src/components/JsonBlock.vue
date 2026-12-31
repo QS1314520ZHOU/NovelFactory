@@ -1,15 +1,14 @@
 <template>
-  <div style="position: relative">
-    <el-button
-      size="small"
-      text
-      type="primary"
-      style="position: absolute; right: 6px; top: 6px; z-index: 2"
-      @click="copy"
-    >
-      {{ copied ? '已复制' : '复制' }}
-    </el-button>
-    <pre class="nf-json">{{ text }}</pre>
+  <div class="nf-json-wrap">
+    <div class="nf-json-head">
+      <el-button size="small" text type="primary" @click="expanded = !expanded">
+        {{ expanded ? '收起详情' : (title || '展开详情') }}
+      </el-button>
+      <el-button v-if="expanded" size="small" text type="primary" @click="copy">
+        {{ copied ? '已复制' : '复制' }}
+      </el-button>
+    </div>
+    <pre v-if="expanded" class="nf-json">{{ text }}</pre>
   </div>
 </template>
 
@@ -17,8 +16,12 @@
 import { computed, ref } from 'vue'
 import { copyText } from '../clipboard'
 
-const props = defineProps<{ value: any }>()
+const props = withDefaults(defineProps<{ value: any; title?: string; defaultExpanded?: boolean }>(), {
+  title: '',
+  defaultExpanded: false,
+})
 
+const expanded = ref(props.defaultExpanded)
 const text = computed(() => {
   try {
     return JSON.stringify(props.value ?? null, null, 2)
@@ -35,3 +38,12 @@ async function copy() {
   }
 }
 </script>
+
+<style scoped>
+.nf-json-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+}
+</style>

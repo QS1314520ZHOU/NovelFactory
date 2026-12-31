@@ -92,19 +92,46 @@ def parse_dt(s: str | datetime | None) -> datetime | None:
         return None
 
 
+_INTERNAL_FIELDS = {
+    "shingle_hashes", "shingle_backfilled", "applied_memory_ids",
+    "execution_token", "api_key_enc", "api_key", "_plain_key",
+    "generation_segments", "generation_key", "dedupe_key", "snapshot_key",
+    "toutiao_dedupe_key", "topic_dedupe_key", "active_key",
+    "idempotency_key", "_deduplicated",
+}
+_PATH_FIELDS = {"archive_path", "package_path", "zip_path", "dir",
+                "data_dir", "archive_dir", "export_dir", "package_dir",
+                "backup_dir", "log_dir"}
+
+
+def relativize_path(value: Any) -> Any:
+    """绝对路径对外只保留 data/ 起的相对段（无则文件名），不泄本机目录。"""
+    if not isinstance(value, str) or not value:
+        return value
+    norm = value.replace("\\", "/")
+    if not (norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm)):
+        return value
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if "data" in parts:
+        return "/".join(parts[parts.index("data"):])
+    return parts[-1] if parts else value
+
+
 def serialize(doc: Any) -> Any:
-    """把 Mongo 文档转换为可 JSON 序列化的结构（_id -> id，datetime -> ISO）。"""
+    """把 Mongo 文档转换为可 JSON 序列化的结构（_id -> id，datetime -> ISO）。
+
+    内部去重/租约/密钥字段不下发；路径字段相对化，不泄本机绝对路径。
+    """
     if doc is None:
         return None
-    if isinstance(doc, list):
+    if isinstance(doc, (list, tuple)):
         return [serialize(d) for d in doc]
     if isinstance(doc, datetime):
         return iso(doc)
     if isinstance(doc, dict):
         out = {}
         for k, v in doc.items():
-            if k in ("shingle_hashes", "shingle_backfilled", "applied_memory_ids",
-                     "execution_token", "api_key_enc", "_plain_key", "generation_segments"):
+            if k in _INTERNAL_FIELDS or str(k).startswith("_plain"):
                 continue  # 内部/敏感字段不下发
             if k == "checkpoint" and isinstance(v, dict):
                 # 只下发检查点摘要，不回全文（正文/pending_issues 等体积大且含内部状态）
@@ -114,7 +141,8 @@ def serialize(doc: Any) -> Any:
                             if v.get(ck) is not None}
                 continue
             key = "id" if k == "_id" else k
-            out[key] = serialize(v)
+            out[key] = relativize_path(v) if k in _PATH_FIELDS \
+                else serialize(v)
         return out
     if isinstance(doc, float):
         return doc if math.isfinite(doc) else None
@@ -398,8 +426,18 @@ def language_profile(text: str) -> dict:
 
 
 # ---------------- CSV ----------------
-def parse_csv_text(csv_text: str) -> list[dict]:
-    """解析 CSV；格式损坏（NUL 字节/引号未闭合等）抛 ValueError 供接口转 400。"""
+MAX_CSV_ROWS = 5000
+MAX_CSV_TEXT_CHARS = 4_000_000
+
+
+def parse_csv_text(csv_text: str, *, max_rows: int = MAX_CSV_ROWS,
+                   max_chars: int = MAX_CSV_TEXT_CHARS) -> list[dict]:
+    """解析 CSV；边读边停（超行数/超长立即报错，不全量载入再判）。
+
+    格式损坏（NUL 字节/引号未闭合/单字段超限等）抛 ValueError 转 400。
+    """
+    if len(csv_text or "") > max_chars:
+        raise ValueError(f"CSV 内容过长（上限 {max_chars} 字符），请分批导入")
     csv_text = (csv_text or "").lstrip("\ufeff")
     if "\x00" in csv_text:
         raise ValueError("CSV 包含非法空字节")
@@ -407,10 +445,12 @@ def parse_csv_text(csv_text: str) -> list[dict]:
         reader = csv.DictReader(io.StringIO(csv_text), strict=True)
         rows = []
         for row in reader:
-            clean = {(k or "").strip(): (v or "").strip()
+            clean = {(k or "").strip().lstrip("\ufeff"): (v or "").strip()
                      for k, v in row.items() if k is not None}
             if any(clean.values()):
                 rows.append(clean)
+                if len(rows) > max_rows:
+                    raise ValueError(f"单次导入最多 {max_rows} 行，请分批导入")
     except csv.Error as e:
         raise ValueError(f"CSV 格式无效：{e}") from e
     return rows
@@ -425,13 +465,16 @@ def to_csv_text(rows: list[dict], columns: list[str]) -> str:
         for c in columns:
             v = r.get(c, "")
             flat[c] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
-            # CSV 公式注入防护：以 = + - @ 或制表/回车开头的文本单元格加单引号前缀，
-            # 避免在 Excel/WPS 中被当作公式执行（纯数字负数不处理）
-            if isinstance(flat[c], str) and flat[c][:1] in ("=", "+", "-", "@", "\t", "\r"):
-                try:
-                    float(flat[c])
-                except ValueError:
-                    flat[c] = "'" + flat[c]
+            # CSV 公式注入防护：剥掉前导 BOM/空格/制表/回车后以 = + - @
+            # 开头（Excel 会忽略前导空白仍执行公式）加单引号前缀；
+            # 纯数字（含负数）不处理
+            if isinstance(flat[c], str):
+                probe = flat[c].lstrip("\ufeff \t\r\n")
+                if probe[:1] in ("=", "+", "-", "@", "|", "%"):
+                    try:
+                        float(probe)
+                    except ValueError:
+                        flat[c] = "'" + flat[c].lstrip("\ufeff")
         w.writerow(flat)
     return buf.getvalue()
 

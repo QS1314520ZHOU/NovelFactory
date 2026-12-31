@@ -19,10 +19,10 @@ from ..db import Database, backup_database
 from ..deps import get_db, get_worker, ok
 from ..llm import health_check, probe_model
 from ..netguard import validate_model_base_url
-from ..security import encrypt_secret, mask_key
+from ..security import encrypt_secret, mask_key, redact, redact_value
 from ..utils import (cost_match, iso, local_date_str, local_day_start_utc,
-                     local_tz_offset, new_id, now, page_args, paged, serialize,
-                     setting_cn)
+                     local_tz_offset, new_id, now, page_args, paged,
+                     relativize_path, serialize, setting_cn)
 from ..worker import Worker
 
 router = APIRouter(tags=["system"])
@@ -66,7 +66,9 @@ async def health(db: Database = Depends(get_db), worker: Worker = Depends(get_wo
                "worker": {"running": bool(worker._loop_task and not worker._loop_task.done()),
                           "last_tick_at": iso(worker.last_tick_at)},
                "auto_publish_available": False, "publish_mode": "manual_export",
-               "index_errors": db.index_errors,
+               # 索引错误可能带连接串/主机信息，脱敏截断后才下发
+               "index_errors": [redact(str(e))[:200]
+                                for e in (db.index_errors or [])],
                "time": iso(now()), "version": "1.0.0"})
 
 
@@ -101,7 +103,7 @@ async def dashboard(db: Database = Depends(get_db), worker: Worker = Depends(get
                          "chapters": pc[0]["n"] if pc else 0, "words": pc[0]["words"] if pc else 0,
                          "cost": round(p_cost[0]["cost"], 6) if p_cost else 0.0, "updated_at": iso(p.get("updated_at"))})
     models = [public_model(m) async for m in db.col("model_configs").find({}).sort("priority", 1)]
-    recent_logs = [serialize(l) async for l in db.col("system_logs").find({}).sort("created_at", -1).limit(10)]
+    recent_logs = [redact_value(serialize(l)) async for l in db.col("system_logs").find({}).sort("created_at", -1).limit(10)]
     recent_tasks = []
     async for t in db.col("agent_tasks").find({}, {"checkpoint": 0}).sort("created_at", -1).limit(8):
         item = serialize(t)
@@ -200,7 +202,8 @@ async def list_agent_runs(page: int = 1, page_size: int = 15, project_id: str = 
     async for r in db.col("agent_runs").find(q).sort("created_at", -1).skip(skip).limit(limit):
         if not (r.get("model_attribution") or {}).get("model_name") and r.get("model_name"):
             r["model_attribution"] = attribution_from_usage(r, agent=r.get("agent") or "")
-        items.append(serialize(r))
+        # agent_runs 输入/输出/错误可能回显密钥，整行递归脱敏
+        items.append(redact_value(serialize(r)))
     return ok(paged(items, total, page, page_size))
 
 
@@ -597,6 +600,19 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                 clean_assign[kk] = vv
             out[k] = clean_assign
             continue
+        if k == "feedback_genre_weights":
+            # dict 型配置显式校验（旧逻辑落空分支被静默丢弃）
+            from ..feedback import sanitize_weights
+            if not isinstance(v, dict):
+                raise HTTPException(status_code=400,
+                                    detail="题材权重必须是对象")
+            clean_w = sanitize_weights(v)
+            if len(clean_w) != len(v):
+                raise HTTPException(
+                    status_code=400,
+                    detail="题材权重含无效项（题材名为空或权重非有限数字）")
+            out[k] = clean_w
+            continue
         if k == "default_model_id":
             if v is not None and not isinstance(v, str):
                 raise HTTPException(status_code=400, detail="默认模型必须是模型 ID 字符串")
@@ -642,6 +658,10 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("自动备份间隔（分钟） 需在 30-10080 之间")
                 if k == "market_auto_interval_hours" and not 1 <= iv <= 720:
                     raise ValueError("市场研究间隔（小时） 需在 1-720 之间")
+                if k == "toutiao_collect_interval_hours" and not 1 <= iv <= 72:
+                    raise ValueError("头条采集间隔（小时） 需在 1-72 之间")
+                if k == "overseas_collect_interval_hours" and not 1 <= iv <= 720:
+                    raise ValueError("海外采集间隔（小时） 需在 1-720 之间")
                 if k == "initial_plan_chapters" and not 0 <= iv <= 1000:
                     raise ValueError("初始计划章节数 需在 0-1000 之间")
                 if k == "score_guard_decline_chapters" and not 2 <= iv <= 10:
@@ -685,6 +705,8 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                 if not isinstance(v, str):
                     raise ValueError("必须是文本")
                 out[k] = v
+            else:
+                raise ValueError("该配置项不支持直接修改")
         except (TypeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=f"配置项「{setting_cn(k)}」无效：{e}")
     merged = {**settings, **out}
@@ -709,9 +731,11 @@ async def get_settings(db: Database = Depends(get_db)):
     return ok({"settings": s, "models": models, "task_types": TASK_TYPES, "agents": config.AGENT_ROLES,
                "publish_policy": {"auto_publish_available": False, "mode": "manual_export",
                                   "note": "仅支持生成发布包与人工回填发布结果；不提供任何非官方自动发布能力。"},
-               "paths": {"data_dir": str(config.DATA_DIR), "archive_dir": str(config.ARCHIVE_DIR),
-                         "export_dir": str(config.EXPORT_DIR), "package_dir": str(config.PACKAGE_DIR),
-                         "backup_dir": str(config.BACKUP_DIR)}})
+               "paths": {"data_dir": relativize_path(str(config.DATA_DIR)),
+                         "archive_dir": relativize_path(str(config.ARCHIVE_DIR)),
+                         "export_dir": relativize_path(str(config.EXPORT_DIR)),
+                         "package_dir": relativize_path(str(config.PACKAGE_DIR)),
+                         "backup_dir": relativize_path(str(config.BACKUP_DIR))}})
 
 
 @router.put("/settings")
@@ -762,7 +786,7 @@ async def list_logs(page: int = 1, page_size: int = 25, category: str = "", leve
         q["message"] = {"$regex": re.escape(search), "$options": "i"}
     total = await db.col("system_logs").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = [serialize(l) async for l in db.col("system_logs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
+    items = [redact_value(serialize(l)) async for l in db.col("system_logs").find(q).sort("created_at", -1).skip(skip).limit(limit)]
     data = paged(items, total, page, page_size)
     data["facets"] = {"categories": sorted(await db.col("system_logs").distinct("category")), "levels": ["INFO", "WARNING", "ERROR"]}
     return ok(data)
@@ -787,6 +811,8 @@ async def list_transitions(page: int = 1, page_size: int = 25, task_id: str = ""
 async def create_backup(db: Database = Depends(get_db)):
     res = await backup_database(db)
     await db.log("backup", f"创建数据库备份：{res['documents']} 条文档，{res['size_bytes']} 字节")
+    if isinstance(res, dict) and res.get("path"):
+        res = {**res, "path": relativize_path(str(res["path"]))}
     return ok(res, "备份已创建")
 
 
@@ -803,9 +829,22 @@ async def restore_backup(payload: RestoreIn, db: Database = Depends(get_db)):
     name = payload.filename.strip()
     if not name or "/" in name or "\\" in name or name.startswith("."):
         raise HTTPException(status_code=400, detail="备份文件名不合法")
+    backup_path = config.BACKUP_DIR / name
+    if backup_path.is_file():
+        import os as _os
+        try:
+            cap = int(_os.environ.get("NF_RESTORE_MAX_BYTES",
+                                      str(512 * 1024 * 1024)))
+        except ValueError:
+            cap = 512 * 1024 * 1024
+        if backup_path.stat().st_size > cap:
+            raise HTTPException(
+                status_code=400,
+                detail=f"备份文件过大（上限 {cap // (1024 * 1024)}MB），"
+                       "拒绝恢复以防撑爆内存")
     from ..db import restore_database
     try:
-        res = await restore_database(db, config.BACKUP_DIR / name)
+        res = await restore_database(db, backup_path)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     await db.log("backup", f"数据库已从备份恢复：{name}（{res['documents']} 条文档）",
@@ -845,4 +884,5 @@ async def list_backups():
     for f in sorted(config.BACKUP_DIR.glob("novel_factory_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         st = f.stat()
         files.append({"name": f.name, "size_bytes": st.st_size, "created_at": iso(__import__("datetime").datetime.fromtimestamp(st.st_mtime, tz=__import__("datetime").timezone.utc))})
-    return ok({"items": files, "total": len(files), "backup_dir": str(config.BACKUP_DIR)})
+    return ok({"items": files, "total": len(files),
+               "backup_dir": relativize_path(str(config.BACKUP_DIR))})

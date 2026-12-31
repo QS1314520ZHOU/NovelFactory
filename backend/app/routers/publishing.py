@@ -16,6 +16,7 @@ from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
                           prepare_publish_job, publish_precheck,
                           precheck_report_markdown, rename_chapter_title,
                           zip_package)
+from ..netguard import validate_http_url
 from ..utils import page_args, paged, serialize
 from ..volumes import chapter_volume_fields, project_volumes
 
@@ -30,7 +31,10 @@ class PrepareIn(BaseModel):
 class MarkPublishedIn(BaseModel):
     published_at: str | None = None
     result: str | None = None
+    # 发布 URL 三名兼容：前端 url / 落库 external_url / published_url
     url: str | None = None
+    external_url: str | None = None
+    published_url: str | None = None
 
 
 class MarkFailedIn(BaseModel):
@@ -179,6 +183,8 @@ async def list_records(page: int = 1, page_size: int = 15, project_id: str = "",
     items = []
     async for r in db.col("publishing_records").find(q).sort([("created_at", -1), ("chapter_number", 1)]).skip(skip).limit(limit):
         item = serialize(r)
+        item["url"] = item.get("external_url")
+        item["published_url"] = item.get("external_url")
         p = await db.col("projects").find_one({"_id": r.get("project_id")}, {"name": 1, "volumes": 1})
         item["project_name"] = (p or {}).get("name", "")
         item.update(chapter_volume_fields(project_volumes(p), r.get("chapter_number")))
@@ -195,16 +201,30 @@ async def get_record(record_id: str, db: Database = Depends(get_db)):
     r = await db.col("publishing_records").find_one({"_id": record_id})
     if not r:
         raise HTTPException(status_code=404, detail="发布记录不存在")
-    return ok(serialize(r))
+    out = serialize(r)
+    out["url"] = out.get("external_url")
+    out["published_url"] = out.get("external_url")
+    return ok(out)
 
 
 @router.post("/records/{record_id}/mark-published")
 async def mark_record_published(record_id: str, payload: MarkPublishedIn, db: Database = Depends(get_db)):
+    raw_url = payload.url or payload.external_url or payload.published_url
     try:
-        r = await mark_published(db, record_id, payload.model_dump())
+        url = validate_http_url(raw_url or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400,
+                            detail=f"发布链接不合法：{e}")
+    data = payload.model_dump()
+    data["url"] = url or None
+    try:
+        r = await mark_published(db, record_id, data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return ok(serialize(r), "已回填发布结果")
+    out = serialize(r)
+    out["url"] = out.get("external_url")
+    out["published_url"] = out.get("external_url")
+    return ok(out, "已回填发布结果")
 
 
 @router.post("/records/{record_id}/mark-failed")

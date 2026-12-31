@@ -4,23 +4,24 @@
       <template #actions>
         <el-button :loading="collecting" @click="doCollect">立即采集</el-button>
         <el-button :loading="topicing" @click="doTopics">热点转选题</el-button>
-        <el-button type="primary" @click="workVisible = true">新建发布包</el-button>
+        <el-button type="primary" @click="openNewWork">新建发布包</el-button>
       </template>
     </PageHeader>
 
     <div class="notice-banner">{{ data?.note || '仅采集公开榜单元数据，robots 合规；发布包人工发布。' }}</div>
 
-    <div class="nf-card">
-      <div class="nf-card-title">关注领域（热度权重加倍）</div>
+        <AnchorNav :items="[{ id: 'nf-sec-focus', label: '关注领域' }, { id: 'nf-sec-heat', label: '领域热度' }, { id: 'nf-sec-entries', label: '热点趋势' }, { id: 'nf-sec-candidates', label: '选题候选' }, { id: 'nf-sec-works', label: '创作发布包' }]" />
+    <div class="nf-card" id="nf-sec-focus">
+    <div class="nf-card-title">关注领域（热度权重加倍）</div>
       <el-checkbox-group v-model="focus" @change="saveFocus">
         <el-checkbox v-for="d in data?.all_domains || []" :key="d" :value="d">{{ d }}</el-checkbox>
       </el-checkbox-group>
     </div>
 
     <div class="nf-grid-2">
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-heat">
         <div class="nf-card-title">领域热度排行</div>
-        <el-table :data="data?.domains || []" size="small">
+        <el-table :data="data?.domains || []" size="small" empty-text="暂无热度数据，点立即采集" max-height="420">
           <el-table-column label="领域" width="90">
             <template #default="{ row }">{{ row.domain }}<el-tag v-if="row.focused" size="small" type="success" style="margin-left:6px">关注</el-tag></template>
           </el-table-column>
@@ -28,7 +29,6 @@
           <el-table-column label="条目" width="70" prop="count" />
           <el-table-column label="最热事件" min-width="160" prop="top_title" show-overflow-tooltip />
         </el-table>
-        <EmptyHint v-if="!loading && !(data?.domains || []).length" text="暂无热度数据，点立即采集" />
       </div>
 
       <div class="nf-card">
@@ -56,7 +56,7 @@
 
     <div class="nf-card">
       <div class="nf-card-title">热点趋势</div>
-      <el-table :data="data?.entries || []" size="small" max-height="420">
+      <el-table :data="data?.entries || []" size="small" max-height="420" empty-text="暂无热点条目，采集失败会留痕不编造">
         <el-table-column label="热度分" width="90" prop="heat_score" />
         <el-table-column label="事件" min-width="220" prop="title" show-overflow-tooltip />
         <el-table-column label="平台" width="80" prop="platform" />
@@ -74,20 +74,18 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !(data?.entries || []).length" text="暂无热点条目，采集失败会留痕不编造" />
     </div>
 
     <div class="nf-grid-2">
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-candidates">
         <div class="nf-card-title">热点选题候选</div>
-        <el-table :data="data?.candidates || []" size="small" max-height="360">
+        <el-table :data="data?.candidates || []" size="small" max-height="360" empty-text="暂无候选，点热点转选题生成四类选题">
           <el-table-column label="选题" min-width="200" prop="title" show-overflow-tooltip />
           <el-table-column label="分数" width="80" prop="total_score" />
           <el-table-column label="状态" width="90">
             <template #default="{ row }">{{ labelOf(STATUS_LABELS, row.status, row.status) }}</template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!loading && !(data?.candidates || []).length" text="暂无候选，点热点转选题生成四类选题" />
       </div>
 
       <div class="nf-card">
@@ -103,8 +101,8 @@
           <template v-if="w.status === 'ready'">
             <div class="text-muted">标题候选：{{ (w.package?.titles || []).join(' / ') }}</div>
             <div class="toolbar">
-              <el-button size="small" @click="copyText(w.package?.body || '', '正文已复制')">复制正文</el-button>
-              <el-button size="small" @click="copyText((w.package?.titles || [])[0] || '', '标题已复制')">复制标题</el-button>
+              <el-button size="small" :disabled="!w.package?.body" @click="copyText(w.package?.body || '', '正文已复制')">复制正文</el-button>
+              <el-button size="small" :disabled="!(w.package?.titles || [])[0]" @click="copyText((w.package?.titles || [])[0] || '', '标题已复制')">复制标题</el-button>
             </div>
             <div class="text-muted">{{ w.package?.source_note }}</div>
           </template>
@@ -118,7 +116,7 @@
 
     <el-dialog v-model="workVisible" title="新建头条发布包" width="min(560px, 94vw)">
       <el-form label-width="90px">
-        <el-form-item label="标题"><el-input v-model="workForm.title" maxlength="80" /></el-form-item>
+        <el-form-item label="标题" required><el-input v-model="workForm.title" maxlength="80" placeholder="必填，最多 80 字" /></el-form-item>
         <el-form-item label="热点事件"><el-input v-model="workForm.event_title" maxlength="200" /></el-form-item>
         <el-form-item label="领域">
           <el-select v-model="workForm.domain">
@@ -147,6 +145,7 @@ import { get, post, put } from '../api'
 import { copyText } from '../clipboard'
 import { labelOf, STATUS_LABELS } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 
 const loading = ref(false)
@@ -166,11 +165,13 @@ async function load() {
   } catch { /* 拦截器已提示 */ } finally { loading.value = false }
 }
 async function doCollect() {
+  if (collecting.value) return
   collecting.value = true
   try { await post('/api/toutiao/collect'); ElMessage.success('采集完成'); await load() }
   catch { /* 拦截器已提示 */ } finally { collecting.value = false }
 }
 async function doTopics() {
+  if (topicing.value) return
   topicing.value = true
   try {
     const r: any = await post('/api/toutiao/topics', { top_n: 5 })
@@ -186,6 +187,10 @@ async function toggleSource(row: any, enabled: any) {
   try { await put(`/api/toutiao/sources/${row.id}`, { enabled: !!enabled }); await load() }
   catch { /* 拦截器已提示 */ }
 }
+function openNewWork() {
+  Object.assign(workForm, { title: '', event_title: '', domain: '综合', work_type: 'article', source_url: '' })
+  workVisible.value = true
+}
 function openWork(row: any, type: string) {
   workForm.title = row.title
   workForm.event_title = row.title
@@ -195,6 +200,8 @@ function openWork(row: any, type: string) {
   workVisible.value = true
 }
 async function doWork() {
+  if (working.value) return
+  if (!workForm.title.trim()) { ElMessage.warning('请填写标题'); return }
   working.value = true
   try {
     await post('/api/toutiao/works', { ...workForm })

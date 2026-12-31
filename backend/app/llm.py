@@ -386,34 +386,81 @@ _call_reservations: dict[str, dict] = {}
 
 
 async def _reserve_call(task_id: str | None, limit: int, db: Database) -> bool:
-    """进程内原子预留一次调用额度（含并行审查），防并发超限。"""
+    """DB 原子预留一次调用额度（跨进程）：agent_tasks 计数器条件递增。
+
+    计数按预算窗口（call_budget_started_at）隔离；首次预留以窗口内
+    已落账用量为基数初始化（CAS，防并发初始化互相覆盖）。预留成功后
+    即使落账失败也保守计数不退还（防落账失败绕过上限重复烧钱）。
+    任务文档不存在（外部调用）时回退进程内预留。
+    """
     if not task_id or limit <= 0:
         return True
-    # 清理空闲条目防预留表无界增长（锁被占用=有等待者，不清）
-    for stale in [k for k, v in _call_reservations.items()
-                  if k != task_id and v["inflight"] == 0 and not v["lock"].locked()]:
-        _call_reservations.pop(stale, None)
-    slot = _call_reservations.setdefault(task_id, {"lock": asyncio.Lock(), "inflight": 0})
-    async with slot["lock"]:
+    task_doc = await db.col("agent_tasks").find_one(
+        {"_id": task_id},
+        {"call_budget_started_at": 1, "llm_call_count": 1,
+         "llm_call_count_window": 1})
+    if task_doc is None:
+        for stale in [k for k, v in _call_reservations.items()
+                      if k != task_id and v["inflight"] == 0
+                      and not v["lock"].locked()]:
+            _call_reservations.pop(stale, None)
+        slot = _call_reservations.setdefault(
+            task_id, {"lock": asyncio.Lock(), "inflight": 0})
+        async with slot["lock"]:
+            used = await db.col("model_usage").count_documents(
+                {"task_id": task_id})
+            if used + slot["inflight"] >= limit:
+                return False
+            slot["inflight"] += 1
+            return True
+    window_dt = task_doc.get("call_budget_started_at")
+    window = iso(window_dt) if window_dt else "none"
+    if task_doc.get("llm_call_count_window") != window:
         query: dict = {"task_id": task_id}
-        # 人工重试开新预算窗口：只计窗口内调用，历史用量保留不删，
-        # 否则达上限后重试同一任务会立刻再次达上限、无法恢复
-        task_doc = await db.col("agent_tasks").find_one(
-            {"_id": task_id}, {"call_budget_started_at": 1})
-        window = (task_doc or {}).get("call_budget_started_at")
-        if window:
-            query["created_at"] = {"$gte": window}
-        used = await db.col("model_usage").count_documents(query)
-        if used + slot["inflight"] >= limit:
-            return False
-        slot["inflight"] += 1
-        return True
+        if window_dt:
+            query["created_at"] = {"$gte": window_dt}
+        base = await db.col("model_usage").count_documents(query)
+        # CAS 初始化：仅当窗口标记仍是读到的旧值才写入基数
+        old_window = task_doc.get("llm_call_count_window")
+        init_q: dict = {"_id": task_id}
+        init_q["llm_call_count_window"] = old_window if old_window is not None \
+            else {"$exists": False}
+        await db.col("agent_tasks").update_one(
+            init_q, {"$set": {"llm_call_count": base,
+                              "llm_call_count_window": window}})
+    from pymongo import ReturnDocument as _RD
+    reserved = await db.col("agent_tasks").find_one_and_update(
+        {"_id": task_id, "llm_call_count_window": window,
+         "llm_call_count": {"$lt": limit}},
+        {"$inc": {"llm_call_count": 1}}, return_document=_RD.AFTER)
+    return reserved is not None
 
 
 def _release_call(task_id: str | None) -> None:
+    # DB 预留不退还（保守计数：落账失败/取消都已可能产生费用）；
+    # 仅回退路径的进程内 inflight 需要释放。
     if task_id and task_id in _call_reservations:
         slot = _call_reservations[task_id]
         slot["inflight"] = max(0, slot["inflight"] - 1)
+
+
+async def _claim_probe_slot(db: Database, cfg: dict, kind: str,
+                            interval_seconds: float) -> bool:
+    """probe/health 限流：同模型同类检测最小间隔，DB CAS 跨进程生效。"""
+    from datetime import timedelta as _td
+    field = f"{kind}_claimed_at"
+    cutoff = now() - _td(seconds=interval_seconds)
+    res = await db.col("model_configs").find_one_and_update(
+        {"_id": cfg.get("_id"),
+         "$or": [{field: None}, {field: {"$exists": False}},
+                 {field: {"$lt": cutoff}}]},
+        {"$set": {field: now()}})
+    if res is not None:
+        return True
+    # 模型文档不存在（临时 cfg）时不阻断
+    exists = await db.col("model_configs").find_one(
+        {"_id": cfg.get("_id")}, {"_id": 1})
+    return exists is None
 
 
 async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[dict],
@@ -605,9 +652,14 @@ async def probe_model(db: Database, cfg: dict) -> dict:
     result: dict[str, Any] = {"supports_json_mode": False, "supports_tool_calls": False,
                               "supports_streaming": False, "reachable": False, "latency_ms": None, "error": None}
     try:
-        await _check_budget(db, None, estimate_cost=_cost(cfg, 200, 200))
+        # probe 含基础/JSON/工具/流式至多 4 次真实调用，按总量预估预算
+        await _check_budget(db, None, estimate_cost=_cost(cfg, 800, 800))
     except BudgetExceeded as e:
         result["error"] = f"费用预算已达上限，探测未执行：{e}"
+        return result
+    if not await _claim_probe_slot(db, cfg, "probe", 30):
+        result["error"] = "模型探测过于频繁（同模型 30 秒内只允许一次），请稍后再试"
+        result["rate_limited"] = True
         return result
     started = time.perf_counter()
     try:
@@ -720,6 +772,10 @@ async def health_check(db: Database, cfg: dict) -> dict:
         await _check_budget(db, None, estimate_cost=_cost(cfg, 50, 50))
     except BudgetExceeded as e:
         return {"healthy": False, "error": f"费用预算已达上限，健康检查未执行：{e}",
+                "checked_at": iso(now())}
+    if not await _claim_probe_slot(db, cfg, "health", 10):
+        return {"healthy": False, "rate_limited": True,
+                "error": "健康检查过于频繁（同模型 10 秒内只允许一次），请稍后再试",
                 "checked_at": iso(now())}
     try:
         await asyncio.to_thread(validate_model_base_url, cfg.get("base_url") or "",

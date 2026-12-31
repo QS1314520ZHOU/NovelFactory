@@ -165,42 +165,106 @@ async def topic_agent(db: Database, *, project_id: str | None, market_report: di
 
 
 async def adopt_topic(db: Database, candidate_id: str, project_id: str | None = None) -> dict:
+    """采用选题：原子认领防并发孤儿/覆盖。
+
+    - 已 adopted 到同一项目：幂等返回，不覆盖项目字段/状态（防 writing 被打回 planning）；
+    - 已 adopted 到其他项目：拒绝；
+    - 认领时先把目标 project_id 写到候选（CAS），再建项目：中途崩溃重试
+      复用同一 project_id，不产生孤儿项目；项目不存在则按认领 id 补建。
+    """
     cand = await db.col("topic_candidates").find_one({"_id": candidate_id})
     if not cand:
         raise ValueError("候选题材不存在")
-    if project_id is None:
-        if cand.get("project_id"):
-            project_id = cand["project_id"]
+    if cand.get("status") == "adopted" and cand.get("project_id"):
+        if project_id and project_id != cand["project_id"]:
+            raise ValueError("该选题已被其他项目采用")
+        proj = await db.col("projects").find_one({"_id": cand["project_id"]})
+        if proj:
+            return proj
+        project_id = cand["project_id"]  # 项目丢失：按原 id 补建，不新建孤儿
+    target_id = project_id or cand.get("project_id") or new_id("proj_")
+    claim = new_id("adopt_")
+    claimed = await db.col("topic_candidates").find_one_and_update(
+        {"_id": candidate_id, "status": {"$ne": "adopted"},
+         "$or": [{"project_id": None}, {"project_id": {"$exists": False}},
+                 {"project_id": target_id}]},
+        {"$set": {"project_id": target_id, "adopt_claim": claim,
+                  "updated_at": now()}})
+    if claimed is None:
+        # 并发胜者已认领/采用：回查其结果
+        fresh = await db.col("topic_candidates").find_one({"_id": candidate_id})
+        if fresh and fresh.get("project_id"):
+            if project_id and project_id != fresh["project_id"]:
+                raise ValueError("该选题已被其他项目采用")
+            proj = await db.col("projects").find_one({"_id": fresh["project_id"]})
+            if proj:
+                return proj
+            target_id = fresh["project_id"]
+            claim = fresh.get("adopt_claim") or claim
         else:
-            project_id = new_id("proj_")
-            await db.col("projects").insert_one({
-                "_id": project_id, "name": f"未命名作品-{new_id()[:6]}", "genre": cand.get("genre", ""),
-                "description": cand.get("premise", ""), "target_audience": cand.get("target_audience", ""),
-                "status": "planning", "total_outline": "", "style_guide": "", "target_chapters": 200,
-                "cost_limit": 0.0, "model_overrides": {}, "volumes": default_volumes(), "volumes_manual": False, "auto_continue": False,
-                "auto_continue_max_chapters": 10, "auto_continue_count": 0,
-                "auto_continue_stop_reason": None, "created_at": now(), "updated_at": now(),
-            })
-    proj = await db.col("projects").find_one({"_id": project_id})
+            raise ValueError("选题采用冲突，请重试")
+    proj = await db.col("projects").find_one({"_id": target_id})
+    created = False
     if not proj:
-        raise ValueError("项目不存在")
+        try:
+            await db.col("projects").insert_one({
+                "_id": target_id, "name": f"未命名作品-{new_id()[:6]}",
+                "genre": cand.get("genre", ""),
+                "description": cand.get("premise", ""),
+                "target_audience": cand.get("target_audience", ""),
+                "status": "planning", "total_outline": "", "style_guide": "",
+                "target_chapters": 200, "cost_limit": 0.0, "model_overrides": {},
+                "volumes": default_volumes(), "volumes_manual": False,
+                "auto_continue": False, "auto_continue_max_chapters": 10,
+                "auto_continue_count": 0, "auto_continue_stop_reason": None,
+                "adopted_candidate_id": candidate_id,
+                "created_at": now(), "updated_at": now()})
+            created = True
+        except DuplicateKeyError:
+            proj = await db.col("projects").find_one({"_id": target_id})
+            if not proj:
+                raise
+        proj = await db.col("projects").find_one({"_id": target_id})
+    if project_id and not created and proj.get("adopted_candidate_id") \
+            and proj["adopted_candidate_id"] != candidate_id:
+        raise ValueError("该项目已采用其他选题")
     name = (cand.get("title") or proj.get("name") or "未命名作品")[:40]
-    desc = cand.get("premise", "")
-    await db.col("projects").update_one({"_id": project_id}, {"$set": {
-        "name": name, "genre": cand.get("genre", ""), "description": desc,
-        "target_audience": cand.get("target_audience", ""),
-        "topic": {"candidate_id": candidate_id, "title": name, "core_conflict": cand.get("core_conflict", ""),
-                  "hook": cand.get("hook", ""), "protagonist": cand.get("protagonist", ""),
-                  "originality_notes": cand.get("originality_notes", "")},
-        "status": "planning", "updated_at": now()}})
-    await db.col("topic_candidates").update_one({"_id": candidate_id}, {"$set": {
-        "status": "adopted", "project_id": project_id, "updated_at": now()}})
-    # 同批次其余候选题标记为未入选，避免重复采用
+    # 只在新建/未采用选题时写选题字段；状态只允许 draft/planning -> planning，
+    # 不把已进入 writing 等状态的项目打回、不覆盖人工改名（同名冲突保留原名）
+    if created or not proj.get("topic"):
+        updates = {"genre": cand.get("genre", ""),
+                   "description": cand.get("premise", ""),
+                   "target_audience": cand.get("target_audience", ""),
+                   "adopted_candidate_id": candidate_id,
+                   "topic": {"candidate_id": candidate_id, "title": name,
+                             "core_conflict": cand.get("core_conflict", ""),
+                             "hook": cand.get("hook", ""),
+                             "protagonist": cand.get("protagonist", ""),
+                             "originality_notes": cand.get("originality_notes", "")},
+                   "updated_at": now()}
+        if proj.get("status") in (None, "draft", "planning"):
+            updates["status"] = "planning"
+        try:
+            await db.col("projects").update_one(
+                {"_id": target_id}, {"$set": {**updates, "name": name}})
+        except DuplicateKeyError:
+            await db.col("projects").update_one(
+                {"_id": target_id}, {"$set": updates})
+    res = await db.col("topic_candidates").update_one(
+        {"_id": candidate_id, "project_id": target_id},
+        {"$set": {"status": "adopted", "updated_at": now()},
+         "$unset": {"adopt_claim": ""}})
+    if res.matched_count == 0:
+        fresh = await db.col("topic_candidates").find_one({"_id": candidate_id})
+        if not fresh or fresh.get("project_id") != target_id:
+            raise ValueError("选题采用冲突，请重试")
     await db.col("topic_candidates").update_many(
-        {"batch_id": cand.get("batch_id"), "_id": {"$ne": candidate_id}, "status": "shortlisted"},
+        {"batch_id": cand.get("batch_id"), "_id": {"$ne": candidate_id},
+         "status": "shortlisted"},
         {"$set": {"status": "rejected", "updated_at": now()}})
-    await db.log("topic", f"采用候选题材《{name}》", project_id=project_id, candidate_id=candidate_id)
-    return await db.col("projects").find_one({"_id": project_id})
+    await db.log("topic", f"采用候选题材《{name}》", project_id=target_id,
+                 candidate_id=candidate_id)
+    return await db.col("projects").find_one({"_id": target_id})
 
 
 # ============ 总编 / 世界观 / 人物 / 剧情 ============
@@ -282,6 +346,37 @@ async def plot_agent(db: Database, project: dict, plan: dict, bible: dict, chara
 
 async def plan_novel(db: Database, project_id: str, *, task_id: str | None = None,
                      plan_chapters: int | None = None) -> dict:
+    """策划入口：项目级认领锁防并发策划重复调用模型/互相覆盖。
+
+    同一 task_id 重入（断点恢复）可续用自己的认领；其他执行体持有
+    未过期认领时拒绝（任务失败可重试），认领过期（30 分钟）可抢占。
+    """
+    from datetime import timedelta as _td
+    claim = new_id("planclaim_")
+    stale_before = now() - _td(minutes=30)
+    _claim_or = [{"plan_claim": None}, {"plan_claim": {"$exists": False}},
+                 {"plan_claim.at": {"$lt": stale_before}}]
+    if task_id:
+        _claim_or.append({"plan_claim.task_id": task_id})
+    claimed = await db.col("projects").find_one_and_update(
+        {"_id": project_id, "$or": _claim_or},
+        {"$set": {"plan_claim": {"token": claim, "task_id": task_id,
+                                 "at": now()}}})
+    if claimed is None:
+        if not await db.col("projects").find_one({"_id": project_id}, {"_id": 1}):
+            raise ValueError("项目不存在")
+        raise ValueError("该项目策划正在进行中，请勿重复提交")
+    try:
+        return await _plan_novel_inner(db, project_id, task_id=task_id,
+                                       plan_chapters=plan_chapters)
+    finally:
+        await db.col("projects").update_one(
+            {"_id": project_id, "plan_claim.token": claim},
+            {"$set": {"plan_claim": None, "updated_at": now()}})
+
+
+async def _plan_novel_inner(db: Database, project_id: str, *, task_id: str | None = None,
+                     plan_chapters: int | None = None) -> dict:
     """总编 -> 世界观 -> 人物 -> 主线/支线 -> 前 N 章计划。幂等：已存在则跳过对应步骤。"""
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
@@ -293,23 +388,47 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     if not plan:
         plan = await chief_editor_agent(db, project, task_id)
         plan_attribution = plan.pop("_model_attribution", None)
-        await db.col("projects").update_one({"_id": project_id}, {"$set": {
-            "total_outline": plan.get("total_outline", ""), "style_guide": plan.get("style_guide", ""),
-            "core_conflict": plan.get("core_conflict", ""), "core_positioning": plan.get("core_positioning", ""),
-            "opening_hook": plan.get("opening_hook", ""),
-            "target_chapters": int(plan.get("target_chapters") or project.get("target_chapters") or 200),
-            "plan_attribution": plan_attribution,
-            "updated_at": now()}})
+        # 防覆盖：人工/并发已写大纲时不覆盖（仅大纲为空才写）
+        await db.col("projects").update_one(
+            {"_id": project_id,
+             "$or": [{"total_outline": None}, {"total_outline": ""},
+                     {"total_outline": {"$exists": False}}]},
+            {"$set": {
+                "total_outline": plan.get("total_outline", ""),
+                "style_guide": plan.get("style_guide", ""),
+                "core_conflict": plan.get("core_conflict", ""),
+                "core_positioning": plan.get("core_positioning", ""),
+                "opening_hook": plan.get("opening_hook", ""),
+                "target_chapters": int(plan.get("target_chapters")
+                                       or project.get("target_chapters") or 200),
+                "plan_attribution": plan_attribution,
+                "updated_at": now()}})
         if bible:
-            await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {"plan": plan, "plan_attribution": plan_attribution, "updated_at": now()}})
+            _r = await db.col("story_bibles").update_one(
+                {"project_id": project_id,
+                 "$or": [{"plan": None}, {"plan": {}},
+                         {"plan": {"$exists": False}}]},
+                {"$set": {"plan": plan, "plan_attribution": plan_attribution,
+                          "updated_at": now()}})
+            if _r.matched_count == 0:
+                bible = await db.col("story_bibles").find_one(
+                    {"project_id": project_id})
+                plan = (bible or {}).get("plan") or plan
         else:
-            await db.col("story_bibles").insert_one({
-                "_id": new_id("bible_"), "project_id": project_id, "plan": plan,
-                "plan_attribution": plan_attribution, "world_background": "",
-                "power_system": "", "rules": [], "locations": [], "organizations": [], "history": [],
-                "style_guide": plan.get("style_guide", ""), "unresolved_conflicts": [], "facts": [],
-                "version": 1, "created_at": now(), "updated_at": now()})
+            try:
+                await db.col("story_bibles").insert_one({
+                    "_id": new_id("bible_"), "project_id": project_id, "plan": plan,
+                    "plan_attribution": plan_attribution, "world_background": "",
+                    "power_system": "", "rules": [], "locations": [],
+                    "organizations": [], "history": [],
+                    "style_guide": plan.get("style_guide", ""),
+                    "unresolved_conflicts": [], "facts": [],
+                    "version": 1, "created_at": now(), "updated_at": now()})
+            except DuplicateKeyError:
+                pass  # 并发已建 bible，复用不覆盖
             bible = await db.col("story_bibles").find_one({"project_id": project_id})
+            if bible and bible.get("plan"):
+                plan = bible["plan"]
     # 大纲分卷同步成分卷管理（人工分卷不覆盖；失败不阻断策划）
     try:
         await sync_volumes_from_plan(db, project_id, plan.get("volume_plan"))
@@ -318,11 +437,13 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     if not bible.get("world_background") and not bible.get("rules"):
         wb = await world_builder_agent(db, project, plan, task_id)
         wb_attribution = wb.pop("_model_attribution", None)
-        await db.col("story_bibles").update_one({"project_id": project_id}, {"$set": {
-            **{k: wb.get(k) for k in ("world_background", "power_system", "rules", "locations", "organizations",
-                                      "history", "style_guide", "unresolved_conflicts")},
-            "society": wb.get("society", ""), "bible_attribution": wb_attribution,
-            "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
+        await db.col("story_bibles").update_one(
+            {"project_id": project_id, "version": bible.get("version", 1)},
+            {"$set": {
+                **{k: wb.get(k) for k in ("world_background", "power_system", "rules", "locations", "organizations",
+                                          "history", "style_guide", "unresolved_conflicts")},
+                "society": wb.get("society", ""), "bible_attribution": wb_attribution,
+                "version": int(bible.get("version", 1)) + 1, "updated_at": now()}})
         bible = await db.col("story_bibles").find_one({"project_id": project_id})
     chars = [c async for c in db.col("characters").find({"project_id": project_id})]
     # 人物规划先落 bible.planned_characters 再逐个插入：重名去重、单条冲突跳过；
@@ -331,11 +452,16 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
     if planned is None and not chars:
         planned = await character_agent(db, project, plan, bible, task_id)
         planned_attribution = planned.pop("_model_attribution", None)
-        await db.col("story_bibles").update_one(
-            {"project_id": project_id},
+        _pr = await db.col("story_bibles").update_one(
+            {"project_id": project_id,
+             "$or": [{"planned_characters": None},
+                     {"planned_characters": {"$exists": False}}]},
             {"$set": {"planned_characters": planned,
                       "characters_attribution": planned_attribution,
                       "updated_at": now()}})
+        if _pr.matched_count == 0:
+            _b = await db.col("story_bibles").find_one({"project_id": project_id})
+            planned = (_b or {}).get("planned_characters") or planned
     if planned:
         existing_names = {c.get("name") for c in chars}
         seen_names: set[str] = set()
@@ -383,19 +509,36 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
                     upsert=True)
         chars = [c async for c in db.col("characters").find({"project_id": project_id})]
     arcs = [a async for a in db.col("plot_arcs").find({"project_id": project_id})]
-    if not arcs:
+    if not any(a.get("arc_type") == "main" for a in arcs):
         main = plan.get("main_arc") or {}
         if main.get("title"):
-            await db.col("plot_arcs").insert_one({
-                "_id": new_id("arc_"), "project_id": project_id, "arc_type": "main", "title": main.get("title"),
-                "description": main.get("description", ""), "status": "active", "progress": 0, "priority": 1,
-                "stages": main.get("stages", []), "start_chapter": 1, "created_at": now(), "updated_at": now()})
-        for sa in plan.get("sub_arcs", []) or []:
-            await db.col("plot_arcs").insert_one({
-                "_id": new_id("arc_"), "project_id": project_id, "arc_type": "sub", "title": sa.get("title", "支线"),
-                "description": sa.get("description", ""), "status": "active", "progress": 0, "priority": 5,
-                "chapters": sa.get("chapters", ""), "start_chapter": 1, "created_at": now(), "updated_at": now()})
-        arcs = [a async for a in db.col("plot_arcs").find({"project_id": project_id})]
+            await db.col("plot_arcs").update_one(
+                {"project_id": project_id, "arc_type": "main"},
+                {"$setOnInsert": {
+                    "_id": new_id("arc_"), "project_id": project_id,
+                    "arc_type": "main", "title": main.get("title"),
+                    "description": main.get("description", ""),
+                    "status": "active", "progress": 0, "priority": 1,
+                    "stages": main.get("stages", []), "start_chapter": 1,
+                    "created_at": now(), "updated_at": now()}},
+                upsert=True)
+    _sub_titles = {a.get("title") for a in arcs if a.get("arc_type") == "sub"}
+    for sa in plan.get("sub_arcs", []) or []:
+        _t = sa.get("title", "支线")
+        if _t in _sub_titles:
+            continue
+        await db.col("plot_arcs").update_one(
+            {"project_id": project_id, "arc_type": "sub", "title": _t},
+            {"$setOnInsert": {
+                "_id": new_id("arc_"), "project_id": project_id,
+                "arc_type": "sub", "title": _t,
+                "description": sa.get("description", ""), "status": "active",
+                "progress": 0, "priority": 5,
+                "chapters": sa.get("chapters", ""), "start_chapter": 1,
+                "created_at": now(), "updated_at": now()}},
+            upsert=True)
+        _sub_titles.add(_t)
+    arcs = [a async for a in db.col("plot_arcs").find({"project_id": project_id})]
     existing = [p async for p in db.col("chapter_plans").find({"project_id": project_id}).sort("chapter_number", 1)]
     have = {p["chapter_number"] for p in existing}
     next_no = 1
@@ -416,18 +559,23 @@ async def plan_novel(db: Database, project_id: str, *, task_id: str | None = Non
                 continue
             await db.col("chapter_plans").update_one(
                 {"project_id": project_id, "chapter_number": cn},
-                {"$set": {"title": p.get("title", f"第{cn}章"), "goal": p.get("goal", ""),
-                          "summary": p.get("summary", ""), "scenes": p.get("scenes", []),
-                          "key_events": p.get("key_events", []), "character_focus": p.get("character_focus", []),
-                          "foreshadow_actions": p.get("foreshadow_actions", []), "ending_hook": p.get("ending_hook", ""),
-                          "model_attribution": pp_attribution,
-                          "updated_at": now()},
-                 "$setOnInsert": {"_id": new_id("plan_"), "project_id": project_id, "chapter_number": cn,
-                                  "status": "planned", "created_at": now()}}, upsert=True)
+                {"$setOnInsert": {
+                    "_id": new_id("plan_"), "project_id": project_id,
+                    "chapter_number": cn, "status": "planned",
+                    "title": p.get("title", f"第{cn}章"), "goal": p.get("goal", ""),
+                    "summary": p.get("summary", ""), "scenes": p.get("scenes", []),
+                    "key_events": p.get("key_events", []),
+                    "character_focus": p.get("character_focus", []),
+                    "foreshadow_actions": p.get("foreshadow_actions", []),
+                    "ending_hook": p.get("ending_hook", ""),
+                    "model_attribution": pp_attribution,
+                    "created_at": now(), "updated_at": now()}}, upsert=True)
             saved += 1
         if saved == 0:
             raise LLMJsonError("剧情 Agent 未返回有效的章节计划")
-    await db.col("projects").update_one({"_id": project_id}, {"$set": {"status": "writing", "updated_at": now()}})
+    await db.col("projects").update_one(
+        {"_id": project_id, "status": {"$in": ["draft", "planning", "writing"]}},
+        {"$set": {"status": "writing", "updated_at": now()}})
     return {"project_id": project_id, "characters": len(chars), "arcs": len(arcs),
             "planned_chapters": [n for n in range(1, next_no + len(need)) if n in have or n in need]}
 

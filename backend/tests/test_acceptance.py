@@ -148,7 +148,9 @@ async def test_03_chapter_production_from_blank(api):
         assert len(ch["originality_checks"]) == 1 and ch["originality_checks"][0]["passed"] is True
         assert len(ch["compliance_checks"]) == 1 and ch["compliance_checks"][0]["passed"] is True
         assert ch["model_records"]
-        archive = Path(ch["archive_path"])
+        # 接口只下发相对路径（不泄本机目录），按文件名在归档目录定位
+        assert not Path(ch["archive_path"]).is_absolute()
+        archive = next(config.ARCHIVE_DIR.rglob(Path(ch["archive_path"]).name))
         assert archive.exists() and ch["content"][:50] in archive.read_text(encoding="utf-8")
     # 6) 任务状态机流转记录
     tasks = data(await client.get(base + "/tasks", params={"project_id": p["id"], "task_type": "write_chapter"}))["items"]

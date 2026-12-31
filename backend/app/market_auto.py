@@ -663,6 +663,7 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
 
 # ---------------- 采集与快照 ----------------
 Fetcher = Callable[[str], Awaitable[tuple[str, str]]]
+_HEARTBEAT_SECONDS = 30.0
 
 
 def _focus_keywords(settings: dict) -> list[str]:
@@ -920,6 +921,18 @@ async def run_market_research(
             {"active_key": "market_auto", "status": "running"})
         return {"already_running": True, "run": serialize(active)}
 
+    # 长阶段心跳：采集/报告/选题/自动创建任一阶段再长也持续续心跳，
+    # 不被其他进程误判僵尸锁清掉后双跑
+    async def _heartbeat():
+        while True:
+            await asyncio.sleep(_HEARTBEAT_SECONDS)
+            try:
+                await db.col("market_research_runs").update_one(
+                    {"_id": run_id, "status": "running"},
+                    {"$set": {"heartbeat_at": now(), "updated_at": now()}})
+            except Exception:
+                pass
+    _hb_task = asyncio.create_task(_heartbeat())
     robots_cache: dict[str, RobotFileParser | None] = {}
 
     async def default_fetcher(url: str) -> tuple[str, str]:
@@ -1025,8 +1038,13 @@ async def run_market_research(
             "error": "；".join(errors)[:1000],
             "updated_at": finished,
         }
-        await db.col("market_research_runs").update_one(
-            {"_id": run_id}, {"$set": update, "$unset": {"active_key": ""}})
+        _fin = await db.col("market_research_runs").update_one(
+            {"_id": run_id, "status": "running"},
+            {"$set": update, "$unset": {"active_key": ""}})
+        if _fin.matched_count == 0:
+            # 已被判僵尸/终结：不覆盖终局状态
+            return {"already_running": False,
+                    "run": serialize(await db.col("market_research_runs").find_one({"_id": run_id}))}
         await db.log(
             "market",
             f"主动市场研究完成：解析 {parsed} 条，新增 {inserted} 条，"
@@ -1035,10 +1053,23 @@ async def run_market_research(
             level="WARNING" if status != "success" else "INFO", run_id=run_id)
         return {"already_running": False,
                 "run": serialize(await db.col("market_research_runs").find_one({"_id": run_id}))}
+    except asyncio.CancelledError:
+        # 取消必须释放 active_key 并留终局，不能吞取消也不能留僵尸锁
+        try:
+            await db.col("market_research_runs").update_one(
+                {"_id": run_id, "status": "running"},
+                {"$set": {"status": "failed", "error": "运行被取消",
+                          "finished_at": now(),
+                          "source_results": source_results,
+                          "updated_at": now()},
+                 "$unset": {"active_key": ""}})
+        except Exception:
+            pass
+        raise
     except Exception as e:  # noqa: BLE001 - 调度层兜底，绝不打死 worker
         error = str(e)[:500] or type(e).__name__
         await db.col("market_research_runs").update_one(
-            {"_id": run_id},
+            {"_id": run_id, "status": "running"},
             {"$set": {"status": "failed", "error": error,
                       "finished_at": now(), "source_results": source_results,
                       "updated_at": now()},
@@ -1047,6 +1078,12 @@ async def run_market_research(
                      level="ERROR", run_id=run_id)
         return {"already_running": False,
                 "run": serialize(await db.col("market_research_runs").find_one({"_id": run_id}))}
+    finally:
+        _hb_task.cancel()
+        try:
+            await _hb_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 async def maybe_run_due_market_research(

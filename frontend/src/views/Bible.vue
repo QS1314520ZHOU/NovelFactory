@@ -23,7 +23,8 @@
     <el-empty v-if="!pid" description="请先在右上角选择一个项目" />
 
     <template v-else v-loading="loading">
-      <div class="nf-card">
+      <AnchorNav :items="[{ id: 'nf-sec-plan', label: '总编策划' }, { id: 'nf-sec-text', label: '文本区块' }, { id: 'nf-sec-rules', label: '规则与地点' }, { id: 'nf-sec-orgs', label: '组织与历史' }, { id: 'nf-sec-conflicts', label: '未决冲突' }, { id: 'nf-sec-facts', label: '事实' }]" />
+    <div class="nf-card" id="nf-sec-plan">
         <div class="nf-card-title">
           <span>总编策划（只读，由策划任务写入）</span>
           <span class="nf-model-badge-row">
@@ -57,7 +58,7 @@
         <EmptyHint v-else text="暂无策划内容（可先执行项目详情页的“自动策划”）" />
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-text">
         <div class="nf-card-title">
           <span>文本区块（可编辑）</span>
           <span class="nf-model-badge-row">
@@ -82,12 +83,12 @@
       </div>
 
       <div class="nf-grid-2">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-rules">
           <div class="nf-card-title">
             <span>规则</span>
             <el-button size="small" @click="addRow('rules')">加行</el-button>
           </div>
-          <el-table :data="form.rules" size="small">
+          <el-table :data="form.rules" size="small" empty-text="暂无规则，点“加行”新增" max-height="420">
             <el-table-column label="#" type="index" width="50" />
             <el-table-column label="内容">
               <template #default="{ row, $index }">
@@ -100,7 +101,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!form.rules.length" text="暂无规则，点“加行”新增" />
         </div>
 
         <div class="nf-card">
@@ -108,7 +108,7 @@
             <span>地点</span>
             <el-button size="small" @click="addRow('locations')">加行</el-button>
           </div>
-          <el-table :data="form.locations" size="small">
+          <el-table :data="form.locations" size="small" empty-text="暂无地点，点“加行”新增" max-height="420">
             <el-table-column label="#" type="index" width="50" />
             <el-table-column label="内容">
               <template #default="{ row, $index }">
@@ -121,17 +121,16 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!form.locations.length" text="暂无地点，点“加行”新增" />
         </div>
       </div>
 
       <div class="nf-grid-2">
-        <div class="nf-card">
+        <div class="nf-card" id="nf-sec-orgs">
           <div class="nf-card-title">
             <span>组织</span>
             <el-button size="small" @click="addRow('organizations')">加行</el-button>
           </div>
-          <el-table :data="form.organizations" size="small">
+          <el-table :data="form.organizations" size="small" empty-text="暂无组织，点“加行”新增" max-height="420">
             <el-table-column label="#" type="index" width="50" />
             <el-table-column label="内容">
               <template #default="{ row, $index }">
@@ -144,7 +143,6 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!form.organizations.length" text="暂无组织，点“加行”新增" />
         </div>
 
         <div class="nf-card">
@@ -152,7 +150,7 @@
             <span>历史</span>
             <el-button size="small" @click="addRow('history')">加行</el-button>
           </div>
-          <el-table :data="form.history" size="small">
+          <el-table :data="form.history" size="small" empty-text="暂无历史，点“加行”新增" max-height="420">
             <el-table-column label="#" type="index" width="50" />
             <el-table-column label="内容">
               <template #default="{ row, $index }">
@@ -165,16 +163,15 @@
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!form.history.length" text="暂无历史，点“加行”新增" />
         </div>
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-conflicts">
         <div class="nf-card-title">
           <span>未决冲突</span>
           <el-button size="small" @click="addRow('unresolved_conflicts')">加行</el-button>
         </div>
-        <el-table :data="form.unresolved_conflicts" size="small">
+        <el-table :data="form.unresolved_conflicts" size="small" empty-text="暂无未决冲突" max-height="420">
           <el-table-column label="#" type="index" width="50" />
           <el-table-column label="内容">
             <template #default="{ row, $index }">
@@ -187,13 +184,16 @@
             </template>
           </el-table-column>
         </el-table>
-        <EmptyHint v-if="!form.unresolved_conflicts.length" text="暂无未决冲突" />
       </div>
 
-      <div class="nf-card">
+      <div class="nf-card" id="nf-sec-facts">
         <div class="nf-card-title">事实（只读）</div>
         <JsonBlock v-if="(bible?.facts || []).length" :value="bible.facts" />
         <EmptyHint v-else text="暂无事实记录" />
+      </div>
+      <div class="nf-sticky-save">
+        <el-button :loading="loading" :disabled="!pid" @click="load">刷新</el-button>
+        <el-button type="primary" :disabled="!pid" :loading="saving" @click="save">保存修改</el-button>
       </div>
     </template>
   </div>
@@ -205,6 +205,7 @@ import { ElMessage } from 'element-plus'
 import { get, post, put } from '../api'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
+import AnchorNav from '../components/AnchorNav.vue'
 import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'

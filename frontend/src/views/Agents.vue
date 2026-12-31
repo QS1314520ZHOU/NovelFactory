@@ -12,7 +12,7 @@
     <el-tabs v-model="tab" @tab-change="onTab">
       <el-tab-pane label="智能体列表" name="agents">
         <div class="nf-card" v-loading="loading">
-          <el-table :data="agents">
+          <el-table :data="agents" empty-text="暂无智能体数据" max-height="420">
             <el-table-column label="智能体" min-width="150" show-overflow-tooltip>
               <template #default="{ row }">
                 <b>{{ row.name }}</b>
@@ -44,7 +44,6 @@
               <template #default="{ row }">{{ modelName(row.assigned_model_id) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !agents.length" text="暂无智能体数据" />
         </div>
       </el-tab-pane>
 
@@ -62,7 +61,7 @@
             </el-select>
             <el-button type="primary" @click="reloadRuns">查询</el-button>
           </div>
-          <el-table :data="runs" v-loading="loading">
+          <el-table :data="runs" v-loading="loading" empty-text="暂无运行记录">
             <el-table-column label="智能体" width="150">
               <template #default="{ row }">{{ labelOf(AGENT_LABELS, row.agent) }}</template>
             </el-table-column>
@@ -88,7 +87,6 @@
               <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !runs.length" text="暂无运行记录" />
           <Pager v-model:page="runPage" v-model:page-size="runPageSize" :total="runTotal" @change="loadRuns" />
         </div>
       </el-tab-pane>
@@ -97,7 +95,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { get } from '../api'
 import { fmtCost, fmtNum, fmtTime, itemsOf } from '../format'
 import { labelOf, AGENT_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
@@ -105,7 +103,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 
 const loading = ref(false)
 const tab = ref('agents')
@@ -176,6 +173,14 @@ function loadAll() {
   loadAgents()
   if (tab.value === 'runs') loadRuns()
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    runFilter.project_id = id || ''
+    reloadRuns()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

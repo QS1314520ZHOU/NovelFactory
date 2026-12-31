@@ -26,7 +26,7 @@
               </el-select>
               <el-button type="primary" @click="reloadChars">查询</el-button>
             </div>
-            <el-table :data="characters" v-loading="loading">
+            <el-table :data="characters" v-loading="loading" empty-text="暂无人物，点击右上角新增人物" max-height="420">
               <el-table-column label="姓名" width="120" show-overflow-tooltip>
                 <template #default="{ row }"><b>{{ row.name }}</b></template>
               </el-table-column>
@@ -68,7 +68,6 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !characters.length" text="暂无人物，点击右上角新增人物" />
             <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="loadChars" />
           </div>
         </el-tab-pane>
@@ -79,7 +78,7 @@
               <span>关系列表（{{ relations.length }}）</span>
               <el-button size="small" type="primary" @click="openRelCreate">新增关系</el-button>
             </div>
-            <el-table :data="relations" v-loading="loading">
+            <el-table :data="relations" v-loading="loading" empty-text="暂无人物关系" max-height="420">
               <el-table-column label="起点人物" width="140" prop="from_name" />
               <el-table-column label="关系" width="140" prop="relation" />
               <el-table-column label="终点人物" width="140" prop="to_name" />
@@ -101,14 +100,13 @@
                 </template>
               </el-table-column>
             </el-table>
-            <EmptyHint v-if="!loading && !relations.length" text="暂无人物关系" />
           </div>
         </el-tab-pane>
       </el-tabs>
     </template>
 
     <!-- 人物编辑 -->
-    <el-dialog v-model="charVisible" :title="charForm._id ? '编辑人物' : '新增人物'" width="760px">
+    <el-dialog v-model="charVisible" :title="charForm._id ? '编辑人物' : '新增人物'" width="min(760px, 94vw)">
       <el-form label-width="100px">
         <el-row :gutter="12">
           <el-col :span="12"><el-form-item label="姓名" required><el-input v-model="charForm.name" /></el-form-item></el-col>
@@ -150,7 +148,7 @@
     </el-dialog>
 
     <!-- 关系编辑 -->
-    <el-dialog v-model="relVisible" :title="relForm._id ? '编辑关系' : '新增关系'" width="560px">
+    <el-dialog v-model="relVisible" :title="relForm._id ? '编辑关系' : '新增关系'" width="min(560px, 94vw)">
       <el-form label-width="90px">
         <el-form-item label="起点人物" required><el-input v-model="relForm.from_name" placeholder="人物姓名" /></el-form-item>
         <el-form-item label="终点人物" required><el-input v-model="relForm.to_name" placeholder="人物姓名" /></el-form-item>
@@ -174,7 +172,6 @@ import { itemsOf } from '../format'
 import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 
 const loading = ref(false)

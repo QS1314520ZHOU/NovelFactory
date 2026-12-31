@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..agents import ops_analyst_agent
 from ..db import Database, DuplicateKeyError
@@ -20,7 +20,7 @@ METRIC_ALIASES = {"阅读量": "reads", "阅读": "reads", "留存": "retention"
 
 class MetricImportIn(BaseModel):
     project_id: str
-    csv_text: str
+    csv_text: str = Field(max_length=4_000_000)
     source: str = "手工CSV导入"
 
 
@@ -38,8 +38,6 @@ async def import_metrics(payload: MetricImportIn, db: Database = Depends(get_db)
         raise HTTPException(status_code=400, detail=str(e))
     if not rows:
         raise HTTPException(status_code=400, detail="CSV 为空或没有有效数据行")
-    if len(rows) > 5000:
-        raise HTTPException(status_code=400, detail="单次导入最多 5000 行")
     inserted, updated, errors = 0, 0, []
     for i, r in enumerate(rows, start=2):
         date = (r.get("date") or r.get("日期") or "").strip()

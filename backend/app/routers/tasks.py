@@ -85,8 +85,11 @@ async def create_task(payload: TaskCreate, db: Database = Depends(get_db)):
     if not isinstance(payload.priority, int) or isinstance(payload.priority, bool) \
             or not -100 <= payload.priority <= 1000:
         raise HTTPException(status_code=400, detail="priority 需在 -100 到 1000 之间")
-    task, created = await enqueue_task(db, payload.project_id, payload.task_type, clean_payload,
-                                       priority=payload.priority, idempotency_key=payload.idempotency_key)
+    try:
+        task, created = await enqueue_task(db, payload.project_id, payload.task_type, clean_payload,
+                                           priority=payload.priority, idempotency_key=payload.idempotency_key)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     return ok({"task": serialize(task), "created": created}, "任务已创建" if created else "已存在相同幂等键任务")
 
 
@@ -150,9 +153,12 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
         raise HTTPException(status_code=409, detail="合规隔离的任务不能恢复，请人工处理合规问题")
     if t["status"] not in ("FAILED", "PENDING") and not t.get("paused"):
         raise HTTPException(status_code=409, detail=f"当前状态为{status_cn(t['status'])}，无需恢复")
-    updated = {"paused": False, "updated_at": now()}
+    updated = {"paused": False, "cancel_requested": False, "updated_at": now()}
     if t["status"] == "FAILED":
-        updated.update({"status": "PENDING", "attempts": 0, "cancel_requested": False,
+        # resume 与 retry 同口径：开新调用预算窗口，否则达上限的任务
+        # 恢复后立刻再次达上限、无法继续
+        updated.update({"status": "PENDING", "attempts": 0,
+                        "call_budget_started_at": now(),
                         "error": None, "finished_at": None,
                         "locked_by": None, "execution_token": None,
                         "lease_expires_at": None})
@@ -160,8 +166,11 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
         # 清陈旧锁/令牌，避免恢复后被旧租约挡住领取
         updated.update({"locked_by": None, "execution_token": None,
                         "lease_expires_at": None})
-    res = await db.col("agent_tasks").update_one(
-        {"_id": task_id, "status": t["status"]}, {"$set": updated})
+    # CAS 带读到的 paused/cancel 快照：恢复请求之后新到的暂停/取消不被覆盖
+    _cas = {"_id": task_id, "status": t["status"]}
+    for _f in ("paused", "cancel_requested"):
+        _cas[_f] = t[_f] if _f in t else {"$exists": False}
+    res = await db.col("agent_tasks").update_one(_cas, {"$set": updated})
     if res.matched_count == 0:
         raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     if updated.get("status") == "PENDING":

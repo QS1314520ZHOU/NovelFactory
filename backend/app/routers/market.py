@@ -15,7 +15,7 @@ from ..db import Database, DuplicateKeyError
 from ..market_auto import (MarketFetchError, ensure_preset_sources,
                            fetch_public_html, market_auto_status,
                            run_market_research)
-from ..netguard import sanitize_url_for_log
+from ..netguard import sanitize_url_for_log, validate_http_url
 from ..deps import get_db, ok
 from ..utils import (new_id, now, page_args, paged, parse_csv_text, parse_dt, serialize, to_csv_text)
 
@@ -41,7 +41,7 @@ class SourceIn(BaseModel):
 
 
 class ImportIn(BaseModel):
-    csv_text: str
+    csv_text: str = Field(max_length=4_000_000)
     source_name: str = "手工CSV导入"
     source_id: str | None = None
     category: str = "榜单"
@@ -72,6 +72,10 @@ async def list_sources(db: Database = Depends(get_db)):
 
 @router.post("/sources")
 async def create_source(payload: SourceIn, db: Database = Depends(get_db)):
+    try:
+        payload.url = validate_http_url(payload.url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"来源 URL 不合法：{e}")
     await ensure_preset_sources(db)
     if await db.col("market_sources").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="来源名称已存在")
@@ -90,6 +94,12 @@ async def update_source(source_id: str, payload: SourceIn, db: Database = Depend
         raise HTTPException(status_code=404, detail="来源不存在")
     # exclude_unset：前端只切换启停时不覆盖预置来源的榜单名/可信度等字段
     values = payload.model_dump(exclude_unset=True)
+    if "url" in values:
+        try:
+            values["url"] = validate_http_url(values["url"] or "")
+        except ValueError as e:
+            raise HTTPException(status_code=400,
+                                detail=f"来源 URL 不合法：{e}")
     res = await db.col("market_sources").update_one(
         {"_id": source_id}, {"$set": {**values, "updated_at": now()}})
     if res.matched_count == 0:
@@ -154,8 +164,6 @@ async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
     if not rows:
         raise HTTPException(status_code=400, detail="CSV 为空或没有有效数据行")
-    if len(rows) > 5000:
-        raise HTTPException(status_code=400, detail="单次导入最多 5000 行")
     source_id = payload.source_id
     source_name = payload.source_name
     if source_id:
@@ -191,6 +199,12 @@ async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
         cred = max(0.0, min(1.0, cred))
         collected = parse_dt((r.get("collected_at") or "").strip()) or collected_default
         collected = collected.replace(microsecond=0)
+        try:
+            row_source_url = validate_http_url(
+                (r.get("source_url") or "").strip())
+        except ValueError:
+            errors.append(f"第{i}行 source_url 不合法（须 http/https）")
+            continue
         source_row = (r.get("source") or "").strip() or source_name
         dedupe = hashlib.sha1("|".join([source_row, title, genre, collected.strftime("%Y-%m-%d"), str(rank or "")]).encode()).hexdigest()
         doc = {
@@ -201,7 +215,7 @@ async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
                             "score": r.get("score") or ""},
             "rank": rank, "ranking_name": (r.get("ranking_name") or r.get("榜单") or "").strip(),
             "reader_feedback": (r.get("reader_feedback") or r.get("公开评价") or r.get("public_evaluation") or "")[:500],
-            "credibility": cred, "source_url": (r.get("source_url") or "").strip(),
+            "credibility": cred, "source_url": row_source_url,
             "tags": [t.strip() for t in re.split(r"[,，;；|]", (r.get("tags") or r.get("标签") or "")) if t.strip()][:10],
             "dedupe_key": dedupe, "imported_at": now(), "created_at": now(),
         }

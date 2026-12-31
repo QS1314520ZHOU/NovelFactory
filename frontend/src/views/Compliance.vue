@@ -22,7 +22,7 @@
         <el-button @click="reset">重置</el-button>
       </div>
 
-      <el-table :data="items" v-loading="loading">
+      <el-table :data="items" v-loading="loading" empty-text="暂无合规检查记录">
         <el-table-column label="章节" min-width="200" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" @click="openDetail(row)">{{ row.chapter_title || row.chapter_id || '—' }}</el-link>
@@ -69,18 +69,17 @@
           </template>
         </el-table-column>
       </el-table>
-      <EmptyHint v-if="!loading && !items.length" text="暂无合规检查记录" />
       <Pager v-model:page="page" v-model:page-size="pageSize" :total="total" @change="load" />
     </div>
 
     <!-- 详情 -->
-    <el-dialog v-model="detailVisible" title="合规检查详情" width="880px">
+    <el-dialog v-model="detailVisible" title="合规检查详情" width="min(880px, 94vw)">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="是否通过"><StatusTag :value="detail.passed" /></el-descriptions-item>
             <el-descriptions-item label="风险等级"><StatusTag :value="detail.risk_level" /></el-descriptions-item>
-            <el-descriptions-item label="章节">第{{ detail.chapter_number ?? '—' }}章（{{ detail.chapter_id || '—' }}）</el-descriptions-item>
+            <el-descriptions-item label="章节">第{{ detail.chapter_number ?? '—' }}章</el-descriptions-item>
             <el-descriptions-item label="版本/轮次">v{{ detail.version_number ?? '—' }} / 第{{ detail.round ?? '—' }}轮</el-descriptions-item>
             <el-descriptions-item label="创建时间">{{ fmtTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="处理状态">
@@ -91,7 +90,7 @@
           </el-descriptions>
 
           <div class="nf-card-title mt-12">违规项（{{ (detail.violations || []).length }}）</div>
-          <el-table :data="detail.violations || []" size="small" max-height="300">
+          <el-table :data="detail.violations || []" size="small" max-height="300" empty-text="无违规记录">
             <el-table-column label="类别" width="140" prop="category" />
             <el-table-column label="严重度" width="110">
               <template #default="{ row }">
@@ -110,10 +109,9 @@
               <template #default="{ row }">{{ row.suggestion || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.violations || []).length" text="无违规记录" />
 
           <div class="nf-card-title mt-12">预筛命中（{{ (detail.prefilter_hits || []).length }}）</div>
-          <el-table :data="detail.prefilter_hits || []" size="small" max-height="240">
+          <el-table :data="detail.prefilter_hits || []" size="small" max-height="240" empty-text="无预筛命中">
             <el-table-column label="类别" width="150" prop="category" />
             <el-table-column label="严重度" width="110"><template #default="{ row }">{{ labelOf(SEVERITY_LABELS, row.severity) }}</template></el-table-column>
             <el-table-column label="命中说明" min-width="260" show-overflow-tooltip>
@@ -123,7 +121,6 @@
               <template #default="{ row }">{{ row.evidence || '—' }}</template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!(detail.prefilter_hits || []).length" text="无预筛命中" />
 
           <div class="nf-card-title mt-12">处理记录</div>
           <JsonBlock v-if="detail.resolution" :value="detail.resolution" />
@@ -133,7 +130,7 @@
     </el-dialog>
 
     <!-- 处理 -->
-    <el-dialog v-model="resolveVisible" title="记录合规问题处理结果" width="640px">
+    <el-dialog v-model="resolveVisible" title="记录合规问题处理结果" width="min(640px, 94vw)">
       <el-form label-width="90px">
         <el-form-item label="处理动作" required>
           <el-radio-group v-model="resolveForm.action">
@@ -155,7 +152,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { get, post } from '../api'
 import { fmtTime, itemsOf } from '../format'
@@ -164,7 +161,6 @@ import store from '../store'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
 import StatusTag from '../components/StatusTag.vue'
-import EmptyHint from '../components/EmptyHint.vue'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModelBadge from '../components/ModelBadge.vue'
 
@@ -251,6 +247,14 @@ async function doResolve() {
     resolving.value = false
   }
 }
+
+watch(
+  () => store.currentProjectId,
+  (id) => {
+    projectId.value = id || ''
+    reload()
+  },
+)
 
 onMounted(() => {
   store.loadProjects()

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from datetime import timedelta
@@ -14,6 +15,7 @@ from typing import Any, Awaitable, Callable
 from .db import Database, DuplicateKeyError
 from .market_auto import (MarketFetchError, classify_fetch_error,
                           fetch_public_html, parse_ranking_html)
+from .netguard import is_valid_http_url, validate_http_url
 from .utils import new_id, now, serialize
 
 DOMAINS = ["社会", "科技", "财经", "娱乐", "体育", "军事", "国际", "综合"]
@@ -114,16 +116,81 @@ async def ensure_preset_sources(db: Database) -> int:
             inserted += 1
         except DuplicateKeyError:
             continue
-    await db.col("system_settings").insert_one(
-        {"_id": SEED_MARKER_ID, "seeded_at": ts})
+    try:
+        await db.col("system_settings").insert_one(
+            {"_id": SEED_MARKER_ID, "seeded_at": ts})
+    except DuplicateKeyError:
+        pass  # 并发首启另一进程已落标记，不崩
     return inserted
+
+
+async def ensure_indexes(db: Database) -> None:
+    """模块内安全建唯一索引（db.py 未含头条集合）：先清存量重复再建。
+
+    - toutiao_entries.dedupe_key 唯一（同小时同榜单条目防重复落）
+    - topic_candidates.toutiao_dedupe_key 唯一 sparse（头条选题防重复落池；
+      存量按 type+event_title 回填去重，保留已转作品/最早一条）
+    主线合并时可移入 db.init_indexes。
+    """
+    if getattr(db, "_nf_toutiao_index_ready", False):
+        return
+    entries = db.col("toutiao_entries")
+    seen: dict[str, str] = {}
+    async for doc in entries.find(
+            {"dedupe_key": {"$type": "string"}},
+            {"dedupe_key": 1}).sort("created_at", 1):
+        if doc["dedupe_key"] in seen:
+            await entries.delete_one({"_id": doc["_id"]})
+        else:
+            seen[doc["dedupe_key"]] = doc["_id"]
+    await entries.create_index([("dedupe_key", 1)], unique=True,
+                               sparse=True, name="uq_toutiao_entry_dedupe")
+    cands = db.col("topic_candidates")
+    groups: dict[str, list[dict]] = {}
+    async for doc in cands.find({"source": "头条热点"}):
+        key = doc.get("toutiao_dedupe_key") or _topic_dedupe_key(
+            doc.get("toutiao_type") or "",
+            (doc.get("evidence") or {}).get("event_title") or "")
+        groups.setdefault(key, []).append(doc)
+    for key, docs in groups.items():
+        docs.sort(key=lambda d: (0 if d.get("short_story_id") else 1,
+                                 str(d.get("created_at") or "")))
+        keeper = docs[0]
+        if not keeper.get("toutiao_dedupe_key"):
+            await cands.update_one(
+                {"_id": keeper["_id"]},
+                {"$set": {"toutiao_dedupe_key": key}})
+        for doc in docs[1:]:
+            await cands.delete_one({"_id": doc["_id"]})
+    await cands.create_index([("toutiao_dedupe_key", 1)], unique=True,
+                             sparse=True, name="uq_topic_toutiao_dedupe")
+    db._nf_toutiao_index_ready = True  # type: ignore[attr-defined]
+
+
+def _topic_dedupe_key(type_key: str, event_title: str) -> str:
+    return hashlib.sha1(
+        f"toutiao|{type_key}|{event_title}".encode()).hexdigest()
+
+
+_collect_lock = asyncio.Lock()
 
 
 Fetcher = Callable[[str], Awaitable[tuple[str, str]]]
 
 
 async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
+    """采集互斥：已有采集在跑时直接返回 already_running，不并发重复抓。"""
+    if _collect_lock.locked():
+        return {"results": [], "inserted": 0, "already_running": True,
+                "collected_at": serialize(now())}
+    async with _collect_lock:
+        return await _collect_locked(db, fetcher=fetcher)
+
+
+async def _collect_locked(db: Database, *,
+                          fetcher: Fetcher | None = None) -> dict:
     await ensure_preset_sources(db)
+    await ensure_indexes(db)
     settings = await db.get_settings()
     focus = set(settings.get("toutiao_focus_domains") or [])
     _raw_fetch = fetcher or (lambda url: fetch_public_html(url))
@@ -215,7 +282,9 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
                     "platform": source["platform"], "domain": source["domain"],
                     "source_name": source["name"], "title": it["title"],
                     "rank": it.get("rank"), "rank_delta": rank_delta,
-                    "heat": it.get("heat"), "source_url": it.get("source_url") or "",
+                    "heat": it.get("heat"),
+                    "source_url": it.get("source_url")
+                    if is_valid_http_url(it.get("source_url") or "") else "",
                     "cross_platforms": cross, "heat_score": score,
                     "first_seen_at": first_seen, "collected_at": ts,
                     "created_at": ts, "updated_at": ts})
@@ -283,6 +352,7 @@ async def overview(db: Database, *, limit: int = 60) -> dict:
 
 async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
     """热门事件转四类选题落现有选题池，带热度证据与时间戳，不过期重复落。"""
+    await ensure_indexes(db)
     data = await overview(db, limit=max(top_n * 4, 20))
     seen_titles, events = set(), []
     for e in data["entries"]:
@@ -295,9 +365,11 @@ async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
     created = []
     for e in events:
         for type_key, type_label in TOPIC_TYPES.items():
+            dedupe_key = _topic_dedupe_key(type_key, e["title"])
             exists = await db.col("topic_candidates").find_one(
-                {"source": "头条热点", "toutiao_type": type_key,
-                 "evidence.event_title": e["title"]})
+                {"$or": [{"toutiao_dedupe_key": dedupe_key},
+                         {"source": "头条热点", "toutiao_type": type_key,
+                          "evidence.event_title": e["title"]}]})
             if exists:
                 continue
             score = max(0.0, min(100.0, e["heat_score"] / 2))
@@ -316,17 +388,23 @@ async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
                 "total_score": round(score, 1),
                 "rationale": f"热度分 {e['heat_score']}，{e['platform']}第{e.get('rank')}名",
                 "source": "头条热点", "toutiao_type": type_key,
+                "toutiao_dedupe_key": dedupe_key,
                 "evidence": {"event_title": e["title"], "platform": e["platform"],
                              "domain": e["domain"], "rank": e.get("rank"),
                              "heat_score": e["heat_score"],
                              "cross_platforms": e.get("cross_platforms"),
-                             "source_url": e.get("source_url") or "",
+                             "source_url": e.get("source_url")
+                             if is_valid_http_url(e.get("source_url") or "")
+                             else "",
                              "collected_at": e.get("collected_at")},
                 "status": "candidate", "created_at": now(), "updated_at": now(),
             }
             from .feedback import apply_genre_weight, current_genre_weights
             apply_genre_weight(doc, await current_genre_weights(db))
-            await db.col("topic_candidates").insert_one(doc)
+            try:
+                await db.col("topic_candidates").insert_one(doc)
+            except DuplicateKeyError:
+                continue  # 并发生成选题唯一键兜底，不重复落池
             created.append(doc)
     if created:
         from .auto_create import maybe_auto_create
@@ -341,6 +419,7 @@ async def create_work(db: Database, *, title: str, domain: str = "综合",
     """生成头条文章/微头条发布包（人工发布）；合规拦截时不给可复制正文。"""
     if work_type not in ("article", "micro"):
         raise ValueError("作品类型只能是头条文章或微头条")
+    source_url = validate_http_url(source_url)  # 入库前校验，防 javascript: 等
     event = event_title or title
     template = {
         "article": "标题钩子+开头三行抛冲突+事件脉络+多方观点+影响分析+结尾互动",

@@ -163,7 +163,7 @@ const unrecordedTitle = computed(() =>
   border-radius: 999px;
   background: #ecf5ff;
   color: #1d6fd1;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   font-family: inherit;
   text-align: left;
@@ -198,7 +198,7 @@ button.nf-model-badge:hover {
   display: inline-block;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.6;
   white-space: nowrap;
 }
@@ -232,7 +232,7 @@ button.nf-model-badge:hover {
 
 .nf-model-detail-note {
   color: #909399;
-  font-size: 12px;
+  font-size: 13px;
   margin-bottom: 6px;
 }
 

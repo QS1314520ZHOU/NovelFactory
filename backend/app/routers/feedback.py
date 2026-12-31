@@ -86,12 +86,13 @@ async def import_preview(payload: ImportPreviewIn, db: Database = Depends(get_db
         existing_keys.add((s.get("work_type"), s.get("work_id") or s.get("title"),
                            s.get("date")))
     preview = []
-    for r in rows:
+    for r in rows[:fb.MAX_IMPORT_ROWS]:
         item = dict(r)
         item["will_update"] = fb.snapshot_key(r) in existing_keys
         preview.append(item)
-    return ok({"rows": preview, "errors": errors,
+    return ok({"rows": preview, "errors": errors[:100],
                "total": len(preview),
+               "truncated": len(rows) > len(preview),
                "will_update_count": sum(1 for r in preview if r["will_update"])},
               "导入预览生成，未写入；确认后才落库")
 
@@ -121,8 +122,11 @@ async def import_confirm(payload: ImportConfirmIn, db: Database = Depends(get_db
 
 @router.post("/weights/refresh")
 async def refresh_weights(db: Database = Depends(get_db)):
-    return ok(await fb.refresh_genre_weights(db, actor="用户"),
-              "题材权重已按真实数据重算（有界、小样本收缩）")
+    try:
+        res = await fb.refresh_genre_weights(db, actor="用户")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return ok(res, "题材权重已按真实数据重算（有界、小样本收缩）")
 
 
 @router.post("/threshold/confirm")
@@ -140,5 +144,6 @@ async def rollback(adjustment_id: str, db: Database = Depends(get_db)):
     try:
         res = await fb.rollback_adjustment(db, adjustment_id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        code = 409 if "后续调整" in str(e) or "刚被" in str(e) else 400
+        raise HTTPException(status_code=code, detail=str(e))
     return ok(res, "已回滚到调整前")
