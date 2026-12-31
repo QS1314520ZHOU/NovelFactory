@@ -328,10 +328,15 @@
             </div>
             <div v-if="(readiness?.worst_chapters || []).length" class="worst-strip">
               <span>AI味最重</span>
-              <el-tag v-for="w in readiness.worst_chapters.slice(0, 3)" :key="w.chapter_number"
+              <el-tag v-for="w in readiness.worst_chapters" :key="w.chapter_number"
                 type="warning" effect="plain">
                 第{{ w.chapter_number }}章 · 风险{{ w.risk_score }}
               </el-tag>
+              <el-button size="small" type="primary" plain
+                :loading="detemplateStarting"
+                :disabled="detemplateRunning && !detemplateTask?.paused"
+                @click="startWorstPolish">
+                定向润色这{{ readiness.worst_chapters.length }}章</el-button>
             </div>
 
             <section v-if="(readiness?.fixes || []).length" class="precheck-section">
@@ -848,6 +853,33 @@ async function startDetemplate() {
       `/api/publishing/projects/${precheckProjectId.value}/detemplate/start`,
       detemplatePayload())
     ElMessage.success('去模板化批量润色已启动')
+    loadDetemplateLatest()
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { detemplateStarting.value = false }
+}
+async function startWorstPolish() {
+  // AI味最重章定向润色：只带名单章，走同一质量闭环（诊断/复审选优）
+  const worst = (readiness.value?.worst_chapters || [])
+    .filter((w: any) => w.chapter_id)
+  if (!precheckProjectId.value || !worst.length) {
+    ElMessage.warning('先全书扫描预检，拿到AI味最重章名单'); return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `只定向润色AI味最重的${worst.length}章（第`
+      + worst.map((w: any) => w.chapter_number).join('、')
+      + `章），最多${detemplateRounds.value}轮，诊断后只改不合格章、`
+      + '复审不如原稿保留。确认开始？',
+      '定向润色AI味最重章',
+      { type: 'warning', confirmButtonText: '确认开始', cancelButtonText: '取消' })
+  } catch (e) { return }
+  detemplateStarting.value = true
+  try {
+    detemplateTask.value = await post(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/start`,
+      { ...detemplatePayload(), scope: 'all',
+        chapter_ids: worst.map((w: any) => w.chapter_id) })
+    ElMessage.success('定向润色已启动，只改AI味最重章')
     loadDetemplateLatest()
   } catch (e) { /* 拦截器已提示 */ }
   finally { detemplateStarting.value = false }

@@ -23,6 +23,17 @@ COMMON_RULES = (
     "所有内容必须原创，禁止照搬任何已有作品的人物、情节、世界观和表达。"
 )
 
+# 章节标题口语化（Qin 定版）：存量标题财务术语堆砌
+# （审计清单/盈亏平衡点/加急差旅单）像报表不像小说，后续章节改口语。
+CHAPTER_TITLE_RULES = (
+    "章节标题口语化：标题要像人说话、带具体事件或悬念，6-16字为宜，"
+    "如「掌门把账本拍我脸上了」「这笔钱谁花的谁认」；"
+    "禁止财务/公文术语堆砌（审计、清算、盈亏平衡、差旅单、坏账置换、"
+    "坐标、清单、报表、KPI 等词不得作标题主体，题材梗偶尔点缀最多一个）；"
+    "禁止「XX的XX」式名词短语连排、禁止每章同一种标题句式，"
+    "相邻章标题句式要换（疑问/对白/结果/反常细节交替）。"
+)
+
 
 def S(task: str, role: str, schema: str, extra: str = "") -> str:
     return f"【任务:{task}】{COMMON_RULES}\n你的角色：{role}。\n{extra}\n输出 JSON 结构：\n{schema}"
@@ -328,7 +339,8 @@ async def plot_agent(db: Database, project: dict, plan: dict, bible: dict, chara
         '"key_events":[str],"character_focus":[str],'
         '"foreshadow_actions":[{"action":"plant|advance|payoff","title":str,"description":str}],'
         '"ending_hook":str}]}',
-        "每章计划必须推动主线，场景必须有冲突与结果，禁止与前文已发生事件重复。")
+        "每章计划必须推动主线，场景必须有冲突与结果，禁止与前文已发生事件重复。"
+        + CHAPTER_TITLE_RULES)
     char_brief = [{"name": c.get("name"), "role": c.get("role"), "personality": c.get("personality")} for c in characters]
     user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n总体大纲：{(plan.get('total_outline') or project.get('total_outline') or '')[:2000]}\n"
             f"主线：{safe_json_dumps(plan.get('main_arc'), ensure_ascii=False)[:1000]}\n支线：{safe_json_dumps(plan.get('sub_arcs'), ensure_ascii=False)[:800]}\n"
@@ -648,7 +660,8 @@ def _writer_rules(word_min: int, word_max: int) -> str:
         "主要人物各有口头禅与说话习惯，场景给具体生活细节（数字、物件、动作、小习惯），"
         "用作者自己的观察代替通用描写；"
         "分段要求：每段 1-3 句、通常不超过 200 字，"
-        "人物对白独立成段，叙述与对白不得挤在同一大段，段落之间必须用空行分隔（禁止整章只有几个大段）。"
+        "人物对白独立成段，叙述与对白不得挤在同一大段，段落之间必须用空行分隔（禁止整章只有几个大段）；"
+        "11) " + CHAPTER_TITLE_RULES
     )
 
 

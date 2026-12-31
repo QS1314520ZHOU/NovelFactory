@@ -619,7 +619,9 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
                 "semantic_diagnosis": []}
     full_text = "\n\n".join(c["content"] for c in usable)
     flavor = analyze_ai_flavor(full_text)
-    per_chapter = [{"chapter_number": c.get("chapter_number"),
+    per_chapter = [{"chapter_id": c.get("_id"),
+                    "chapter_number": c.get("chapter_number"),
+                    "title": c.get("title") or "",
                     "risk_score": analyze_ai_flavor(c["content"])["risk_score"]}
                    for c in usable]
     worst = sorted(per_chapter, key=lambda x: -x["risk_score"])[:5]
