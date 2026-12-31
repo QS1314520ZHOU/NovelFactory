@@ -486,6 +486,20 @@ async def _add_version(db: Database, chapter_id: str, project_id: str, chapter_n
         {"chapter_id": chapter_id, "version_number": version_number})
     if existing:
         return existing
+    # 章节标题全书唯一性（生成/返工/校对落版本统一拦截）：与他章重复
+    # 自动按内容重拟并留痕，防番茄「本书中存在重复标题」发布被拒。
+    _others = [c async for c in db.col("chapters").find(
+        {"project_id": project_id, "_id": {"$ne": chapter_id}},
+        {"title": 1, "chapter_number": 1})]
+    if title and any(checks.normalize_chapter_title(c.get("title") or "") ==
+                     checks.normalize_chapter_title(title) for c in _others):
+        _new_title = checks.suggest_unique_title(
+            {"title": title, "chapter_number": chapter_number,
+             "summary": (extra or {}).get("summary") or content[:80]},
+            [c.get("title") or "" for c in _others])
+        extra = {**(extra or {}), "title_renamed_from": title,
+                 "title_rename_reason": "与全书其他章节标题重复，自动改名"}
+        title = _new_title
     doc = {"_id": _det_id("ver_", chapter_id, version_number), "chapter_id": chapter_id,
            "project_id": project_id,
            "chapter_number": chapter_number, "version_number": version_number, "title": title,

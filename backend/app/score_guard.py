@@ -241,14 +241,38 @@ async def _diagnose(db: Database, project_id: str, points: list[dict],
             {"internal_similarity": 1}):
         orig_max = max(orig_max, float((oc.get("internal_similarity") or {}).get("max_score") or 0))
     max_sim = max(max_sim, orig_max)
-    level = "主要可能" if max_sim >= 0.4 or dup_openings >= 2 else \
+    # 全书跨章情节重复（同事件/同骗局重演，含非相邻章如第14/56/57章）
+    all_chs = [c async for c in db.col("chapters").find(
+        {"project_id": project_id, "status": {"$in": ARCHIVED_STATUSES},
+         "chapter_number": {"$lte": latest}},
+        {"chapter_number": 1, "title": 1, "content": 1})
+        .sort("chapter_number", 1).limit(300)]
+    repeat_pairs = checks.plot_repeat_pairs(all_chs)
+    dup_title_groups = checks.duplicate_title_groups(all_chs)
+    if repeat_pairs:
+        max_sim = max(max_sim, repeat_pairs[0]["similarity"])
+        sim_pair = [repeat_pairs[0]["chapter_a"], repeat_pairs[0]["chapter_b"]]
+    level = "主要可能" if max_sim >= 0.4 or dup_openings >= 2 \
+        or dup_title_groups else \
         "可能" if max_sim >= 0.2 or dup_openings >= 1 else "未见明显"
     cause("repeat_plot", "剧情重复", level,
           {"max_similarity": round(max_sim, 3), "similar_pair": sim_pair,
-           "duplicate_openings": dup_openings, "compared_chapters": len(recent_chs)},
-          f"近{len(recent_chs)}章最高相似度{round(max_sim, 3)}"
+           "duplicate_openings": dup_openings,
+           "compared_chapters": len(all_chs),
+           "plot_repeat_pairs": repeat_pairs[:10],
+           "duplicate_title_groups": [
+               {"title": g["title"],
+                "chapters": [c["chapter_number"] for c in g["chapters"]]}
+               for g in dup_title_groups]},
+          f"全书{len(all_chs)}章最高相似度{round(max_sim, 3)}"
           + (f"（第{sim_pair[0]}章与第{sim_pair[1]}章）" if sim_pair else "")
           + f"，开头重复信号{dup_openings}处"
+          + ("；" + "；".join(p["note"] for p in repeat_pairs[:3])
+             if repeat_pairs else "")
+          + ("；重复标题：" + "、".join(
+              f"《{g['title']}》第"
+              + "/".join(str(c["chapter_number"]) for c in g["chapters"])
+              + "章" for g in dup_title_groups) if dup_title_groups else "")
           + ("，剧情有重复堆叠迹象。" if level != "未见明显" else "，未见明显重复。"))
 
     # 2) 记忆污染：上下文事实量

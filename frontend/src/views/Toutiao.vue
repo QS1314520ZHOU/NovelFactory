@@ -36,7 +36,15 @@
         <el-table :data="data?.sources || []" size="small" max-height="320">
           <el-table-column label="来源" min-width="140" prop="name" />
           <el-table-column label="领域" width="70" prop="domain" />
-          <el-table-column label="状态" width="80" prop="health_status" />
+          <el-table-column label="状态" width="80">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.health_status === '正常' ? 'success' : row.health_status === '异常' ? 'danger' : 'info'">{{ row.health_status || '未采集' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="条数" width="60" prop="last_entry_count" />
+          <el-table-column label="异常原因" min-width="180" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.last_error || '—' }}</template>
+          </el-table-column>
           <el-table-column label="启用" width="70">
             <template #default="{ row }">
               <el-switch :model-value="row.enabled" @change="(v: any) => toggleSource(row, v)" />

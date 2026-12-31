@@ -11,8 +11,11 @@ from pydantic import BaseModel
 from .. import config
 from ..db import Database
 from ..deps import get_db, ok
-from ..publishing import (NO_AUTO_PUBLISH_NOTE, deny_auto_publish, mark_publish_failed, mark_published,
-                          prepare_publish_job, zip_package)
+from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
+                          deny_auto_publish, mark_publish_failed, mark_published,
+                          prepare_publish_job, publish_precheck,
+                          precheck_report_markdown, rename_chapter_title,
+                          zip_package)
 from ..utils import page_args, paged, serialize
 from ..volumes import chapter_volume_fields, project_volumes
 
@@ -32,6 +35,51 @@ class MarkPublishedIn(BaseModel):
 
 class MarkFailedIn(BaseModel):
     failure_reason: str
+
+
+class RenameTitleIn(BaseModel):
+    title: str
+
+
+@router.get("/projects/{project_id}/precheck")
+async def precheck(project_id: str, db: Database = Depends(get_db)):
+    """存量全书发布预检：重复标题清单/章号/分卷/字数/错别字/情节重复。"""
+    try:
+        return ok(serialize(await publish_precheck(db, project_id)))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/precheck/report.md")
+async def precheck_report(project_id: str, db: Database = Depends(get_db)):
+    from fastapi.responses import PlainTextResponse
+    try:
+        report = await publish_precheck(db, project_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    project = await db.col("projects").find_one({"_id": project_id})
+    return PlainTextResponse(
+        precheck_report_markdown(report, (project or {}).get("name") or ""),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition":
+                 "attachment; filename=publish-precheck-report.md"})
+
+
+@router.post("/projects/{project_id}/fix-duplicate-titles")
+async def fix_duplicate_titles(project_id: str,
+                               db: Database = Depends(get_db)):
+    fixed = await auto_fix_duplicate_titles(db, project_id)
+    return ok({"fixed": fixed}, f"已自动改名 {len(fixed)} 章（保留最早章）")
+
+
+@router.post("/chapters/{chapter_id}/rename-title")
+async def rename_title(chapter_id: str, payload: RenameTitleIn,
+                       db: Database = Depends(get_db)):
+    try:
+        chapter = await rename_chapter_title(db, chapter_id, payload.title)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(chapter), "章节已改名")
 
 
 @router.post("/prepare")

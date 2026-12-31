@@ -84,6 +84,46 @@ class MarketFetchError(ValueError):
         self.kind = kind
 
 
+ERROR_KIND_LABELS = {
+    "robots": "robots.txt 禁止或不可用",
+    "http": "HTTP 非 200 响应",
+    "parse_empty": "页面可达但解析为空（JS 渲染或结构变化）",
+    "login_wall": "需登录/访客验证（不登录采集）",
+    "anti_bot": "被站点反爬拦截",
+    "blocked": "地址被安全策略拦截",
+    "network": "网络不可达",
+    "empty": "页面正文为空",
+    "invalid": "来源地址不合法",
+    "fetch": "采集失败",
+}
+
+
+def classify_fetch_error(e: Exception) -> tuple[str, str]:
+    """把采集异常归类成用户能看懂的原因：(kind, 中文说明)。"""
+    msg = str(e)[:240]
+    kind = getattr(e, "kind", "") or ""
+    low = msg.lower()
+    if not kind or kind == "fetch":
+        if "robots" in low:
+            kind = "robots"
+        elif "passport" in low or "visitor" in low or "登录" in msg:
+            kind = "login_wall"
+        elif "unauthorized ai agent" in low or "反爬" in msg or "probe.js" in low:
+            kind = "anti_bot"
+        elif msg.startswith("HTTP "):
+            kind = "http"
+        elif "未解析" in msg or "解析为空" in msg:
+            kind = "parse_empty"
+        elif any(w in low for w in ("timed out", "timeout", "connect", "dns",
+                                     "name resolution", "network")):
+            kind = "network"
+        else:
+            kind = kind or "fetch"
+    label = ERROR_KIND_LABELS.get(kind, ERROR_KIND_LABELS["fetch"])
+    detail = msg if msg and label not in msg else label
+    return kind, f"{label}：{detail}" if detail != label else label
+
+
 async def ensure_preset_sources(db: Database) -> int:
     """首次启用主动研究时种子预置来源。
 
@@ -208,8 +248,18 @@ async def fetch_public_html(url: str, *,
                             status, robots_text = alt_status, alt_text
                     except Exception:  # noqa: BLE001 - 回退拿不到则继续保守跳过
                         pass
-            if status != 200:
+            if status in (404, 410):
+                # RFC 9309：robots.txt 不存在视为无限制，不得误判跳过
+                # （百度热搜 top.baidu.com 即 404，此前全被跳过）。
+                parser = RobotFileParser()
+                parser.parse([])
+                cache[origin] = parser
+            elif status != 200:
+                # 202 等非 200 多为反爬验证页（起点即如此），保守跳过并说明
                 cache[origin] = None
+                raise MarketFetchError(
+                    f"robots.txt 返回 HTTP {status}（疑似反爬验证页），保守起见不采集",
+                    kind="anti_bot")
             else:
                 parser = RobotFileParser()
                 parser.parse(robots_text.splitlines())
@@ -232,6 +282,15 @@ async def fetch_public_html(url: str, *,
         raise MarketFetchError(f"HTTP {status}（非 200 响应不采集）", kind="http")
     if not text.strip():
         raise MarketFetchError("页面正文为空，不采集", kind="empty")
+    low = text[:4000].lower()
+    if "passport.weibo.com" in final_url or "sina visitor system" in low \
+            or "/visitor/visitor" in final_url:
+        raise MarketFetchError(
+            "页面跳转到访客/登录验证（微博热搜需登录态），不登录采集",
+            kind="login_wall")
+    if "unauthorized ai agent" in low or "probe.js" in low:
+        raise MarketFetchError(
+            "站点返回反爬验证页（无榜单内容），不绕过采集", kind="anti_bot")
     return text, final_url
 
 
@@ -246,6 +305,12 @@ _NAV_TITLES = {
     "首页", "排行榜", "榜单", "分类", "书库", "完本", "免费", "登录", "注册",
     "更多", "下一页", "上一页", "全部", "男频", "女频", "出版", "漫画", "听书",
     "作家专区", "我的书架", "搜索", "详情", "开始阅读", "加入书架", "立即阅读",
+    "Home", "Ranking", "Become a Writer", "Writer Benefits", "Start Reading",
+    "Search", "Login", "Sign Up", "More", "Read Now",
+    "Moon Ticket", "Best Sellers", "Rising Stars", "Completed", "Ongoing",
+    "New Releases", "Popular", "Trending", "Categories", "Library",
+    "Must Reads", "Previous", "Next", "About us", "Contact us", "Help",
+    "Privacy Policy", "Terms of Use", "Copyright Complaint",
 }
 
 
@@ -344,21 +409,32 @@ def _json_candidates(value: Any, out: list[dict[str, Any]], depth: int = 0) -> N
     if depth > 8 or len(out) >= 150:
         return
     if isinstance(value, dict):
-        title = (value.get("title") or value.get("bookName") or value.get("book_name")
+        title = (value.get("title") or value.get("Title") or value.get("word")
+                 or value.get("bookName") or value.get("book_name")
                  or value.get("name") or value.get("novelName"))
         # name 太泛，只有同时带作者/排名/分类等榜单字段时才当作品。
         has_book_meta = any(k in value for k in (
             "author", "authorName", "writer", "rank", "ranking", "category",
-            "genre", "bookId", "book_id", "novelId"))
+            "genre", "bookId", "book_id", "novelId",
+            "HotValue", "hotScore", "hot_score", "ClusterId", "index"))
         if title and has_book_meta:
             item = _candidate(
                 title,
                 " ".join(str(value.get(k) or "") for k in
                          ("category", "genre", "status", "heat", "score")),
                 author=value.get("author") or value.get("authorName") or value.get("writer"),
-                genre=value.get("genre") or value.get("category") or value.get("categoryName"),
-                rank=value.get("rank") or value.get("ranking") or value.get("rankNum"),
-                heat=value.get("heat") or value.get("hot") or value.get("popularity"),
+                genre=(value.get("genre") or value.get("category")
+                       or value.get("categoryName")
+                       or value.get("InterestCategory")),
+                rank=(value.get("rank") or value.get("ranking")
+                      or value.get("rankNum")
+                      or (int(value["index"]) + 1
+                          if str(value.get("index", "")).isdigit() else None)),
+                heat=(value.get("heat") or value.get("hot")
+                      or value.get("popularity") or value.get("HotValue")
+                      or value.get("hotScore") or value.get("hot_score")),
+                href=str(value.get("Url") or value.get("url")
+                         or value.get("appUrl") or ""),
                 score=value.get("score") or value.get("rating"),
                 word_count=value.get("wordCount") or value.get("word_count"),
                 status=value.get("status"),
@@ -473,6 +549,19 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
     """从公开榜单 HTML 提取元数据；取不到的字段留空，绝不补造。"""
     candidates: list[dict[str, Any]] = []
 
+    # 0) 百度热搜 s-data 数据岛：<!--s-data:{...}-->
+    for raw in re.findall(r"<!--s-data:(.*?)-->", page_html, flags=re.S):
+        try:
+            _json_candidates(json.loads(html_lib.unescape(raw)), candidates)
+        except Exception:
+            continue
+    # 0b) 整页 JSON（头条热榜接口 origin=toutiao_pc 返回 data[].Title/HotValue）
+    stripped = page_html.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            _json_candidates(json.loads(stripped), candidates)
+        except Exception:
+            pass
     # 1) 页面内嵌 JSON（常见于榜单快照/前端数据岛）
     for script in re.findall(r"(?is)<script[^>]*>(.*?)</script>", page_html):
         script = html_lib.unescape(script).strip()
@@ -495,12 +584,16 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
 
     # 3) 表格行 / 列表项 / 文章卡片：首个作品链接作书名，整块作元数据上下文
     block_pattern = re.compile(
-        r"(?is)<(li|tr|article)\b[^>]*>(.*?)</\1>")
-    for _tag, block in block_pattern.findall(page_html):
+        r"(?is)<(li|tr|article)\b([^>]*)>(.*?)</\1>")
+    for _tag, _attrs, block in block_pattern.findall(page_html):
+        if re.search(r"nav|menu|header|footer|breadcrumb", _attrs, flags=re.I):
+            continue  # 导航/页脚列表不是榜单条目（Dreame RankNav 等）
         anchors = re.findall(
             r"(?is)<a\b([^>]*)>(.*?)</a>", block)
         context = _clean_text(block)
         chosen = None
+        anchors = sorted(anchors, key=lambda a: 0 if re.search(
+            r"/(?:book|info|detail|novel|story)/", a[0], flags=re.I) else 1)
         for attrs, inner in anchors:
             title_attr = re.search(r"(?is)\btitle\s*=\s*[\"']([^\"']+)[\"']", attrs)
             href_match = re.search(r"(?is)\bhref\s*=\s*[\"']([^\"']+)[\"']", attrs)
@@ -510,7 +603,7 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
             if item:
                 chosen = item
                 # 明确的作品详情链接优先；普通链接先留作候选继续找。
-                if re.search(r"/(?:book|info|detail|novel)/", href, flags=re.I):
+                if re.search(r"/(?:book|info|detail|novel|story)/", href, flags=re.I):
                     break
         if chosen:
             candidates.append(chosen)
@@ -521,7 +614,7 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
         if not href_match:
             continue
         href = urljoin(base_url, html_lib.unescape(href_match.group(1)))
-        if not re.search(r"/(?:book|info|detail|novel)/", href, flags=re.I):
+        if not re.search(r"/(?:book|info|detail|novel|story)/", href, flags=re.I):
             continue
         title_attr = re.search(r"(?is)\btitle\s*=\s*[\"']([^\"']+)[\"']", attrs)
         title = title_attr.group(1) if title_attr else _clean_text(inner)
@@ -553,6 +646,13 @@ def parse_ranking_html(page_html: str, *, base_url: str = "",
         if len(deduped) >= limit:
             break
 
+    ranks = [i.get("rank") for i in deduped if i.get("rank") is not None]
+    if len(ranks) != len(set(ranks)):
+        # 多榜单卡片 index 各自从 0 起会重号；列表顺序才是真实排名
+        for index, item in enumerate(deduped, start=1):
+            item["rank"] = index
+            item["rank_source"] = "order"
+        return deduped
     # 列表顺序本身就是排名信号；仅给尚无显式排名者按出现顺序编号并标注来源。
     for index, item in enumerate(deduped, start=1):
         if item.get("rank") is None:
@@ -670,13 +770,17 @@ async def _collect_source(db: Database, source: dict, *, run_id: str,
                 "updated_at": now(),
             }})
     except MarketFetchError as e:
-        result["status"] = "skipped" if e.kind == "robots" else "failed"
-        result["error"] = str(e)[:300]
+        result["status"] = "skipped" if e.kind in ("robots", "login_wall",
+                                                   "anti_bot") else "failed"
+        result["error_kind"], result["error"] = classify_fetch_error(e)
+        result["error"] = result["error"][:300]
         await db.col("market_sources").update_one(
             {"_id": source_id},
             {"$set": {
-                "health_status": "已跳过" if e.kind == "robots" else "异常",
+                "health_status": "已跳过" if e.kind in (
+                    "robots", "login_wall", "anti_bot") else "异常",
                 "last_error": result["error"],
+                "last_error_kind": result.get("error_kind", e.kind),
                 "last_entry_count": result["parsed"],
                 "updated_at": now(),
             }})

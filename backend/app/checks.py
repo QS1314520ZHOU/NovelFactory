@@ -1033,3 +1033,110 @@ def short_story_checks(text: str, outline: list[dict] | None = None,
             "重新分段：短句短段、每段1-3句、通常不超过200字，"
             "对白独立成段，段间空行分隔"))
     return issues
+
+
+# ---------------- 章节标题唯一性与情节重复（发布预检） ----------------
+_CN_NUM = "二三四五六七八九十"
+
+
+def normalize_chapter_title(title: str) -> str:
+    """标题归一：去「第N章」前缀、标点与空白，番茄判重口径保守对齐。"""
+    t = re.sub(r"^\s*第\s*[\d一二三四五六七八九十百千]+\s*章\s*[:：、.\-]?\s*",
+               "", str(title or ""))
+    return re.sub(r"[\s，。！？、；：「」『』《》〈〉\"'“”‘’·—\-_（）()【】\[\]]+",
+                  "", t).lower()
+
+
+def duplicate_title_groups(chapters: list[dict]) -> list[dict]:
+    """全书重复标题分组：保留最早章，后续章给改名建议。"""
+    by: dict[str, list[dict]] = {}
+    for c in sorted(chapters, key=lambda x: x.get("chapter_number") or 0):
+        key = normalize_chapter_title(c.get("title") or "")
+        if key:
+            by.setdefault(key, []).append(c)
+    groups = []
+    for key, rows in by.items():
+        if len(rows) < 2:
+            continue
+        groups.append({
+            "normalized_title": key,
+            "title": rows[0].get("title") or "",
+            "keep_chapter": rows[0].get("chapter_number"),
+            "chapters": [{"chapter_id": c.get("_id"),
+                          "chapter_number": c.get("chapter_number"),
+                          "title": c.get("title") or "",
+                          "status": c.get("status") or ""} for c in rows],
+            "rename_suggestions": [
+                {"chapter_id": c.get("_id"),
+                 "chapter_number": c.get("chapter_number"),
+                 "old_title": c.get("title") or "",
+                 "suggested_title": suggest_unique_title(
+                     c, [r.get("title") or "" for r in chapters
+                         if r is not c])}
+                for c in rows[1:]],
+        })
+    return groups
+
+
+def suggest_unique_title(chapter: dict, taken_titles: list[str]) -> str:
+    """按本章内容重拟区分标题：优先摘要/目标关键词，兜底加序数后缀。"""
+    base = re.sub(r"^\s*第\s*[\d一二三四五六七八九十百千]+\s*章\s*[:：、.\-]?\s*",
+                  "", str(chapter.get("title") or "")).strip() or "未命名章节"
+    taken = {normalize_chapter_title(t) for t in taken_titles}
+    hint = ""
+    for field in ("summary", "goal", "outline_summary"):
+        text = str(chapter.get(field) or "")
+        # 取摘要里第一个有区分度的短语（逗号前 4-10 字）
+        for seg in re.split(r"[，。；：、\n]", text):
+            seg = seg.strip()
+            if 4 <= len(seg) <= 12 and normalize_chapter_title(seg) not in \
+                    normalize_chapter_title(base):
+                hint = seg
+                break
+        if hint:
+            break
+    candidates = []
+    if hint:
+        candidates += [f"{base}：{hint}", f"{hint}之后", f"{base}·{hint}"]
+    candidates += [f"{base}（{c}）" for c in _CN_NUM]
+    candidates += [f"{base}（续{i}）" for i in range(2, 20)]
+    for cand in candidates:
+        if normalize_chapter_title(cand) not in taken and len(cand) <= 40:
+            return cand
+    return f"{base}（第{chapter.get('chapter_number')}章）"[:40]
+
+
+def plot_repeat_pairs(chapters: list[dict], *, threshold: float = 0.18,
+                      limit: int = 20) -> list[dict]:
+    """跨章情节重复：8-gram 包含度 + 同标题/同事件关键词，报告相似度。
+
+    同骗局同事件重演即使文字改写，标题相同或关键词高度重合也会命中；
+    阈值低于整段搬运（0.5），只作预检报告不自动判死。
+    """
+    rows = [c for c in chapters if (c.get("content") or "").strip()]
+    rows.sort(key=lambda x: x.get("chapter_number") or 0)
+    shingle_sets = {c["_id"]: shingles(c.get("content") or "", 8)
+                    for c in rows}
+    pairs = []
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            sim = max(containment(shingle_sets[a["_id"]], shingle_sets[b["_id"]]),
+                      containment(shingle_sets[b["_id"]], shingle_sets[a["_id"]]))
+            same_title = bool(normalize_chapter_title(a.get("title") or "")) and \
+                normalize_chapter_title(a.get("title") or "") == \
+                normalize_chapter_title(b.get("title") or "")
+            if sim >= threshold or (same_title and sim >= 0.05):
+                pairs.append({
+                    "chapter_a": a.get("chapter_number"),
+                    "chapter_b": b.get("chapter_number"),
+                    "title_a": a.get("title") or "",
+                    "title_b": b.get("title") or "",
+                    "similarity": round(sim, 3),
+                    "same_title": same_title,
+                    "level": "高" if sim >= 0.5 else "中" if sim >= 0.3 else "低",
+                    "note": (f"第{a.get('chapter_number')}章与"
+                             f"第{b.get('chapter_number')}章相似度 {sim:.2f}"
+                             + ("，且标题相同，疑似同事件重演" if same_title
+                                else "，疑似重复情节/段落"))})
+    pairs.sort(key=lambda p: -p["similarity"])
+    return pairs[:limit]

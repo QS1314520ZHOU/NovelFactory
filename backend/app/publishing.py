@@ -162,6 +162,203 @@ async def _recheck_chapter(db: Database, c: dict) -> list[str]:
     return errors
 
 
+async def _all_chapters(db: Database, project_id: str) -> list[dict]:
+    return [c async for c in db.col("chapters").find(
+        {"project_id": project_id}).sort("chapter_number", 1)]
+
+
+async def rename_chapter_title(db: Database, chapter_id: str,
+                               new_title: str, *, reason: str = "") -> dict:
+    """一键改名：更新章节与当前版本标题并留痕（已发布章不改）。"""
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    if not chapter:
+        raise ValueError("章节不存在")
+    if chapter.get("status") == "PUBLISHED":
+        raise ValueError("已发布章节不能改名，请在平台后台处理")
+    new_title = (new_title or "").strip()
+    ok, msg = _title_ok(new_title)
+    if not ok:
+        raise ValueError(msg)
+    others = [c async for c in db.col("chapters").find(
+        {"project_id": chapter["project_id"], "_id": {"$ne": chapter_id}})]
+    if any(checks.normalize_chapter_title(c.get("title") or "") ==
+           checks.normalize_chapter_title(new_title) for c in others):
+        raise ValueError("新标题与全书其他章节仍重复")
+    old = chapter.get("title") or ""
+    trace = {"old_title": old, "new_title": new_title,
+             "reason": reason or "人工改名", "at": iso(now())}
+    await db.col("chapters").update_one(
+        {"_id": chapter_id},
+        {"$set": {"title": new_title, "updated_at": now()},
+         "$push": {"title_rename_history": trace}})
+    if isinstance(chapter.get("version_count"), int):
+        await db.col("chapter_versions").update_one(
+            {"chapter_id": chapter_id,
+             "version_number": chapter["version_count"]},
+            {"$set": {"title": new_title},
+             "$push": {"title_rename_history": trace}})
+    await db.log("publishing",
+                 f"第{chapter.get('chapter_number')}章改名：《{old}》→《{new_title}》",
+                 project_id=chapter["project_id"], chapter_id=chapter_id)
+    return {**chapter, "title": new_title, "title_rename_history":
+            (chapter.get("title_rename_history") or []) + [trace]}
+
+
+async def auto_fix_duplicate_titles(db: Database, project_id: str,
+                                    only_chapter_ids: set | None = None) -> list[dict]:
+    """全书重复标题自动改名：保留最早章，后续未发布章按内容重拟并留痕。"""
+    chapters = await _all_chapters(db, project_id)
+    fixed = []
+    for group in checks.duplicate_title_groups(chapters):
+        for sug in group["rename_suggestions"]:
+            if only_chapter_ids is not None and \
+                    sug["chapter_id"] not in only_chapter_ids:
+                continue
+            chapter = next(c for c in chapters
+                           if c["_id"] == sug["chapter_id"])
+            if chapter.get("status") == "PUBLISHED":
+                continue
+            renamed = await rename_chapter_title(
+                db, sug["chapter_id"], sug["suggested_title"],
+                reason=f"与第{group['keep_chapter']}章标题重复，发布前自动改名")
+            chapter["title"] = renamed["title"]
+            fixed.append({"chapter_number": sug["chapter_number"],
+                          "old_title": sug["old_title"],
+                          "new_title": sug["suggested_title"],
+                          "duplicate_with": group["keep_chapter"]})
+    return fixed
+
+
+async def publish_precheck(db: Database, project_id: str,
+                           chapter_ids: list[str] | None = None) -> dict:
+    """发布预检清单：全书扫描，不合格项明确列出不静默放行。"""
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    all_chapters = await _all_chapters(db, project_id)
+    if chapter_ids:
+        targets = [c for c in all_chapters if c["_id"] in set(chapter_ids)]
+    else:
+        targets = [c for c in all_chapters if c.get("status") in
+                   ("ARCHIVED", "PUBLISH_PENDING", "PUBLISHED")]
+    settings = await db.get_settings()
+    word_min = int(settings.get("word_count_min", 2000) or 0)
+    items: list[dict] = []
+
+    def add(key, label, ok, detail, level="error"):
+        items.append({"key": key, "label": label, "ok": bool(ok),
+                      "level": level if not ok else "ok", "detail": detail})
+
+    groups = checks.duplicate_title_groups(all_chapters)
+    add("duplicate_titles", "章节标题全书唯一", not groups,
+        "无重复标题" if not groups else "；".join(
+            f"《{g['title']}》第{g['keep_chapter']}章保留，"
+            + "、".join(f"第{s['chapter_number']}章建议改《{s['suggested_title']}》"
+                        for s in g["rename_suggestions"]) for g in groups))
+    nums = [c.get("chapter_number") for c in targets]
+    dup_nums = sorted({n for n in nums if nums.count(n) > 1})
+    add("chapter_numbers_unique", "章号无重号", not dup_nums,
+        "无重号" if not dup_nums else f"重号章节：{dup_nums}")
+    gaps = []
+    if nums:
+        present = {c.get("chapter_number") for c in all_chapters}
+        gaps = [n for n in range(min(nums), max(nums) + 1)
+                if n not in present]
+    add("chapter_numbers_continuous", "章号连续无跳号", not gaps,
+        "章号连续" if not gaps else f"缺失章节号：{gaps}", level="warning")
+    vols = project_volumes(project)
+    ungrouped = [c["chapter_number"] for c in targets
+                 if not chapter_volume_fields(vols, c["chapter_number"])
+                 ["volume_number"]]
+    add("volume_assignment", "分卷归属正确", not ungrouped,
+        "全部章节已归卷" if not ungrouped else f"未归卷章节：{ungrouped}",
+        level="warning")
+    short = [c["chapter_number"] for c in targets
+             if count_cjk_words(c.get("content") or "") < word_min]
+    add("word_count", f"字数达标（≥{word_min}）", not short,
+        "全部达标" if not short else f"字数不足章节：{short}")
+    typo_rows, opening_rows, format_rows = [], [], []
+    for c in targets:
+        typos = [i for i in checks.check_typos(c.get("content") or "")
+                 if i.get("severity") in ("major", "critical")]
+        if typos:
+            typo_rows.append(f"第{c['chapter_number']}章{len(typos)}处")
+        opening = [i for i in checks.check_opening_completeness(
+            c.get("content") or "") if i.get("severity") == "major"]
+        if opening:
+            opening_rows.append(f"第{c['chapter_number']}章首句不完整")
+        fok, probs = _format_ok(c.get("content") or "", 0)
+        if not fok:
+            format_rows.append(f"第{c['chapter_number']}章：{'；'.join(probs)}")
+    add("typos", "错别字检查", not typo_rows,
+        "无严重错别字" if not typo_rows else "、".join(typo_rows),
+        level="warning")
+    add("opening", "首句完整", not opening_rows,
+        "首句完整" if not opening_rows else "、".join(opening_rows))
+    add("paragraph_format", "段落格式", not format_rows,
+        "格式正常" if not format_rows else "；".join(format_rows))
+    pairs = checks.plot_repeat_pairs(all_chapters)
+    hard_pairs = [p for p in pairs if p["similarity"] >= 0.5]
+    add("plot_repeat", "情节重复检测", not pairs,
+        "未见明显重复情节" if not pairs else "；".join(
+            p["note"] for p in pairs[:10]),
+        level="error" if hard_pairs else "warning")
+    errors = [i for i in items if not i["ok"] and i["level"] == "error"]
+    warnings = [i for i in items if not i["ok"] and i["level"] == "warning"]
+    # 存量修复提示：每处具体保留哪章、改哪章、情节怎么改
+    repairs: list[dict] = []
+    by_number = {c.get("chapter_number"): c for c in all_chapters}
+    for g in groups:
+        for sug in g["rename_suggestions"]:
+            ch = by_number.get(sug["chapter_number"]) or {}
+            published = ch.get("status") == "PUBLISHED"
+            repairs.append({
+                "kind": "duplicate_title",
+                "chapter_number": sug["chapter_number"],
+                "detail": f"保留第{g['keep_chapter']}章《{g['title']}》，"
+                          f"第{sug['chapter_number']}章改名为"
+                          f"《{sug['suggested_title']}》",
+                "action": ("该章已发布，系统不自动改已发布内容，"
+                           "请去番茄作者后台改标题" if published else
+                           "点一键改名改系统内未发布稿，发布包重新生成后"
+                           "再上传"),
+                "published": published})
+    for pair in pairs:
+        repairs.append({
+            "kind": "plot_repeat",
+            "chapter_number": pair["chapter_b"],
+            "detail": pair["note"],
+            "action": f"保留第{pair['chapter_a']}章事件线；"
+                      f"第{pair['chapter_b']}章改事件推进：换冲突对象/"
+                      "揭露新信息/改变结局走向，删与前章相同的骗局步骤"
+                      "与段落，再重新审查",
+            "published": (by_number.get(pair["chapter_b"]) or {})
+            .get("status") == "PUBLISHED"})
+    return {"project_id": project_id, "chapter_count": len(targets),
+            "all_passed": not errors, "items": items,
+            "errors": errors, "warnings": warnings,
+            "duplicate_title_groups": groups, "plot_repeat_pairs": pairs,
+            "repair_suggestions": repairs}
+
+
+def precheck_report_markdown(report: dict, project_name: str = "") -> str:
+    lines = [f"# 《{project_name}》存量全书扫描报告", "",
+             f"- 扫描章节：{report.get('chapter_count')} 章",
+             f"- 预检结论：{'通过' if report.get('all_passed') else '未通过'}",
+             "", "## 预检清单", ""]
+    for i in report.get("items") or []:
+        mark = "✅" if i["ok"] else "⚠️" if i["level"] == "warning" else "❌"
+        lines.append(f"- {mark} {i['label']}：{i['detail']}")
+    lines += ["", "## 修复提示", ""]
+    repairs = report.get("repair_suggestions") or []
+    if not repairs:
+        lines.append("- 无需修复")
+    for r in repairs:
+        lines.append(f"- 第{r['chapter_number']}章：{r['detail']}。"
+                     f"处理：{r['action']}")
+    return "\n".join(lines) + "\n"
+
+
 async def prepare_publish_job(db: Database, project_id: str, chapter_ids: list[str] | None = None,
                               task_id: str | None = None) -> dict:
     """为已定稿章节生成发布包并进入待发布队列。所有检查通过才生成；任何情况下不自动发布。
@@ -196,6 +393,28 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
             raise ValueError(
                 "以下章节未定稿，不能生成发布包：" + "、".join(
                     f"第{c['chapter_number']}章（{c.get('status')}）" for c in not_final))
+    # 全书重复标题先自动改名（保留最早章），再生成发布包
+    renamed = await auto_fix_duplicate_titles(
+        db, project_id, only_chapter_ids={c["_id"] for c in chapters})
+    if renamed:
+        chapters = [c async for c in db.col("chapters").find(
+            {"_id": {"$in": [c["_id"] for c in chapters]}}).sort(
+                "chapter_number", 1)]
+    precheck = await publish_precheck(
+        db, project_id, [c["_id"] for c in chapters])
+    # 情节高度重复/首句残缺等预检硬错误阻断；重复标题已自动改名不在此列
+    _pre_errors = [i["detail"] for i in precheck["errors"]
+                   if i["key"] != "duplicate_titles"]
+    _pkg_ids = {c["_id"] for c in chapters}
+    for _g in precheck["duplicate_title_groups"]:
+        if any(c["chapter_id"] in _pkg_ids for c in _g["chapters"]):
+            _pre_errors.append(
+                f"本书中存在重复标题《{_g['title']}》："
+                + "、".join(f"第{c['chapter_number']}章"
+                            for c in _g["chapters"])
+                + "（已发布章无法自动改名，请先处理）")
+    if _pre_errors:
+        raise ValueError("发布预检未通过：" + "；".join(_pre_errors))
     key = "job:" + ",".join(sorted(c["_id"] for c in chapters))
     existing = await db.col("publishing_jobs").find_one({"project_id": project_id, "idempotency_key": key})
     fingerprint = _package_fingerprint(chapters, project_volumes(project))
@@ -261,6 +480,8 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
             if sim >= 0.5:
                 errors.append(f"第{a['chapter_number']}章与第{b['chapter_number']}章内容高度重复（{sim:.2f}）")
     checks_result["duplicate"] = {"max_similarity": round(max_sim, 3), "duplicate_titles": dup_titles}
+    checks_result["precheck"] = precheck
+    checks_result["renamed_titles"] = renamed
 
     # 标题/简介检查（使用发布元数据）
     try:

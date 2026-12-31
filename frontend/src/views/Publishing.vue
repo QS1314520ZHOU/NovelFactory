@@ -59,6 +59,60 @@
         </div>
       </el-tab-pane>
 
+      <el-tab-pane label="发布预检" name="precheck">
+        <div class="nf-card">
+          <div class="toolbar">
+            <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px">
+              <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
+            </el-select>
+            <el-button type="primary" :loading="prechecking" @click="doPrecheck">全书扫描预检</el-button>
+            <el-button :loading="fixingTitles" @click="doFixTitles">一键改重复标题</el-button>
+            <el-button @click="exportReport">导出扫描报告</el-button>
+          </div>
+          <template v-if="precheck">
+            <el-alert :type="precheck.all_passed ? 'success' : 'error'" :closable="false"
+              :title="precheck.all_passed ? '预检通过' : '预检未通过，不合格项见下表'" style="margin-bottom:12px" />
+            <el-table :data="precheck.items || []" size="small">
+              <el-table-column label="检查项" width="180" prop="label" />
+              <el-table-column label="结果" width="90">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.ok ? 'success' : row.level === 'warning' ? 'warning' : 'danger'">
+                    {{ row.ok ? '通过' : row.level === 'warning' ? '警告' : '不通过' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="详情" min-width="320" prop="detail" show-overflow-tooltip />
+            </el-table>
+            <template v-if="(precheck.duplicate_title_groups || []).length">
+              <div class="nf-card-title mt-12">重复标题改名建议（保留最早章）</div>
+              <el-table :data="renameRows" size="small">
+                <el-table-column label="章节" width="90">
+                  <template #default="{ row }">第{{ row.chapter_number }}章</template>
+                </el-table-column>
+                <el-table-column label="原标题" min-width="200" prop="old_title" show-overflow-tooltip />
+                <el-table-column label="建议标题" min-width="220" prop="suggested_title" show-overflow-tooltip />
+                <el-table-column label="操作" width="110">
+                  <template #default="{ row }">
+                    <el-button size="small" type="primary" text @click="doRename(row)">按建议改名</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </template>
+          </template>
+            <template v-if="(precheck.repair_suggestions || []).length">
+              <div class="nf-card-title mt-12">修复提示（保留哪章、改哪章、情节怎么改）</div>
+              <el-table :data="precheck.repair_suggestions" size="small">
+                <el-table-column label="章节" width="90">
+                  <template #default="{ row }">第{{ row.chapter_number }}章</template>
+                </el-table-column>
+                <el-table-column label="问题" min-width="260" prop="detail" show-overflow-tooltip />
+                <el-table-column label="处理" min-width="300" prop="action" show-overflow-tooltip />
+              </el-table>
+            </template>
+          <EmptyHint v-else text="选项目后点全书扫描：重复标题、章号、分卷、字数、错别字、首句、段落、情节重复一次查清" />
+        </div>
+      </el-tab-pane>
+
       <el-tab-pane label="发布记录" name="records">
         <div class="nf-card">
           <div class="toolbar">
@@ -336,6 +390,36 @@ const markTarget = ref<any>(null)
 const markPubForm = reactive({ result: '', url: '' })
 const markFailForm = reactive({ failure_reason: '' })
 
+const precheckProjectId = ref('')
+const precheck = ref<any>(null)
+const prechecking = ref(false)
+const fixingTitles = ref(false)
+const renameRows = computed(() => (precheck.value?.duplicate_title_groups || [])
+  .flatMap((g: any) => g.rename_suggestions || []))
+async function doPrecheck() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  prechecking.value = true
+  try { precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck`) }
+  finally { prechecking.value = false }
+}
+async function doFixTitles() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  fixingTitles.value = true
+  try {
+    const r: any = await post(`/api/publishing/projects/${precheckProjectId.value}/fix-duplicate-titles`, {})
+    ElMessage.success(`已自动改名 ${(r?.fixed || []).length} 章`)
+    await doPrecheck()
+  } finally { fixingTitles.value = false }
+}
+async function exportReport() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  await downloadBlob(`/api/publishing/projects/${precheckProjectId.value}/precheck/report.md`, undefined, 'publish-precheck-report.md')
+}
+async function doRename(row: any) {
+  await post(`/api/publishing/chapters/${row.chapter_id}/rename-title`, { title: row.suggested_title })
+  ElMessage.success('已改名')
+  await doPrecheck()
+}
 const denyVisible = ref(false)
 const denyText = ref('')
 

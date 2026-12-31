@@ -15,7 +15,8 @@ from typing import Any, Awaitable, Callable
 
 from .attribution import attribution_from_result
 from .db import Database, DuplicateKeyError
-from .market_auto import MarketFetchError, fetch_public_html, parse_ranking_html
+from .market_auto import (MarketFetchError, classify_fetch_error,
+                          fetch_public_html, parse_ranking_html)
 from .utils import new_id, now, serialize
 
 PLATFORMS = ["KDP", "Webnovel", "Dreame"]
@@ -249,7 +250,8 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
             items = parse_ranking_html(page_html, base_url=final_url, limit=50)
             if not items:
                 raise MarketFetchError(
-                    "页面已获取但未解析到榜单条目（结构可能已变化或被反爬拦截）")
+                    "页面已获取但未解析到榜单条目（JS 渲染、结构变化或反爬拦截）",
+                    kind="parse_empty")
             parsed.append((source, items))
             for it in items:
                 title_platforms.setdefault(it["title"].lower(), set()).add(
@@ -257,11 +259,16 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
             results.append({"source": source["name"], "status": "success",
                             "parsed": len(items), "error": ""})
         except Exception as e:  # noqa: BLE001
+            kind, detail = classify_fetch_error(e)
             results.append({"source": source["name"], "status": "failed",
-                            "parsed": 0, "error": str(e)[:240]})
+                            "parsed": 0, "error": detail[:240],
+                            "error_kind": kind})
             await db.col("overseas_sources").update_one(
                 {"_id": source["_id"]},
-                {"$set": {"health_status": "异常", "last_error": str(e)[:240],
+                {"$set": {"health_status": "已跳过" if kind in (
+                              "robots", "login_wall", "anti_bot") else "异常",
+                          "last_error": detail[:240],
+                          "last_error_kind": kind,
                           "last_collected_at": ts, "updated_at": ts}})
     for source, items in parsed:
         inserted = 0

@@ -12,7 +12,8 @@ from datetime import timedelta
 from typing import Any, Awaitable, Callable
 
 from .db import Database, DuplicateKeyError
-from .market_auto import MarketFetchError, fetch_public_html, parse_ranking_html
+from .market_auto import (MarketFetchError, classify_fetch_error,
+                          fetch_public_html, parse_ranking_html)
 from .utils import new_id, now, serialize
 
 DOMAINS = ["社会", "科技", "财经", "娱乐", "体育", "军事", "国际", "综合"]
@@ -23,24 +24,32 @@ TOPIC_TYPES = {
 _EXPANDABILITY = {"news_analysis": 55, "micro_opinion": 30,
                   "short_story_material": 40, "long_novel_topic": 85}
 SEED_MARKER_ID = "__toutiao_sources_seeded__"
+# 头条领域频道页是 JS 渲染壳（/ch/news_*/ 实测 404/空壳），领域榜改从
+# 热榜接口 InterestCategory 过滤；无该领域条目时如实显示不编造。
+DOMAIN_CATEGORY = {
+    "社会": ("society", "social"), "科技": ("technology", "tech"),
+    "财经": ("finance",), "娱乐": ("entertainment",),
+    "体育": ("sports",), "军事": ("military",),
+    "国际": ("international", "world"),
+}
 
 PRESET_SOURCES: list[dict[str, Any]] = [
     {"seed_key": "toutiao_hot", "name": "头条热榜", "platform": "头条",
-     "domain": "综合", "url": "https://www.toutiao.com/hot-event/hot-board/"},
+     "domain": "综合", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_society", "name": "头条社会榜", "platform": "头条",
-     "domain": "社会", "url": "https://www.toutiao.com/ch/news_society/"},
+     "domain": "社会", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_tech", "name": "头条科技榜", "platform": "头条",
-     "domain": "科技", "url": "https://www.toutiao.com/ch/news_tech/"},
+     "domain": "科技", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_finance", "name": "头条财经榜", "platform": "头条",
-     "domain": "财经", "url": "https://www.toutiao.com/ch/news_finance/"},
+     "domain": "财经", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_entertainment", "name": "头条娱乐榜", "platform": "头条",
-     "domain": "娱乐", "url": "https://www.toutiao.com/ch/news_entertainment/"},
+     "domain": "娱乐", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_sports", "name": "头条体育榜", "platform": "头条",
-     "domain": "体育", "url": "https://www.toutiao.com/ch/news_sports/"},
+     "domain": "体育", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_military", "name": "头条军事榜", "platform": "头条",
-     "domain": "军事", "url": "https://www.toutiao.com/ch/news_military/"},
+     "domain": "军事", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "toutiao_world", "name": "头条国际榜", "platform": "头条",
-     "domain": "国际", "url": "https://www.toutiao.com/ch/news_world/"},
+     "domain": "国际", "url": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"},
     {"seed_key": "weibo_hot", "name": "微博热搜", "platform": "微博",
      "domain": "综合", "url": "https://s.weibo.com/top/summary"},
     {"seed_key": "baidu_hot", "name": "百度热搜", "platform": "百度",
@@ -86,6 +95,12 @@ def heat_score(*, rank: int | None, rank_delta: int | None = None,
 
 
 async def ensure_preset_sources(db: Database) -> int:
+    # 存量预置来源迁移：旧频道页 URL 已失效，更新为热榜接口（用户改过的保留）
+    for preset in PRESET_SOURCES:
+        await db.col("toutiao_sources").update_one(
+            {"seed_key": preset["seed_key"], "is_preset": True,
+             "url": {"$regex": r"toutiao\.com/(ch/news_|hot-event/hot-board/$)"}},
+            {"$set": {"url": preset["url"], "updated_at": now()}})
     if await db.col("system_settings").find_one({"_id": SEED_MARKER_ID}):
         return 0
     inserted, ts = 0, now()
@@ -111,7 +126,19 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
     await ensure_preset_sources(db)
     settings = await db.get_settings()
     focus = set(settings.get("toutiao_focus_domains") or [])
-    fetch = fetcher or (lambda url: fetch_public_html(url))
+    _raw_fetch = fetcher or (lambda url: fetch_public_html(url))
+    _cache: dict[str, Any] = {}
+
+    async def fetch(url: str):
+        # 领域榜共用同一热榜接口，一轮只请求一次
+        if url not in _cache:
+            try:
+                _cache[url] = await _raw_fetch(url)
+            except Exception as e:  # noqa: BLE001 - 缓存异常同轮复用
+                _cache[url] = e
+        if isinstance(_cache[url], Exception):
+            raise _cache[url]
+        return _cache[url]
     sources = [s async for s in db.col("toutiao_sources").find(
         {"enabled": True}).sort("created_at", 1)]
     ts = now()
@@ -123,19 +150,46 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
         try:
             page_html, final_url = await fetch(source["url"])
             items = parse_ranking_html(page_html, base_url=final_url, limit=50)
+            if source["platform"] == "头条" and source["domain"] != "综合":
+                cats = DOMAIN_CATEGORY.get(source["domain"], ())
+                if any(it.get("genre") for it in items):
+                    items = [it for it in items
+                             if any(c in str(it.get("genre") or "")
+                                    for c in cats)]
+                if not items:
+                    results.append({
+                        "source": source["name"], "status": "empty",
+                        "parsed": 0,
+                        "error": f"本轮头条热榜无「{source['domain']}」领域条目"
+                                 "（热榜接口可达，非采集异常）"})
+                    await db.col("toutiao_sources").update_one(
+                        {"_id": source["_id"]},
+                        {"$set": {"health_status": "正常",
+                                  "last_error": f"本轮热榜无{source['domain']}领域条目",
+                                  "last_error_kind": "empty_domain",
+                                  "last_entry_count": 0,
+                                  "last_collected_at": ts, "updated_at": ts}})
+                    continue
             if not items:
-                raise MarketFetchError("页面已获取但未解析到榜单条目（结构可能已变化）")
+                raise MarketFetchError(
+                    "页面已获取但未解析到榜单条目（JS 渲染或结构变化）",
+                    kind="parse_empty")
             parsed_by_source.append((source, items))
             for it in items:
                 title_platforms.setdefault(it["title"], set()).add(source["platform"])
             results.append({"source": source["name"], "status": "success",
                             "parsed": len(items), "error": ""})
         except Exception as e:  # noqa: BLE001 - 单来源失败留痕不编造
+            kind, detail = classify_fetch_error(e)
             results.append({"source": source["name"], "status": "failed",
-                            "parsed": 0, "error": str(e)[:240]})
+                            "parsed": 0, "error": detail[:240],
+                            "error_kind": kind})
             await db.col("toutiao_sources").update_one(
                 {"_id": source["_id"]},
-                {"$set": {"health_status": "异常", "last_error": str(e)[:240],
+                {"$set": {"health_status": "已跳过" if kind in (
+                              "robots", "login_wall", "anti_bot") else "异常",
+                          "last_error": detail[:240],
+                          "last_error_kind": kind,
                           "last_collected_at": ts, "updated_at": ts}})
     for source, items in parsed_by_source:
         inserted = 0
@@ -172,6 +226,7 @@ async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
         await db.col("toutiao_sources").update_one(
             {"_id": source["_id"]},
             {"$set": {"health_status": "正常", "last_error": "",
+                      "last_error_kind": "",
                       "last_entry_count": len(items),
                       "last_collected_at": ts, "updated_at": ts}})
     await db.log("toutiao",
