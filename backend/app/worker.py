@@ -11,6 +11,7 @@ from pymongo import DESCENDING, ASCENDING, ReturnDocument
 from . import agents, production, short_story
 from .market_auto import maybe_run_due_market_research
 from .toutiao import maybe_collect_due
+from .overseas import maybe_collect_due as maybe_collect_overseas_due
 from .db import Database
 from .publishing import prepare_publish_job
 from .security import redact
@@ -451,6 +452,7 @@ class Worker:
         try:
             await maybe_run_due_market_research(self.db)
             await maybe_collect_due(self.db)
+            await maybe_collect_overseas_due(self.db)
         except Exception:  # noqa: BLE001 - 市场研究失败绝不打死 worker
             logger.exception("market auto research check failed")
 

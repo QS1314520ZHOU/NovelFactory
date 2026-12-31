@@ -268,3 +268,18 @@
 | POST | `/api/short-stories/{story_id}/generate` | Generate Short Story |
 | POST | `/api/short-stories/{story_id}/submission-status` | Submission Status |
 | GET | `/api/short-stories/{story_id}/submission-package` | Submission Package |
+
+## 海外创作（10）
+
+| 方法 | 路径 | 摘要 |
+| --- | --- | --- |
+| GET | `/api/overseas/overview` | 海外总览（榜单/套路热度/映射/作品/复盘） |
+| POST | `/api/overseas/collect` | 采集 KDP/Webnovel/Dreame 公开榜单 |
+| PUT | `/api/overseas/sources/{source_id}` | 更新榜单来源 |
+| GET | `/api/overseas/mapping` | 国内题材到海外套路映射 |
+| POST | `/api/overseas/works` | 新建海外作品（本地化再创作大纲） |
+| GET | `/api/overseas/works/{work_id}` | 海外作品详情 |
+| DELETE | `/api/overseas/works/{work_id}` | 删除海外作品 |
+| POST | `/api/overseas/works/{work_id}/chapters` | 生成英文正文章节并审稿 |
+| GET | `/api/overseas/works/{work_id}/package` | KDP/Webnovel/Dreame 发布包 |
+| POST | `/api/overseas/works/{work_id}/performance` | 回填销量/阅读/收益复盘 |

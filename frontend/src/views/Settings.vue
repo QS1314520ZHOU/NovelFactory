@@ -66,6 +66,13 @@
             <el-form-item label="头条采集间隔（小时）">
               <el-input-number v-model="values.toutiao_collect_interval_hours" :min="1" :max="72" />
             </el-form-item>
+            <el-form-item label="海外榜单主动采集">
+              <el-switch v-model="values.overseas_auto_enabled" />
+              <div class="text-muted">周期采集 KDP/Webnovel/Dreame 公开榜单（robots 合规），算套路题材热度。</div>
+            </el-form-item>
+            <el-form-item label="海外采集间隔（小时）">
+              <el-input-number v-model="values.overseas_collect_interval_hours" :min="1" :max="720" />
+            </el-form-item>
             <el-form-item label="市场关注题材">
               <el-input v-model="marketFocusText" placeholder="如：都市、玄幻、悬疑（逗号分隔）" />
             </el-form-item>
@@ -276,6 +283,8 @@ const values = reactive<Record<string, any>>({
   toutiao_focus_domains: [] as string[],
   toutiao_auto_enabled: true,
   toutiao_collect_interval_hours: 6,
+  overseas_auto_enabled: true,
+  overseas_collect_interval_hours: 24,
   score_guard_enabled: true,
   score_guard_decline_chapters: 3,
   score_guard_mean_window: 5,

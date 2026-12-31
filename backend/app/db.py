@@ -28,6 +28,7 @@ COLLECTIONS = [
     "chapter_splits", "market_research_runs",
     "short_stories", "short_story_versions", "score_guard_events",
     "toutiao_sources", "toutiao_entries", "toutiao_works",
+    "overseas_sources", "overseas_entries", "overseas_works",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -84,6 +85,7 @@ _SETTING_RANGES = {
     "score_guard_observation_chapters": (1, 10),
     "auto_create_min_score": (50, 100), "auto_create_max_per_run": (1, 5),
     "toutiao_collect_interval_hours": (1, 72),
+    "overseas_collect_interval_hours": (1, 720),
 }
 
 
@@ -251,6 +253,21 @@ class Database:
         await idx("score_guard_events", [("project_id", ASCENDING), ("status", ASCENDING),
                                          ("created_at", DESCENDING)],
                   name="ix_score_guard_project_status")
+        # 海外模块：独立集合，与长篇/短故事数据隔离
+        await idx("overseas_entries", [("dedupe_key", ASCENDING)],
+                  unique=True, name="uq_overseas_entry_dedupe")
+        await idx("overseas_entries", [("platform", ASCENDING),
+                                       ("collected_at", DESCENDING)],
+                  name="ix_overseas_entry_platform")
+        await idx("overseas_entries", [("trope_key", ASCENDING),
+                                       ("collected_at", DESCENDING)],
+                  name="ix_overseas_entry_trope")
+        await idx("overseas_works", [("trope_key", ASCENDING),
+                                     ("updated_at", DESCENDING)],
+                  name="ix_overseas_work_trope")
+        await idx("overseas_works", [("platform", ASCENDING),
+                                     ("status", ASCENDING)],
+                  name="ix_overseas_work_platform")
 
     async def _settings_version(self) -> int | None:
         """设置版本号（set_setting 原子递增）：跨进程廉价校验缓存是否过期。"""

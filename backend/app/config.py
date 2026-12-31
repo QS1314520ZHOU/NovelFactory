@@ -100,6 +100,9 @@ DEFAULT_SETTINGS: dict = {
     "toutiao_focus_domains": [],
     "toutiao_auto_enabled": True,
     "toutiao_collect_interval_hours": 6,
+    # 海外模块：主动采集 KDP/Webnovel/Dreame 公开榜单（robots 合规）
+    "overseas_auto_enabled": True,
+    "overseas_collect_interval_hours": 24,
     "worker_enabled": True,
     "model_assignments": {},           # {"writer": model_id, ...}
     "default_model_id": "",            # 默认模型（model_configs._id）
