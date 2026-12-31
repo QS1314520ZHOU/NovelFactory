@@ -10,6 +10,7 @@ from pymongo import DESCENDING, ASCENDING, ReturnDocument
 
 from . import agents, production, short_story
 from .market_auto import maybe_run_due_market_research
+from .toutiao import maybe_collect_due
 from .db import Database
 from .publishing import prepare_publish_job
 from .security import redact
@@ -449,6 +450,7 @@ class Worker:
         """周期检查主动市场研究；独立后台协程，不占章节生产并发池。"""
         try:
             await maybe_run_due_market_research(self.db)
+            await maybe_collect_due(self.db)
         except Exception:  # noqa: BLE001 - 市场研究失败绝不打死 worker
             logger.exception("market auto research check failed")
 

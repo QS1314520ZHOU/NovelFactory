@@ -16,6 +16,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'dashboard', component: () => import('./views/Dashboard.vue'), meta: { title: '系统总览', icon: 'Odometer' } },
       { path: 'projects', component: () => import('./views/Projects.vue'), meta: { title: '项目列表', icon: 'FolderOpened' } },
       { path: 'projects/:id', component: () => import('./views/ProjectDetail.vue'), meta: { title: '项目详情', icon: 'Document' } },
+      { path: 'toutiao', component: () => import('./views/Toutiao.vue'), meta: { title: '头条创作', icon: 'TrendCharts' } },
       { path: 'market', component: () => import('./views/Market.vue'), meta: { title: '市场研究', icon: 'TrendCharts' } },
       { path: 'topics', component: () => import('./views/Topics.vue'), meta: { title: '题材选题', icon: 'Star' } },
       { path: 'bible', component: () => import('./views/Bible.vue'), meta: { title: '故事圣经', icon: 'Reading' } },

@@ -73,6 +73,7 @@ const menus = [
   { path: '/dashboard', title: '系统总览', icon: 'Odometer' },
   { path: '/projects', title: '项目列表', icon: 'FolderOpened' },
   { path: '/project-detail', title: '项目详情', icon: 'Document' },
+  { path: '/toutiao', title: '头条创作', icon: 'TrendCharts' },
   { path: '/market', title: '市场研究', icon: 'TrendCharts' },
   { path: '/topics', title: '题材选题', icon: 'Star' },
   { path: '/bible', title: '故事圣经', icon: 'Reading' },

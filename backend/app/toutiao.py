@@ -1,0 +1,359 @@
+"""头条创作模块：热榜采集、领域热度、热点选题、文章/微头条发布包。
+
+合规边界：只采集公开榜单元数据，robots 合规、不登录、不绕验证码；
+采集失败留痕不编造。创作只生成发布包供人工发布，不接自动发布 API、
+不模拟登录。新闻合规：来源标注、事实核查提示、敏感/造谣拦截。
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import timedelta
+from typing import Any, Awaitable, Callable
+
+from .db import Database, DuplicateKeyError
+from .market_auto import MarketFetchError, fetch_public_html, parse_ranking_html
+from .utils import new_id, now, serialize
+
+DOMAINS = ["社会", "科技", "财经", "娱乐", "体育", "军事", "国际", "综合"]
+TOPIC_TYPES = {
+    "news_analysis": "资讯解读", "micro_opinion": "微头条观点",
+    "short_story_material": "短故事素材", "long_novel_topic": "长篇题材",
+}
+_EXPANDABILITY = {"news_analysis": 55, "micro_opinion": 30,
+                  "short_story_material": 40, "long_novel_topic": 85}
+SEED_MARKER_ID = "__toutiao_sources_seeded__"
+
+PRESET_SOURCES: list[dict[str, Any]] = [
+    {"seed_key": "toutiao_hot", "name": "头条热榜", "platform": "头条",
+     "domain": "综合", "url": "https://www.toutiao.com/hot-event/hot-board/"},
+    {"seed_key": "toutiao_society", "name": "头条社会榜", "platform": "头条",
+     "domain": "社会", "url": "https://www.toutiao.com/ch/news_society/"},
+    {"seed_key": "toutiao_tech", "name": "头条科技榜", "platform": "头条",
+     "domain": "科技", "url": "https://www.toutiao.com/ch/news_tech/"},
+    {"seed_key": "toutiao_finance", "name": "头条财经榜", "platform": "头条",
+     "domain": "财经", "url": "https://www.toutiao.com/ch/news_finance/"},
+    {"seed_key": "toutiao_entertainment", "name": "头条娱乐榜", "platform": "头条",
+     "domain": "娱乐", "url": "https://www.toutiao.com/ch/news_entertainment/"},
+    {"seed_key": "toutiao_sports", "name": "头条体育榜", "platform": "头条",
+     "domain": "体育", "url": "https://www.toutiao.com/ch/news_sports/"},
+    {"seed_key": "toutiao_military", "name": "头条军事榜", "platform": "头条",
+     "domain": "军事", "url": "https://www.toutiao.com/ch/news_military/"},
+    {"seed_key": "toutiao_world", "name": "头条国际榜", "platform": "头条",
+     "domain": "国际", "url": "https://www.toutiao.com/ch/news_world/"},
+    {"seed_key": "weibo_hot", "name": "微博热搜", "platform": "微博",
+     "domain": "综合", "url": "https://s.weibo.com/top/summary"},
+    {"seed_key": "baidu_hot", "name": "百度热搜", "platform": "百度",
+     "domain": "综合", "url": "https://top.baidu.com/board?tab=realtime"},
+]
+
+# 新闻合规确定性拦截：造谣式断言与高敏感表述（命中即拦截发布包）
+_BLOCK_PATTERNS = [
+    (r"内部消息证实|独家爆料证实|百分之百确定|绝对是真的", "未经核实的确定性断言"),
+    (r"官方隐瞒|掩盖真相|不让说|全网封杀", "煽动性未经证实表述"),
+    (r"稳赚不赔|保本高收益|内幕消息.*买入", "违规金融承诺"),
+]
+
+
+def compliance_check(text: str) -> dict:
+    hits = []
+    for pat, label in _BLOCK_PATTERNS:
+        m = re.search(pat, text or "")
+        if m:
+            hits.append({"label": label, "evidence": m.group(0)})
+    return {"passed": not hits, "hits": hits,
+            "note": "发布前请核对事实与来源，热点信息以官方通报为准，不造谣、不传谣。"}
+
+
+def heat_score(*, rank: int | None, rank_delta: int | None = None,
+               hours_on_board: float = 0, cross_platforms: int = 1,
+               focus: bool = False, age_hours: float = 0) -> float:
+    """热度分：排名/涨跌/在榜时长/跨平台重合；关注领域权重加倍；过期降权。"""
+    base = max(0.0, 100.0 - (rank or 50) * 1.5)
+    delta = max(-15.0, min(15.0, float(rank_delta or 0) * 1.5))
+    duration = min(10.0, max(0.0, hours_on_board) * 0.5)
+    cross = min(20.0, max(0, cross_platforms - 1) * 10.0)
+    score = base + delta + duration + cross
+    if focus:
+        score *= 2
+    if age_hours > 72:
+        score *= 0.25
+    elif age_hours > 48:
+        score *= 0.5
+    elif age_hours > 24:
+        score *= 0.75
+    return round(score, 1)
+
+
+async def ensure_preset_sources(db: Database) -> int:
+    if await db.col("system_settings").find_one({"_id": SEED_MARKER_ID}):
+        return 0
+    inserted, ts = 0, now()
+    for preset in PRESET_SOURCES:
+        try:
+            await db.col("toutiao_sources").insert_one({
+                "_id": f"ttsrc_seed_{preset['seed_key']}", **preset,
+                "enabled": True, "is_preset": True, "health_status": "未采集",
+                "last_collected_at": None, "last_error": "",
+                "last_entry_count": 0, "created_at": ts, "updated_at": ts})
+            inserted += 1
+        except DuplicateKeyError:
+            continue
+    await db.col("system_settings").insert_one(
+        {"_id": SEED_MARKER_ID, "seeded_at": ts})
+    return inserted
+
+
+Fetcher = Callable[[str], Awaitable[tuple[str, str]]]
+
+
+async def collect(db: Database, *, fetcher: Fetcher | None = None) -> dict:
+    await ensure_preset_sources(db)
+    settings = await db.get_settings()
+    focus = set(settings.get("toutiao_focus_domains") or [])
+    fetch = fetcher or (lambda url: fetch_public_html(url))
+    sources = [s async for s in db.col("toutiao_sources").find(
+        {"enabled": True}).sort("created_at", 1)]
+    ts = now()
+    results, inserted_total = [], 0
+    # 跨平台重合：先全量解析再统一算热度
+    parsed_by_source: list[tuple[dict, list[dict]]] = []
+    title_platforms: dict[str, set] = {}
+    for source in sources:
+        try:
+            page_html, final_url = await fetch(source["url"])
+            items = parse_ranking_html(page_html, base_url=final_url, limit=50)
+            if not items:
+                raise MarketFetchError("页面已获取但未解析到榜单条目（结构可能已变化）")
+            parsed_by_source.append((source, items))
+            for it in items:
+                title_platforms.setdefault(it["title"], set()).add(source["platform"])
+            results.append({"source": source["name"], "status": "success",
+                            "parsed": len(items), "error": ""})
+        except Exception as e:  # noqa: BLE001 - 单来源失败留痕不编造
+            results.append({"source": source["name"], "status": "failed",
+                            "parsed": 0, "error": str(e)[:240]})
+            await db.col("toutiao_sources").update_one(
+                {"_id": source["_id"]},
+                {"$set": {"health_status": "异常", "last_error": str(e)[:240],
+                          "last_collected_at": ts, "updated_at": ts}})
+    for source, items in parsed_by_source:
+        inserted = 0
+        for it in items:
+            prev = await db.col("toutiao_entries").find_one(
+                {"platform": source["platform"], "domain": source["domain"],
+                 "title": it["title"]}, sort=[("collected_at", -1)])
+            rank_delta = (prev["rank"] - it["rank"]) if prev and prev.get("rank") \
+                and it.get("rank") else None
+            first_seen = (prev or {}).get("first_seen_at") or ts
+            hours = max(0.0, (ts - first_seen).total_seconds() / 3600) \
+                if hasattr(first_seen, "timestamp") else 0
+            cross = len(title_platforms.get(it["title"], {source["platform"]}))
+            score = heat_score(rank=it.get("rank"), rank_delta=rank_delta,
+                               hours_on_board=hours, cross_platforms=cross,
+                               focus=source["domain"] in focus)
+            dedupe = hashlib.sha1(
+                f"{source['platform']}|{source['domain']}|{it['title']}|"
+                f"{ts:%Y-%m-%d-%H}".encode()).hexdigest()
+            try:
+                await db.col("toutiao_entries").insert_one({
+                    "_id": new_id("tt_"), "dedupe_key": dedupe,
+                    "platform": source["platform"], "domain": source["domain"],
+                    "source_name": source["name"], "title": it["title"],
+                    "rank": it.get("rank"), "rank_delta": rank_delta,
+                    "heat": it.get("heat"), "source_url": it.get("source_url") or "",
+                    "cross_platforms": cross, "heat_score": score,
+                    "first_seen_at": first_seen, "collected_at": ts,
+                    "created_at": ts, "updated_at": ts})
+                inserted += 1
+            except DuplicateKeyError:
+                continue
+        inserted_total += inserted
+        await db.col("toutiao_sources").update_one(
+            {"_id": source["_id"]},
+            {"$set": {"health_status": "正常", "last_error": "",
+                      "last_entry_count": len(items),
+                      "last_collected_at": ts, "updated_at": ts}})
+    await db.log("toutiao",
+                 f"头条热点采集完成：成功 {sum(r['status'] == 'success' for r in results)}"
+                 f"/{len(results)} 个来源，新增 {inserted_total} 条")
+    return {"results": results, "inserted": inserted_total,
+            "collected_at": serialize(ts)}
+
+
+async def overview(db: Database, *, limit: int = 60) -> dict:
+    await ensure_preset_sources(db)
+    settings = await db.get_settings()
+    focus = list(settings.get("toutiao_focus_domains") or [])
+    since = now() - timedelta(days=3)
+    entries = [e async for e in db.col("toutiao_entries").find(
+        {"collected_at": {"$gte": since}}).sort("collected_at", -1).limit(500)]
+    # 同标题同平台只保留最新快照，热度按当前年龄重算过期降权
+    latest: dict[tuple, dict] = {}
+    for e in entries:
+        key = (e["platform"], e["domain"], e["title"])
+        if key not in latest:
+            age = max(0.0, (now() - e["collected_at"]).total_seconds() / 3600)
+            hours = max(0.0, (e["collected_at"] - e.get("first_seen_at", e["collected_at"]))
+                        .total_seconds() / 3600)
+            e = {**e, "heat_score": heat_score(
+                rank=e.get("rank"), rank_delta=e.get("rank_delta"),
+                hours_on_board=hours, cross_platforms=e.get("cross_platforms", 1),
+                focus=e["domain"] in focus, age_hours=age)}
+            latest[key] = e
+    ranked = sorted(latest.values(), key=lambda e: -e["heat_score"])[:limit]
+    domains = []
+    for domain in DOMAINS:
+        rows = [e for e in latest.values() if e["domain"] == domain]
+        if rows:
+            domains.append({
+                "domain": domain, "count": len(rows),
+                "heat": round(sum(e["heat_score"] for e in rows[:10]), 1),
+                "top_title": max(rows, key=lambda e: e["heat_score"])["title"],
+                "focused": domain in focus})
+    domains.sort(key=lambda d: -d["heat"])
+    sources = [s async for s in db.col("toutiao_sources").find({})
+               .sort("created_at", 1)]
+    works = [w async for w in db.col("toutiao_works").find({})
+             .sort("created_at", -1).limit(20)]
+    candidates = [c async for c in db.col("topic_candidates").find(
+        {"source": "头条热点"}).sort("created_at", -1).limit(40)]
+    return {"domains": domains, "entries": serialize(ranked),
+            "sources": serialize(sources), "focus_domains": focus,
+            "all_domains": DOMAINS, "works": serialize(works),
+            "candidates": serialize(candidates),
+            "auto_create_enabled": bool(settings.get("auto_create_from_topics")),
+            "note": "仅采集公开榜单元数据，robots 合规；真实榜单解析召回以本机联网结果为准。"}
+
+
+async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
+    """热门事件转四类选题落现有选题池，带热度证据与时间戳，不过期重复落。"""
+    data = await overview(db, limit=max(top_n * 4, 20))
+    seen_titles, events = set(), []
+    for e in data["entries"]:
+        if e["title"] in seen_titles:
+            continue
+        seen_titles.add(e["title"])
+        events.append(e)
+        if len(events) >= top_n:
+            break
+    created = []
+    for e in events:
+        for type_key, type_label in TOPIC_TYPES.items():
+            exists = await db.col("topic_candidates").find_one(
+                {"source": "头条热点", "toutiao_type": type_key,
+                 "evidence.event_title": e["title"]})
+            if exists:
+                continue
+            score = max(0.0, min(100.0, e["heat_score"] / 2))
+            doc = {
+                "_id": new_id("topic_"), "batch_id": new_id("batch_"),
+                "project_id": None,
+                "title": f"【{type_label}】{e['title']}"[:60],
+                "genre": e["domain"],
+                "premise": f"围绕热点事件「{e['title']}」做{type_label}，"
+                           f"以公开榜单信息为据，发布前核对事实与来源。",
+                "core_conflict": "", "protagonist": "", "hook": e["title"],
+                "originality_notes": "热点素材须原创表达，不复制原文。",
+                "target_audience": "头条读者",
+                "scores": {"expandability": _EXPANDABILITY[type_key],
+                           "market_heat": score},
+                "total_score": round(score, 1),
+                "rationale": f"热度分 {e['heat_score']}，{e['platform']}第{e.get('rank')}名",
+                "source": "头条热点", "toutiao_type": type_key,
+                "evidence": {"event_title": e["title"], "platform": e["platform"],
+                             "domain": e["domain"], "rank": e.get("rank"),
+                             "heat_score": e["heat_score"],
+                             "cross_platforms": e.get("cross_platforms"),
+                             "source_url": e.get("source_url") or "",
+                             "collected_at": e.get("collected_at")},
+                "status": "candidate", "created_at": now(), "updated_at": now(),
+            }
+            await db.col("topic_candidates").insert_one(doc)
+            created.append(doc)
+    if created:
+        from .auto_create import maybe_auto_create
+        await maybe_auto_create(db, [c["_id"] for c in created])
+    await db.log("toutiao", f"头条热点生成选题候选 {len(created)} 个（四类）")
+    return {"created": len(created), "candidates": serialize(created)}
+
+
+async def create_work(db: Database, *, title: str, domain: str = "综合",
+                      work_type: str = "article", event_title: str = "",
+                      source_url: str = "", llm_caller=None) -> dict:
+    """生成头条文章/微头条发布包（人工发布）；合规拦截时不给可复制正文。"""
+    if work_type not in ("article", "micro"):
+        raise ValueError("作品类型只能是头条文章或微头条")
+    event = event_title or title
+    template = {
+        "article": "标题钩子+开头三行抛冲突+事件脉络+多方观点+影响分析+结尾互动",
+        "micro": "一句观点开场+三条要点+一句收束，300字内",
+    }[work_type]
+    body, titles, image_tips = "", [], []
+    caller = llm_caller
+    if caller is None:
+        from .llm import call_json
+        caller = call_json
+    try:
+        res = await caller(
+            db, task_type="publishing_meta", agent="publishing_manager",
+            system="你是头条创作者。只依据给定热点标题创作，不编造具体事实、数字、"
+                   "引语；不确定处写明待核实。输出 JSON："
+                   '{"titles":[str,str,str],"body":str,"image_tips":[str]}',
+            user=f"热点事件：{event}\n领域：{domain}\n类型：{work_type}\n结构：{template}",
+            temperature=0.7, max_tokens=3000)
+        parsed = res.get("parsed") or {}
+        titles = [str(t)[:60] for t in parsed.get("titles") or []][:3]
+        body = str(parsed.get("body") or "")
+        image_tips = [str(t)[:120] for t in parsed.get("image_tips") or []][:5]
+    except Exception:  # noqa: BLE001 - 模型失败用模板骨架，不编造事实
+        body = ""
+    if not body:
+        body = (f"【{event}】\n\n开头三行：这件事为什么值得关注、与普通人有什么关系、"
+                f"接下来看什么。\n\n事件脉络：（按公开报道梳理，逐条标注来源）\n\n"
+                f"观点与影响：（写清依据，不确定处标注待核实）\n\n"
+                f"你怎么看？欢迎留言。")
+    if not titles:
+        titles = [f"{event}，到底怎么回事？", f"关注{event}，先看清这三点"]
+    if not image_tips:
+        image_tips = ["配图建议：使用自有或已授权图片，避免盗用新闻原图",
+                      "封面大字不超过两行，突出事件关键词"]
+    compliance = compliance_check(body + " ".join(titles))
+    package = {
+        "titles": titles, "body": body if compliance["passed"] else "",
+        "image_tips": image_tips,
+        "source_note": f"热点来源：{source_url or '公开榜单'}；发布前核对事实，"
+                       "以官方通报为准。",
+        "fact_check_note": compliance["note"],
+        "publish_checklist": ["核对事实与来源", "配图版权确认",
+                              "人工在头条后台发布", "发布后回填数据复盘"],
+    }
+    doc = {
+        "_id": new_id("ttwork_"), "title": title[:80], "domain": domain,
+        "work_type": work_type, "event_title": event,
+        "status": "ready" if compliance["passed"] else "blocked",
+        "package": package, "compliance": compliance,
+        "created_at": now(), "updated_at": now(),
+    }
+    await db.col("toutiao_works").insert_one(doc)
+    await db.log("toutiao",
+                 f"头条{'文章' if work_type == 'article' else '微头条'}发布包"
+                 f"《{title}》{'已生成' if compliance['passed'] else '被合规拦截'}")
+    return serialize(doc)
+
+
+async def maybe_collect_due(db: Database, *, fetcher: Fetcher | None = None):
+    """到期主动采集；关闭/未到期返回 None，失败留痕不打死 worker。"""
+    settings = await db.get_settings()
+    if not settings.get("toutiao_auto_enabled", True):
+        return None
+    if not settings.get("worker_enabled", True):
+        return None
+    await ensure_preset_sources(db)
+    interval = max(1, int(settings.get("toutiao_collect_interval_hours") or 6))
+    latest = await db.col("toutiao_entries").find_one(
+        {}, sort=[("collected_at", -1)])
+    if latest and latest.get("collected_at"):
+        if now() < latest["collected_at"] + timedelta(hours=interval):
+            return None
+    return await collect(db, fetcher=fetcher)
