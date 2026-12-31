@@ -75,7 +75,8 @@
                 <h3>存量去模板化批量润色</h3>
                 <p>逐章换结构与开场句式，保留剧情；已发布章落新版本，完成后去番茄后台替换。</p>
               </div>
-              <el-tag v-if="detemplateRunning" type="warning" effect="plain">润色进行中</el-tag>
+              <el-tag v-if="detemplateTask?.paused" type="info" effect="plain">已暂停</el-tag>
+              <el-tag v-else-if="detemplateRunning" type="warning" effect="plain">润色进行中</el-tag>
             </div>
             <div class="detemplate-form">
               <label class="field">
@@ -112,7 +113,8 @@
               <div class="detemplate-actions">
                 <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
                 <el-button type="primary" :loading="detemplateStarting"
-                  :disabled="detemplateRunning" @click="startDetemplate">开始全书润色</el-button>
+                  :disabled="detemplateRunning && !detemplateTask?.paused"
+                  @click="startDetemplate">{{ detemplateTask?.paused ? '按当前设置续跑' : '开始全书润色' }}</el-button>
                 <el-button v-if="detemplateRunning && !detemplateTask?.paused"
                   @click="pauseDetemplate">暂停</el-button>
                 <el-button v-if="detemplateTask?.paused" type="success"
@@ -147,7 +149,10 @@
                     已完成 {{ detemplateDetail.done_in_round }}/{{ detemplateDetail.total_in_round }}章 ·
                     已花费 {{ detemplateDetail.spent }}元
                   </span>
-                  <span v-if="(detemplateDetail?.active_chapters || []).length" class="current-chapter">
+                  <span v-if="detemplateTask.paused" class="current-chapter">
+                    已暂停，断点保留；选好模型点续跑即从断点继续
+                  </span>
+                  <span v-else-if="(detemplateDetail?.active_chapters || []).length" class="current-chapter">
                     并发润色中（{{ detemplateDetail.concurrency || 1 }}路）：
                     {{ detemplateDetail.active_chapters.map((a: any) => `第${a.chapter_number}章`).join('、') }}
                   </span>
@@ -743,15 +748,24 @@ async function startDetemplate() {
 }
 async function pauseDetemplate() {
   if (!detemplateTask.value?._id) return
-  await post(`/api/tasks/${detemplateTask.value._id}/pause`, {})
-  ElMessage.success('已请求暂停，当前章完成后停在断点')
+  try {
+    await post(`/api/tasks/${detemplateTask.value._id}/pause`, {})
+    ElMessage.success('已请求暂停，在途章完成后停在断点')
+  } catch (e) { /* 拦截器已提示 */ }
   loadDetemplateLatest()
 }
 async function resumeDetemplate() {
-  if (!detemplateTask.value?._id) return
-  await post(`/api/tasks/${detemplateTask.value._id}/resume`, {})
-  ElMessage.success('已续跑')
-  loadDetemplateLatest()
+  if (!precheckProjectId.value) return
+  detemplateStarting.value = true
+  try {
+    // 专用续跑接口带当前设置：换的模型真正生效，僵尸租约回队列
+    detemplateTask.value = await post(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/resume`,
+      detemplatePayload())
+    ElMessage.success('已续跑，将从断点继续（已应用当前模型）')
+    loadDetemplateLatest()
+  } catch (e) { /* 拦截器已提示 */ loadDetemplateLatest() }
+  finally { detemplateStarting.value = false }
 }
 function recordUrl(row: any): string {
   return String(row?.external_url || row?.url || '')

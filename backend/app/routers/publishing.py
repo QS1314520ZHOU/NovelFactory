@@ -17,7 +17,8 @@ from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
                           precheck_report_markdown, rename_chapter_title,
                           zip_package)
 from ..detemplate import (estimate_detemplate, latest_detemplate,
-                          rollback_chapter_version, start_detemplate)
+                          resume_detemplate, rollback_chapter_version,
+                          start_detemplate)
 from ..netguard import validate_http_url
 from ..utils import page_args, paged, serialize
 from ..volumes import chapter_volume_fields, project_volumes
@@ -122,6 +123,19 @@ async def detemplate_start(project_id: str, payload: DetemplateIn,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(task), "去模板化批量润色已启动，可在发布预检页看进度、暂停/续跑")
+
+
+@router.post("/projects/{project_id}/detemplate/resume")
+async def detemplate_resume(project_id: str, payload: DetemplateIn,
+                            db: Database = Depends(get_db)):
+    """续跑暂停/僵尸润色任务，应用当前设置（换模型生效）。"""
+    try:
+        task = await resume_detemplate(
+            db, project_id, payload.scope, payload.max_rounds,
+            payload.cost_cap, model_id=payload.model_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(task), "润色已续跑，将从断点继续（已应用当前模型设置）")
 
 
 @router.get("/projects/{project_id}/detemplate/latest")

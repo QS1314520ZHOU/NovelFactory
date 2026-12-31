@@ -166,6 +166,16 @@ async def resume_task(task_id: str, db: Database = Depends(get_db)):
         # 清陈旧锁/令牌，避免恢复后被旧租约挡住领取
         updated.update({"locked_by": None, "execution_token": None,
                         "lease_expires_at": None})
+    elif t.get("paused"):
+        # RUNNING+paused 但无活执行体（重启后僵尸租约）：只清 paused
+        # 永远没人执行、点续跑无反应。回 PENDING 清锁重新领取；
+        # 租约仍活则只解暂停，活执行体在章间检查点继续。
+        lease = t.get("lease_expires_at")
+        if not t.get("locked_by") or not lease or lease <= now():
+            updated.update({"status": "PENDING", "attempts": 0,
+                            "locked_by": None, "execution_token": None,
+                            "lease_expires_at": None, "error": None,
+                            "finished_at": None})
     # CAS 带读到的 paused/cancel 快照：恢复请求之后新到的暂停/取消不被覆盖
     _cas = {"_id": task_id, "status": t["status"]}
     for _f in ("paused", "cancel_requested"):

@@ -199,8 +199,10 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
         "project_id": project_id, "task_type": "detemplate_polish",
         "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
     if active:
-        active["_deduplicated"] = True
-        return active
+        # 已有活跃/暂停任务时点「开始」= 按当前设置续跑（换模型生效），
+        # 绝不静默返回旧任务让用户以为按钮坏了。
+        return await resume_detemplate(
+            db, project_id, scope, max_rounds, cost_cap, model_id=model_id)
     est = await estimate_detemplate(db, project_id, scope, max_rounds,
                                     model_id=model_id)
     task, _created = await enqueue_task(
@@ -213,10 +215,83 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
     return task
 
 
+def _executor_live(task: dict) -> bool:
+    lease = task.get("lease_expires_at")
+    return bool(task.get("locked_by") and lease and lease > now())
+
+
+async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
+                            max_rounds: int = 2, cost_cap: float = 0,
+                            model_id: str | None = None) -> dict:
+    """续跑暂停/失败/僵尸润色任务，并应用当前界面设置（尤其换模型）。
+
+    旧逻辑续跑只清 paused：后端重启后 RUNNING+paused+旧租约无人执行，
+    点续跑毫无反应；payload.model_id 还是旧模型（小米不可用也切不掉）。
+    这里按状态机处理：活执行体只解暂停（逐章重读 payload 换模型）；
+    无活执行体一律回 PENDING 清锁清陈旧 active，worker 重新领取。
+    """
+    if scope not in SCOPES:
+        raise ValueError(f"润色范围不合法：{scope}")
+    max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
+    cost_cap = max(0.0, float(cost_cap or 0))
+    task = await db.col("agent_tasks").find_one(
+        {"project_id": project_id, "task_type": "detemplate_polish",
+         "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING",
+                            "FAILED"]}},
+        sort=[("created_at", -1)])
+    if not task:
+        return await start_detemplate(db, project_id, scope, max_rounds,
+                                      cost_cap, model_id=model_id)
+    est = await estimate_detemplate(db, project_id, scope, max_rounds,
+                                    model_id=model_id)
+    payload = {**(task.get("payload") or {}), "scope": scope,
+               "max_rounds": max_rounds, "cost_cap": cost_cap,
+               "model_id": est.get("model_id"),
+               "model_name": est.get("model_name"),
+               "model_source": est.get("model_source"), "estimate": est}
+    update: dict = {"payload": payload, "paused": False,
+                    "cancel_requested": False, "updated_at": now()}
+    live = task["status"] in ("RUNNING", "REVIEWING", "REVISING") \
+        and _executor_live(task)
+    if not live:
+        # 无活执行体（已暂停落 PENDING / 重启后僵尸 RUNNING / FAILED）：
+        # 回队列清旧锁，attempts 归零防 max_attempts 把续跑直接终结。
+        update.update({"status": "PENDING", "locked_by": None,
+                       "execution_token": None, "lease_expires_at": None,
+                       "attempts": 0, "error": None, "finished_at": None})
+        detail = dict(((task.get("checkpoint") or {})
+                       .get("progress_detail") or {}))
+        if detail:
+            detail["active_chapters"] = []
+            detail["current_chapter_number"] = None
+            update["checkpoint.progress_detail"] = detail
+    res = await db.col("agent_tasks").update_one(
+        {"_id": task["_id"], "status": task["status"]}, {"$set": update})
+    if res.matched_count == 0:  # 状态刚变化，返回最新让前端刷新
+        return await latest_detemplate(db, project_id)
+    await db.log("去模板化润色",
+                 f"润色任务续跑（模型：{est.get('model_name') or '自动'}，"
+                 f"{'活执行体解暂停' if live else '回队列重新领取'}）",
+                 project_id=project_id, task_id=task["_id"])
+    fresh = await db.col("agent_tasks").find_one({"_id": task["_id"]})
+    fresh["_resumed"] = True
+    fresh["_executor_live"] = live
+    return fresh
+
+
 async def latest_detemplate(db: Database, project_id: str) -> dict | None:
-    return await db.col("agent_tasks").find_one(
+    task = await db.col("agent_tasks").find_one(
         {"project_id": project_id, "task_type": "detemplate_polish"},
         sort=[("created_at", -1)])
+    if task and task.get("paused"):
+        # 状态文案一致：已暂停就不能还显示「并发润色中」陈旧 active。
+        detail = ((task.get("checkpoint") or {}).get("progress_detail")
+                  or {})
+        if detail.get("active_chapters") and not _executor_live(task):
+            task = {**task, "checkpoint": {**(task.get("checkpoint") or {}),
+                    "progress_detail": {**detail, "active_chapters": [],
+                                        "current_chapter_number": None}}}
+    return task
 
 
 async def _task_spent(db: Database, task_id: str) -> float:
@@ -342,7 +417,22 @@ async def run_detemplate(db: Database, task: dict, *,
         semaphore = asyncio.Semaphore(concurrency)
         state_lock = asyncio.Lock()
         active: dict[str, dict] = {}
-        stop_new = {"cost": False}
+        stop_new = {"cost": False, "pause": False}
+
+        async def _pause_requested() -> bool:
+            fresh = await db.col("agent_tasks").find_one(
+                {"_id": task_id},
+                {"paused": 1, "cancel_requested": 1, "locked_by": 1,
+                 "execution_token": 1})
+            if not fresh:
+                return False
+            if worker_id and fresh.get("locked_by") not in (None, worker_id):
+                raise LeaseLost("任务租约已转移，旧执行体中止")
+            if execution_token and fresh.get("execution_token") != execution_token:
+                raise LeaseLost("任务租约已转移，旧执行体中止")
+            if fresh.get("cancel_requested"):
+                raise TaskCancelled("用户取消任务")
+            return bool(fresh.get("paused"))
 
         async def _save_progress(current=None, last=None):
             durations = [r["duration_seconds"] for r in cp["results"]
@@ -386,14 +476,21 @@ async def run_detemplate(db: Database, task: dict, *,
 
         async def _one(idx: int, chapter: dict):
             nonlocal cost_capped
-            if chapter["_id"] in done_ids or stop_new["cost"]:
+            # 优雅暂停：不再在 gather 里抛 TaskPaused 取消在途 6 章，
+            # 等待章直接返回、在途章跑完落版本，然后整批停在断点。
+            if chapter["_id"] in done_ids or stop_new["cost"] \
+                    or stop_new["pause"]:
+                return
+            if await _pause_requested():
+                stop_new["pause"] = True
                 return
             async with semaphore:
-                if chapter["_id"] in done_ids or stop_new["cost"]:
+                if chapter["_id"] in done_ids or stop_new["cost"] \
+                        or stop_new["pause"]:
                     return
-                await _pause_if_requested(
-                    db, task_id, locked_by=worker_id,
-                    execution_token=execution_token)
+                if await _pause_requested():
+                    stop_new["pause"] = True
+                    return
                 if cost_cap > 0 and await _task_spent(db, task_id) >= cost_cap:
                     stop_new["cost"] = True
                     cost_capped = True
@@ -421,6 +518,12 @@ async def run_detemplate(db: Database, task: dict, *,
                 try:
                     fresh = await db.col("chapters").find_one(
                         {"_id": chapter["_id"]})
+                    # 逐章重读 payload：暂停换模型后续跑/解暂停即生效，
+                    # 不再被启动时快照的旧模型（如不可用的小米）锁死。
+                    _t = await db.col("agent_tasks").find_one(
+                        {"_id": task_id}, {"payload": 1})
+                    live_model_id = ((_t or {}).get("payload") or {}).get(
+                        "model_id", payload.get("model_id"))
                     try:
                         out = await asyncio.wait_for(
                             detemplate_agent(
@@ -431,7 +534,7 @@ async def run_detemplate(db: Database, task: dict, *,
                                 neighbor_variants=neighbors, round_no=round_no,
                                 task_id=task_id,
                                 call_limit_override=call_budget,
-                                model_id=payload.get("model_id")),
+                                model_id=live_model_id),
                             timeout=CHAPTER_TIMEOUT_SECONDS)
                     except asyncio.TimeoutError:
                         raise ValueError(
@@ -505,16 +608,28 @@ async def run_detemplate(db: Database, task: dict, *,
                     cp["done"][str(round_no)] = sorted(done_ids)
                     await _save_progress(last=result_row)
 
-        pending = [c for c in chapters if c["_id"] not in done_ids]
-        tasks = [asyncio.create_task(_one(chapters.index(c), c))
-                 for c in pending]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        while True:
+            pending = [c for c in chapters if c["_id"] not in done_ids]
+            if not pending or stop_new["cost"]:
+                break
+            stop_new["pause"] = False
+            tasks = [asyncio.create_task(_one(chapters.index(c), c))
+                     for c in pending]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            if not stop_new["pause"]:
+                break
+            if await _pause_requested():
+                # 真暂停：清陈旧 active 后停断点，状态文案与实际一致
+                active.clear()
+                await _save_progress()
+                raise TaskPaused("用户暂停任务")
+            # 暂停期间已被续跑解开：继续跑剩余章，不退出执行体
         cost_capped = cost_capped or stop_new["cost"]
         # 本轮结束重跑预检对比
         pre = await publish_precheck(db, project_id)

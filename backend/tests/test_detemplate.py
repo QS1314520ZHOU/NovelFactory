@@ -208,3 +208,84 @@ def test_speed_score_prefers_flash_over_pro():
     qwen = {"name": "Qwen", "model_name": "qwen3.5-397b"}
     assert detemplate._speed_score(flash) > detemplate._speed_score(pro)
     assert detemplate._speed_score(flash) > detemplate._speed_score(qwen)
+
+
+async def test_resume_paused_zombie_applies_new_model(api):
+    """Qin实证：暂停13/83后开始/续跑都不行、还显示并发润色中。
+    RUNNING+paused+旧租约（重启僵尸）续跑须回队列清锁、换模型生效。"""
+    from datetime import timedelta
+    from app.utils import now as _now
+    db = api["db"]
+    pid = await _seed(api)
+    task = await detemplate.start_detemplate(
+        db, pid, "all", 2, 0, model_id=db.primary_id)
+    await db.col("agent_tasks").update_one(
+        {"_id": task["_id"]},
+        {"$set": {"status": "RUNNING", "paused": True, "attempts": 3,
+                  "locked_by": "dead-worker", "execution_token": "old",
+                  "lease_expires_at": _now() - timedelta(seconds=10),
+                  "checkpoint.progress_detail": {
+                      "done_in_round": 1, "total_in_round": 3,
+                      "active_chapters": [{"chapter_number": 2}]}}})
+    # latest 状态文案一致：已暂停不显陈旧并发章
+    latest = await detemplate.latest_detemplate(db, pid)
+    assert latest["checkpoint"]["progress_detail"]["active_chapters"] == []
+    # 点「开始」= 按当前设置续跑，换备用模型生效
+    resumed = await detemplate.start_detemplate(
+        db, pid, "all", 2, 0, model_id=db.backup_id)
+    assert resumed["_id"] == task["_id"]
+    assert resumed["status"] == "PENDING" and resumed["paused"] is False
+    assert resumed["locked_by"] is None and resumed["attempts"] == 0
+    assert resumed["payload"]["model_id"] == db.backup_id
+    assert resumed["checkpoint"]["progress_detail"]["active_chapters"] == []
+    # 专用续跑接口同口径
+    client, base = api["client"], api["api"]
+    await db.col("agent_tasks").update_one(
+        {"_id": task["_id"]}, {"$set": {"paused": True}})
+    got = data(await client.post(
+        base + f"/publishing/projects/{pid}/detemplate/resume",
+        json={"scope": "all", "max_rounds": 2, "cost_cap": 0,
+              "model_id": db.primary_id}))
+    assert got["paused"] is False and got["status"] == "PENDING"
+    assert got["payload"]["model_id"] == db.primary_id
+
+
+async def test_graceful_pause_finishes_inflight(api, monkeypatch):
+    """暂停不取消在途章：等待章停、在途章落版本、整批停断点可续。"""
+    import asyncio as _asyncio
+    db = api["db"]
+    pid = await _seed(api)
+    await db.set_setting("worker_concurrency", 1)
+    calls = {"n": 0}
+
+    async def fake_agent(db_, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await db_.col("agent_tasks").update_one(
+                {"project_id": pid, "task_type": "detemplate_polish"},
+                {"$set": {"paused": True}})
+        await _asyncio.sleep(0.05)
+        return {"content": "账房里算盘声停了。林知遥把欠条拍在桌上，"
+                           "谷满囤脸色发白，围观弟子议论纷纷。" * 60,
+                "title": "t", "model_attribution": None}
+
+    monkeypatch.setattr(detemplate, "detemplate_agent", fake_agent)
+    task = await detemplate.start_detemplate(db, pid, "all", 1, 0)
+    with pytest.raises(TaskPaused):
+        await detemplate.run_detemplate(db, task)
+    latest = await detemplate.latest_detemplate(db, pid)
+    detail = latest["checkpoint"]["progress_detail"]
+    assert detail["done_in_round"] == 1  # 在途章完成落版本
+    assert detail["active_chapters"] == []
+    # 续跑跑完剩余
+    resumed = await detemplate.resume_detemplate(db, pid, "all", 1, 0)
+    result = await detemplate.run_detemplate(db, resumed)
+    assert result["polished_count"] == 3
+
+
+def test_frontend_resume_button_not_dead_static():
+    vue = (ROOT / "frontend/src/views/Publishing.vue").read_text(
+        encoding="utf-8")
+    assert "按当前设置续跑" in vue
+    assert "/detemplate/resume" in vue
+    assert ':disabled="detemplateRunning && !detemplateTask?.paused"' in vue
