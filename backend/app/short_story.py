@@ -1754,7 +1754,8 @@ async def segment_agent(db: Database, story: dict, outline: list[dict],
 async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
                                setting_card: dict, index: int, segment_text: str,
                                issues: list[dict], round_no: int,
-                               prev_tail: str, task_id: str | None) -> tuple[str, dict]:
+                               prev_tail: str, task_id: str | None,
+                               whole_text: str = "") -> tuple[str, dict]:
     seg = outline[index] if index < len(outline) else {}
     # 返工目标以大纲段字数为准：超长稿先压缩回档位，绝不按当前字数保持篇幅
     target = max(300, int(seg.get("target_words") or 0)
@@ -1773,6 +1774,10 @@ async def revise_segment_agent(db: Database, story: dict, outline: list[dict],
           f"本段目标字数：{target}字，硬上限{segment_hard_max(target)}字"
           f"（当前{count_cjk_words(segment_text)}字，超限必须压缩删注水）。"
         + (f"\n【上一段结尾（衔接参考）】\n{prev_tail[-600:]}" if prev_tail else "")
+        + (f"\n【全篇原稿（连续性参考）】\n{whole_text[:24000]}"
+           if whole_text else "")
+        + "\n统一时间、地点、人物知情范围和证物去向。每个关键事件只发生一次，"
+          "后续段落承接既有结果。补足人物决定的动机，开篇尽早呈现核心悬念。"
         + "\n【本段当前正文】\n"
         + (segment_text if len(segment_text) <= 9000
            else segment_text[:4000] + "\n……（中段省略，压缩时保留关键情节）……\n"
@@ -2545,7 +2550,7 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 content, seg_attr = await revise_segment_agent(
                     db, story, outline, setting_card, i, source_parts[i],
                     checkpoint.get("pending_issues") or [], rnd,
-                    prev_tail, task_id)
+                    prev_tail, task_id, checkpoint.get("current_content") or "")
                 rev_segments[key] = content
                 rev_attributions = dict(revision.get("segment_attributions") or {})
                 rev_attributions[key] = seg_attr

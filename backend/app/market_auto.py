@@ -700,8 +700,19 @@ async def _collect_source(db: Database, source: dict, *, run_id: str,
 async def _create_report(db: Database, entries: list[dict], *,
                          focus_keywords: list[str],
                          run_id: str) -> dict:
+    from .keenable import market_search
+    report_entries = [serialize(e) for e in entries]
+    try:
+        search_text = await market_search(focus_keywords)
+        if search_text:
+            report_entries.insert(0, {"source_name": "Keenable 公开网页搜索",
+                                      "evidence": search_text})
+    except Exception:
+        # 搜索失败时继续使用已采集的榜单。
+        import logging
+        logging.getLogger(__name__).warning("Keenable 搜索失败，本轮使用已有榜单")
     report = await market_report_agent(
-        db, entries=[serialize(e) for e in entries],
+        db, entries=report_entries,
         focus_keywords=focus_keywords)
     doc = {
         "_id": new_id("mrep_"),
@@ -715,7 +726,7 @@ async def _create_report(db: Database, entries: list[dict], *,
         "homogenization_risks": report.get("homogenization_risks", []),
         "topic_suggestions": report.get("topic_suggestions", []),
         "confidence": report.get("confidence", 0),
-        "sources": sorted({e.get("source_name") for e in entries if e.get("source_name")}),
+        "sources": sorted({e.get("source_name") for e in report_entries if e.get("source_name")}),
         "data_snapshot": {
             "entry_count": len(entries),
             "batch_ids": sorted({e.get("batch_id") for e in entries if e.get("batch_id")}),
