@@ -595,3 +595,10 @@ button.nf-health {
 @media (max-width: 1024px) and (min-width: 769px) {
   .nf-sidebar .el-menu-item-group__title { display: none; }
 }
+
+/* 空状态收纳：表格/图表无数据只占一行，不再大版面空图 */
+.el-table__empty-block { min-height: 44px !important; }
+.el-table__empty-text { padding: 10px 12px; line-height: 1.5; }
+.el-empty { padding: 12px 0 !important; }
+.el-empty__image { display: none; }
+.el-empty__description { margin-top: 0 !important; }

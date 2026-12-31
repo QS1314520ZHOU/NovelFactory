@@ -58,7 +58,11 @@
         </div>
       </div>
 
-      <div class="nf-grid-3" v-if="overview">
+      <div class="nf-card" v-if="overview && !(overview.kpis?.reads_trend || []).length && !(overview.kpis?.retention_series || []).length && !(overview.kpis?.revenue_series || []).length" id="nf-sec-trend">
+        <div class="nf-card-title">趋势</div>
+        <EmptyHint text="暂无阅读量、留存、收益趋势数据：导入运营 CSV 后显示" />
+      </div>
+      <div class="nf-grid-3" v-else-if="overview">
         <div class="nf-card" id="nf-sec-trend">
           <div class="nf-card-title">阅读量趋势</div>
           <EChart v-if="(overview.kpis?.reads_trend || []).length" :option="readsOption" height="260px" />
@@ -99,7 +103,7 @@
         </div>
 
         <div class="nf-card">
-          <div class="nf-card-title">读者反馈 feedback（最近 {{ (overview.kpis?.feedback || []).length }} 条）</div>
+          <div class="nf-card-title">读者反馈（最近 {{ (overview.kpis?.feedback || []).length }} 条）</div>
           <el-table :data="overview.kpis?.feedback || []" size="small" max-height="280" empty-text="暂无反馈数据">
             <el-table-column label="日期" width="120" prop="date" />
             <el-table-column label="内容" min-width="320" show-overflow-tooltip>

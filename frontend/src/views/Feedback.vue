@@ -39,7 +39,7 @@
         </div>
       </div>
       <div class="text-muted" style="margin-top:8px">{{ data.correlation?.note }}</div>
-      <div class="band-bars">
+      <div class="band-bars" v-if="(data.score_bands || []).some((b: any) => b.count > 0)">
         <div v-for="b in data.score_bands || []" :key="b.band" class="band-row">
           <span class="band-label">{{ b.band }} 分</span>
           <div class="band-track">
@@ -48,12 +48,14 @@
           <span class="text-muted">{{ b.count }} 篇 · 完读 {{ fmtRate(b.avg_completion_rate) }} · 签约 {{ fmtRate(b.sign_rate) }}<span v-if="!b.conclusive">（样本少）</span></span>
         </div>
       </div>
+      <EmptyHint v-else text="暂无分数段数据：回填 5 篇以上后显示各分数段完读与签约率" style="margin-top:12px" />
     </div>
 
     <div class="nf-grid-2" v-if="data">
       <div class="nf-card" id="nf-sec-genres">
         <div class="nf-card-title">题材真实排行与权重</div>
-        <el-table :data="data.genres || []" size="small" max-height="380" empty-text="暂无真实数据，先回填已发布作品的阅读/完读/收益">
+        <EmptyHint v-if="!(data.genres || []).length" text="暂无真实数据，先回填已发布作品的阅读/完读/收益" />
+        <el-table v-else :data="data.genres || []" size="small" max-height="380" empty-text="暂无真实数据，先回填已发布作品的阅读/完读/收益">
           <el-table-column label="题材" min-width="120" prop="genre" />
           <el-table-column label="作品" width="70" prop="count" />
           <el-table-column label="平均完读" width="100">
@@ -81,14 +83,15 @@
             <el-tag v-if="s.suggested != null && s.suggested !== s.current" size="small" type="warning">建议 {{ s.suggested }} 分</el-tag>
             <span class="text-muted">样本 {{ s.sample }} 篇</span>
           </div>
-          <div class="text-muted">{{ s.reason }}</div>
+          <div class="text-muted" v-if="s.sample > 0">{{ s.reason }}</div>
           <el-button v-if="s.conclusive && s.suggested != null && s.suggested !== s.current"
                      size="small" type="primary" :disabled="!!actingKey" :loading="actingKey === 'threshold:' + s.setting_key" @click="confirmThreshold(s)">
             确认调整为 {{ s.suggested }} 分
           </el-button>
         </div>
         <div class="nf-card-title" style="margin-top:16px">维度预测力（对完读）</div>
-        <el-table :data="data.dimensions || []" size="small" empty-text="暂无维度与完读的配对数据" max-height="420">
+        <EmptyHint v-if="!(data.dimensions || []).length" text="暂无维度与完读的配对数据" />
+        <el-table v-else :data="data.dimensions || []" size="small" empty-text="暂无维度与完读的配对数据" max-height="420">
           <el-table-column label="维度" min-width="140">
             <template #default="{ row }">{{ dimLabel(row.dimension) }}</template>
           </el-table-column>
@@ -103,7 +106,8 @@
     <div class="nf-grid-2" v-if="data">
       <div class="nf-card" id="nf-sec-models">
         <div class="nf-card-title">模型产出比</div>
-        <el-table :data="data.models || []" size="small" max-height="340" empty-text="暂无带模型归属的真实数据">
+        <EmptyHint v-if="!(data.models || []).length" text="暂无带模型归属的真实数据" />
+        <el-table v-else :data="data.models || []" size="small" max-height="340" empty-text="暂无带模型归属的真实数据">
           <el-table-column label="模型" min-width="150" prop="model_name" show-overflow-tooltip />
           <el-table-column label="作品" width="70" prop="works" />
           <el-table-column label="成本" width="90" prop="total_cost" />
@@ -141,7 +145,8 @@
 
     <div class="nf-card" v-if="data" id="nf-sec-records">
       <div class="nf-card-title">已回填记录（最新快照）</div>
-      <el-table :data="data.records || []" size="small" max-height="420" empty-text="暂无回填记录，发布后把阅读/完读/签约/收益填进来">
+      <EmptyHint v-if="!(data.records || []).length" text="暂无回填记录，发布后把阅读/完读/签约/收益填进来" />
+        <el-table v-else :data="data.records || []" size="small" max-height="420" empty-text="暂无回填记录，发布后把阅读/完读/签约/收益填进来">
         <el-table-column label="类型" width="90">
           <template #default="{ row }">{{ typeLabel(row.work_type) }}</template>
         </el-table-column>
@@ -162,7 +167,8 @@
 
     <div class="nf-card" v-if="data" id="nf-sec-adjust">
       <div class="nf-card-title">权重与阈值调整记录</div>
-      <el-table :data="data.adjustments || []" size="small" max-height="320" empty-text="暂无调整记录">
+      <EmptyHint v-if="!(data.adjustments || []).length" text="暂无调整记录" />
+        <el-table v-else :data="data.adjustments || []" size="small" max-height="320" empty-text="暂无调整记录">
         <el-table-column label="时间" min-width="160">
           <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
         </el-table-column>
@@ -270,6 +276,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post } from '../api'
 import PageHeader from '../components/PageHeader.vue'
+import EmptyHint from '../components/EmptyHint.vue'
 import AnchorNav from '../components/AnchorNav.vue'
 
 const loading = ref(false)
@@ -310,7 +317,7 @@ const dimLabel = (d: string) => DIM_LABELS[d] || d
 const adjLabel = (k: string) =>
   ({ genre_weights: '题材权重', threshold: '阈值调整', rollback: '回滚' } as any)[k] || k
 const fmtRate = (v: any) => (v == null ? '—' : `${Math.round(v * 100)}%`)
-const fmtCorr = (v: any) => (v == null ? '样本不足' : v)
+const fmtCorr = (v: any) => (v == null ? '—' : v)
 const pct = (v: any) => `${Math.round((v || 0) * 100)}%`
 const fmtTime = (v: any) => (v ? String(v).replace('T', ' ').slice(0, 19) : '—')
 
