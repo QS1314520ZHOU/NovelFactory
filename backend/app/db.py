@@ -27,6 +27,7 @@ COLLECTIONS = [
     "model_usage", "system_settings", "system_logs", "task_logs", "ops_reports",
     "chapter_splits", "market_research_runs",
     "short_stories", "short_story_versions", "score_guard_events",
+    "toutiao_sources", "toutiao_entries", "toutiao_works",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -81,6 +82,8 @@ _SETTING_RANGES = {
     "score_guard_decline_chapters": (2, 10), "score_guard_mean_window": (2, 20),
     "score_guard_mean_drop_threshold": (0.5, 20.0),
     "score_guard_observation_chapters": (1, 10),
+    "auto_create_min_score": (50, 100), "auto_create_max_per_run": (1, 5),
+    "toutiao_collect_interval_hours": (1, 72),
 }
 
 

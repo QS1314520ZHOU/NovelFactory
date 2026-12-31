@@ -50,6 +50,8 @@ async def generate_topics(payload: GenerateIn, db: Database = Depends(get_db)):
                                 round_no=payload.round, avoid_titles=avoid)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"选题生成失败：{str(e)[:200]}")
+    from ..auto_create import maybe_auto_create
+    await maybe_auto_create(db, [c["_id"] for c in res["candidates"]])
     await db.log("topic", f"第{payload.round}轮生成 {len(res['candidates'])} 个候选，选出前 3 名进入策划",
                  project_id=payload.project_id, batch_id=res["batch_id"])
     return ok({"batch_id": res["batch_id"], "candidates": serialize(res["candidates"]),

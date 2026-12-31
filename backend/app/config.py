@@ -92,6 +92,14 @@ DEFAULT_SETTINGS: dict = {
     "market_auto_enabled": True,
     "market_auto_interval_hours": 24,
     "market_focus_keywords": [],
+    # 自动选题并创作：默认关闭；开启后高分候选自动创建长篇/短故事并入队
+    "auto_create_from_topics": False,
+    "auto_create_min_score": 80,        # 候选最低分（50-100）
+    "auto_create_max_per_run": 1,       # 每轮最多自动创建（1-5）
+    # 头条创作：关注领域热度权重加倍；主动采集默认开启
+    "toutiao_focus_domains": [],
+    "toutiao_auto_enabled": True,
+    "toutiao_collect_interval_hours": 6,
     "worker_enabled": True,
     "model_assignments": {},           # {"writer": model_id, ...}
     "default_model_id": "",            # 默认模型（model_configs._id）

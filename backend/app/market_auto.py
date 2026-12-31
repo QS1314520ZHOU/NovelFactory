@@ -893,6 +893,8 @@ async def run_market_research(
                     evidence=evidence, candidate_status="candidate")
                 topic_batch_id = topic_result["batch_id"]
                 candidate_ids = [c["_id"] for c in topic_result["candidates"]]
+                from .auto_create import maybe_auto_create
+                await maybe_auto_create(db, candidate_ids)
             except Exception as e:  # noqa: BLE001 - 采集成果保留，模型失败留痕
                 errors.append(f"报告/选题生成失败：{str(e)[:240]}")
                 await db.log("market", errors[-1], level="WARNING", run_id=run_id)

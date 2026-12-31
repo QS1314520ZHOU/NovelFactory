@@ -49,6 +49,23 @@
             <el-form-item label="市场研究间隔（小时）">
               <el-input-number v-model="values.market_auto_interval_hours" :min="1" :max="720" />
             </el-form-item>
+            <el-form-item label="自动选题并创作">
+              <el-switch v-model="values.auto_create_from_topics" />
+              <div class="text-muted">默认关闭；开启后高分选题候选自动创建长篇或短故事并入队生产，受最低分、每轮上限与全局费用上限约束。</div>
+            </el-form-item>
+            <el-form-item label="自动创作最低分（50-100）">
+              <el-input-number v-model="values.auto_create_min_score" :min="50" :max="100" />
+            </el-form-item>
+            <el-form-item label="每轮自动创作上限（1-5）">
+              <el-input-number v-model="values.auto_create_max_per_run" :min="1" :max="5" />
+            </el-form-item>
+            <el-form-item label="头条主动采集">
+              <el-switch v-model="values.toutiao_auto_enabled" />
+              <div class="text-muted">周期采集头条热榜与各领域榜、微博/百度热搜交叉验证；关注领域在头条页勾选，热度权重加倍。</div>
+            </el-form-item>
+            <el-form-item label="头条采集间隔（小时）">
+              <el-input-number v-model="values.toutiao_collect_interval_hours" :min="1" :max="72" />
+            </el-form-item>
             <el-form-item label="市场关注题材">
               <el-input v-model="marketFocusText" placeholder="如：都市、玄幻、悬疑（逗号分隔）" />
             </el-form-item>
@@ -63,6 +80,9 @@
             </el-form-item>
             <el-form-item label="质量通过分数（50-100）">
               <el-input-number v-model="values.quality_pass_score" :min="50" :max="100" />
+            </el-form-item>
+            <el-form-item label="短故事投稿线分数（50-100）">
+              <el-input-number v-model="values.short_story_pass_score" :min="50" :max="100" />
             </el-form-item>
             <el-form-item label="单维度最低分（0-100）">
               <el-input-number v-model="values.quality_dimension_floor" :min="0" :max="100" />
@@ -231,6 +251,7 @@ const values = reactive<Record<string, any>>({
   task_timeout_seconds: 3600,
   max_rework_rounds: 3,
   quality_pass_score: 85,
+  short_story_pass_score: 88,
   quality_dimension_floor: 50,
   word_count_min: 2000,
   word_count_max: 6000,
@@ -249,6 +270,12 @@ const values = reactive<Record<string, any>>({
   market_auto_enabled: true,
   market_auto_interval_hours: 24,
   market_focus_keywords: [] as string[],
+  auto_create_from_topics: false,
+  auto_create_min_score: 80,
+  auto_create_max_per_run: 1,
+  toutiao_focus_domains: [] as string[],
+  toutiao_auto_enabled: true,
+  toutiao_collect_interval_hours: 6,
   score_guard_enabled: true,
   score_guard_decline_chapters: 3,
   score_guard_mean_window: 5,

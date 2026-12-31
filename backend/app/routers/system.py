@@ -603,7 +603,7 @@ def _validate_settings(settings: dict, values: dict) -> dict:
             out[k] = str(v or "")
             continue
         if k not in config.DEFAULT_SETTINGS and k not in ("initial_plan_chapters", "default_model_id"):
-            raise HTTPException(status_code=400, detail=f"未知配置项：{k}")
+            raise HTTPException(status_code=400, detail="未知配置项，请刷新页面后重试")
         default = config.DEFAULT_SETTINGS.get(k, 0)
         try:
             if isinstance(default, bool):
@@ -620,6 +620,10 @@ def _validate_settings(settings: dict, values: dict) -> dict:
                     raise ValueError("单项目并发任务数 需在 1-8 之间")
                 if k in ("max_rework_rounds",) and not 0 <= iv <= 5:
                     raise ValueError("最大返工轮数 需在 0-5 之间")
+                if k == "auto_create_min_score" and not 50 <= iv <= 100:
+                    raise ValueError("自动创作最低分 需在 50-100 之间")
+                if k == "auto_create_max_per_run" and not 1 <= iv <= 5:
+                    raise ValueError("每轮自动创作上限 需在 1-5 之间")
                 if k in ("quality_pass_score", "short_story_pass_score") and not 50 <= iv <= 100:
                     raise ValueError("质量通过分数/短故事投稿线分数 需在 50-100 之间")
                 if k in ("quality_dimension_floor",) and not 0 <= iv <= 100:
@@ -733,6 +737,13 @@ async def put_settings(payload: SettingsIn, db: Database = Depends(get_db)):
                 {"is_default": True}, {"$set": {"is_default": False}})
             await db.set_setting("default_model_id", "")
     await db.log("settings", f"更新系统配置：{', '.join(clean.keys())}")
+    if clean.get("auto_create_from_topics"):
+        from ..auto_create import maybe_auto_create
+        try:
+            await maybe_auto_create(db)
+        except Exception as e:  # noqa: BLE001 - 自动创作失败不回滚已保存配置
+            await db.log("settings", f"自动选题并创作触发失败：{str(e)[:200]}",
+                         level="WARNING")
     return ok(await db.get_settings(), "系统配置已保存")
 
 
