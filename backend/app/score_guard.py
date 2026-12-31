@@ -358,6 +358,15 @@ async def _diagnose(db: Database, project_id: str, points: list[dict],
           + ("，审稿尺度波动较大，趋势判断需结合维度看。" if level != "未见明显"
              else "，审稿尺度相对稳定。"))
 
+    # 7) 真实读者掉点（数据闭环回填，无数据不编造）
+    try:
+        from .feedback import collect_records, completion_drop_hint
+        hint = completion_drop_hint(await collect_records(db), project_id)
+    except Exception:  # noqa: BLE001 闭环数据异常不打死守卫
+        hint = None
+    if hint:
+        causes.append(hint)
+
     rank = {"主要可能": 0, "可能": 1, "未见明显": 2}
     causes.sort(key=lambda c: rank[c["level"]])
     top = [c for c in causes if c["level"] != "未见明显"][:3]
@@ -366,7 +375,7 @@ async def _diagnose(db: Database, project_id: str, points: list[dict],
         "掉分维度：" + ("、".join(f"{d['label']}{d['delta']:+}分" for d in worst_dims)
                        if worst_dims else "各维度未见集中下滑")
         + "。可能原因：" + ("；".join(c["conclusion"] for c in top)
-                            if top else "六项核查未见明显异常，可能是剧情阶段性平缓或审稿噪声。"))
+                            if top else "各项核查未见明显异常，可能是剧情阶段性平缓或审稿噪声。"))
     return {"dropping_dimensions": dropping, "causes": causes, "conclusion": conclusion}
 
 

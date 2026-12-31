@@ -269,6 +269,8 @@ async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
                              "collected_at": e.get("collected_at")},
                 "status": "candidate", "created_at": now(), "updated_at": now(),
             }
+            from .feedback import apply_genre_weight, current_genre_weights
+            apply_genre_weight(doc, await current_genre_weights(db))
             await db.col("topic_candidates").insert_one(doc)
             created.append(doc)
     if created:

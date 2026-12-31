@@ -103,6 +103,8 @@ DEFAULT_SETTINGS: dict = {
     # 海外模块：主动采集 KDP/Webnovel/Dreame 公开榜单（robots 合规）
     "overseas_auto_enabled": True,
     "overseas_collect_interval_hours": 24,
+    # 真实数据闭环：题材真实权重（0.8-1.25，系统按真实表现重算，留痕可回滚）
+    "feedback_genre_weights": {},
     "worker_enabled": True,
     "model_assignments": {},           # {"writer": model_id, ...}
     "default_model_id": "",            # 默认模型（model_configs._id）

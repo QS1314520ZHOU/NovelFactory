@@ -99,7 +99,8 @@ def test_settings_keys_aligned_frontend_backend():
     assert [k for k in keys if k not in DEFAULT_SETTINGS] == []
     # 后端其余四项由发布策略（固定关闭）与模型管理页单独处理，不进设置页 values
     elsewhere = {"auto_publish_enabled", "publish_mode",
-                 "model_assignments", "default_model_id"}
+                 "model_assignments", "default_model_id",
+                 "feedback_genre_weights"}  # 题材真实权重由数据闭环页维护
     assert [k for k in DEFAULT_SETTINGS
             if k not in keys and k not in elsewhere] == []
     market = (ROOT / "frontend/src/views/Market.vue").read_text(encoding="utf-8")

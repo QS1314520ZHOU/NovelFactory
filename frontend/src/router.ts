@@ -32,6 +32,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'compliance', component: () => import('./views/Compliance.vue'), meta: { title: '合规审查', icon: 'ShieldChecked' } },
       { path: 'publishing', component: () => import('./views/Publishing.vue'), meta: { title: '发布管理', icon: 'Promotion' } },
       { path: 'operations', component: () => import('./views/Operations.vue'), meta: { title: '运营分析', icon: 'DataLine' } },
+      { path: 'feedback', component: () => import('./views/Feedback.vue'), meta: { title: '数据闭环', icon: 'Refresh' } },
       { path: 'models', component: () => import('./views/Models.vue'), meta: { title: '模型管理', icon: 'Platform' } },
       { path: 'costs', component: () => import('./views/Costs.vue'), meta: { title: '成本管理', icon: 'Money' } },
       { path: 'settings', component: () => import('./views/Settings.vue'), meta: { title: '系统配置', icon: 'Setting' } },

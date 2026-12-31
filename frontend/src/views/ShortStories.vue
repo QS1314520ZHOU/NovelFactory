@@ -1067,7 +1067,12 @@ const qualityInfo = computed(() => {
     passScore: passScoreOf(d),
     grade: obj.grade || obj.level || obj.rating || '',
     eliminated: isEliminated(d),
-    reason: obj.reason || obj.elimination_reason || d?.elimination_reason || '',
+    reason: d?.elimination_reason
+      || (d?.elimination_diagnosis || []).join('；')
+      || [...(obj.elimination_reasons || []), ...(d?.elimination?.reasons || [])]
+        .map((r: any) => r?.label || r?.code).filter(Boolean)
+        .filter((v: string, i: number, a: string[]) => a.indexOf(v) === i).join('；')
+      || obj.reason || '',
   }
 })
 

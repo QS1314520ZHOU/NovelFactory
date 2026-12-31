@@ -145,6 +145,11 @@ async def topic_agent(db: Database, *, project_id: str | None, market_report: di
                 res, agent="topic_selector", task_type="topic_selection"),
         }
         scored.append(item)
+    # 真实数据闭环：选题分叠加题材真实权重（有界 0.8-1.25，原始分保留）
+    from .feedback import apply_genre_weight, current_genre_weights
+    _weights = await current_genre_weights(db)
+    for _item in scored:
+        apply_genre_weight(_item, _weights)
     scored.sort(key=lambda x: x["total_score"], reverse=True)
     for rank, item in enumerate(scored, start=1):
         item["ranking"] = rank

@@ -905,3 +905,39 @@ async def test_eliminated_hard_or_low_stays_eliminated(api):
             api["api"] + f"/short-stories/{sid}/submission-status",
             json={"submission_status": "submitted"})
         assert bad.status_code == 400, sid
+
+
+async def test_eliminated_882_no_hard_recovers_with_no_red_reason(api):
+    # 88.2 达标无硬伤：状态残留自动复核恢复，不再显示淘汰
+    db = api["db"]
+    await db.col("short_stories").insert_one(
+        _eliminated_doc("story_882_ok", score=88.2, review_total=88.2))
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_882_ok"))
+    assert detail["status"] == "ready"
+    assert detail["elimination_diagnosis"] == []
+    assert detail["elimination_reason"] == ""
+    assert detail["elimination_recovery"]["pass_score"] == 88
+
+
+async def test_eliminated_882_with_hard_shows_specific_reason(api):
+    # 88.2 达标但关键维度<80：保持淘汰且原因具体到维度与分数
+    db = api["db"]
+    await db.col("short_stories").insert_one(
+        _eliminated_doc("story_882_hard", score=88.2, review_total=88.2,
+                        dims={"hook": 72.0}))
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_882_hard"))
+    assert detail["status"] == "eliminated"
+    assert detail["elimination_diagnosis"]
+    assert "开篇钩子" in detail["elimination_reason"]
+    assert "72" in detail["elimination_reason"]
+    assert "80" in detail["elimination_reason"]
+    # 投稿包警告同样带具体原因，不只写已淘汰
+    warnings = detail["submission_package"]["warnings"]
+    assert any("开篇钩子" in w for w in warnings)
+    # 纯函数：88.2 达标但严格审核总分未达线也给具体原因
+    doc = _eliminated_doc("story_882_review_low", score=88.2,
+                          review_total=87.5)
+    diag = ss.elimination_diagnosis(doc)
+    assert any("严格审核总分87.5" in d for d in diag)

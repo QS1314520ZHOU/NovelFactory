@@ -29,6 +29,7 @@ COLLECTIONS = [
     "short_stories", "short_story_versions", "score_guard_events",
     "toutiao_sources", "toutiao_entries", "toutiao_works",
     "overseas_sources", "overseas_entries", "overseas_works",
+    "performance_snapshots", "feedback_adjustments",
 ]
 
 TASK_STATES = ["PENDING", "RUNNING", "REVIEWING", "REVISING", "APPROVED", "ARCHIVED",
@@ -253,6 +254,13 @@ class Database:
         await idx("score_guard_events", [("project_id", ASCENDING), ("status", ASCENDING),
                                          ("created_at", DESCENDING)],
                   name="ix_score_guard_project_status")
+        # 真实数据闭环：统一快照与权重/阈值调整留痕
+        await idx("performance_snapshots", [("work_type", ASCENDING), ("work_id", ASCENDING),
+                                            ("date", DESCENDING)], name="ix_perf_work_date")
+        await idx("performance_snapshots", [("genre", ASCENDING), ("date", DESCENDING)],
+                  name="ix_perf_genre_date")
+        await idx("feedback_adjustments", [("kind", ASCENDING), ("created_at", DESCENDING)],
+                  name="ix_feedback_adj_kind_time")
         # 海外模块：独立集合，与长篇/短故事数据隔离
         await idx("overseas_entries", [("dedupe_key", ASCENDING)],
                   unique=True, name="uq_overseas_entry_dedupe")
