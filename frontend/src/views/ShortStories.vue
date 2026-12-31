@@ -566,6 +566,15 @@
                 </div>
                 <EmptyHint v-else text="暂无标题候选" />
 
+                <el-alert v-if="pkg?.platform_precheck" :closable="false" style="margin:12px 0"
+                  :type="pkg.platform_precheck.level === 'green' ? 'success' : pkg.platform_precheck.level === 'yellow' ? 'warning' : 'error'"
+                  :title="`平台预检：${pkg.platform_precheck.label}（${pkg.platform_precheck.score}分）`"
+                  :description="pkg.platform_precheck.advice + '。' + pkg.platform_precheck.disclaimer" />
+                <div v-if="(pkg?.platform_precheck?.fixes || []).length" class="ss-checklist">
+                  <div v-for="(f, i) in pkg.platform_precheck.fixes" :key="i" class="ss-check-row">
+                    <span>优先级{{ f.priority }}：{{ f.detail }}。{{ f.action }}</span>
+                  </div>
+                </div>
                 <div class="nf-card-title mt-12">投稿清单</div>
                 <div v-if="packageChecklist.length" class="ss-checklist">
                   <div v-for="(c, i) in packageChecklist" :key="i" class="ss-check-row">

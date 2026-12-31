@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from . import platform_precheck
 from .utils import (containment, count_cjk_words, duplicate_paragraphs, language_profile,
                     repeated_sentences, shingle_hashes, shingles, split_paragraphs)
 
@@ -417,6 +418,20 @@ def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max:
         issues.append({"type": "章节结构", "severity": "minor",
                        "evidence": f"第 {long_paras[:3]} 段单段超过 500 字", "location": "段落结构",
                        "suggestion": "拆分为更易读的段落，对白独立成段"})
+    # AI味/模板化：平台质量审核的确定性风险信号。风险>=60 判 major 返工，
+    # 40-60 minor 留痕；只对足够长的正文判定，防短文本误报。
+    if wc >= 1200:
+        flavor = platform_precheck.analyze_ai_flavor(text)
+        if flavor["risk_score"] >= 60:
+            issues.append({"type": "模板化表达", "severity": "major",
+                           "evidence": "AI味风险分 " + str(flavor["risk_score"]) + "：" + "；".join(flavor["evidence"][:3]),
+                           "location": "全章",
+                           "suggestion": "删套话词、句长拉开差距、对白口语化、加具体细节，不要每段同一种节奏"})
+        elif flavor["risk_score"] >= 40:
+            issues.append({"type": "模板化表达", "severity": "minor",
+                           "evidence": "AI味风险分 " + str(flavor["risk_score"]) + "：" + "；".join(flavor["evidence"][:2]),
+                           "location": "全章",
+                           "suggestion": "通读改套话高频处，句式与段落节奏做变化"})
     if profile["dialogue_count"] == 0:
         issues.append({"type": "人物表现", "severity": "minor", "evidence": "全章没有人物对话",
                        "location": "全章", "suggestion": "增加符合人物身份的对话场景"})

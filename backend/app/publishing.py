@@ -10,14 +10,19 @@ import shutil
 import zipfile
 from pathlib import Path
 
-from . import checks, config
+from . import checks, config, platform_precheck
 from .agents import publishing_meta_agent
 from .db import Database, DuplicateKeyError
 from .utils import chapter_heading, count_cjk_words, format_publish_text, iso, new_id, normalize_paragraphs, now, parse_dt, safe_json_dumps, write_text_lf
 from .volumes import chapter_volume_fields, project_volumes, volume_display_name
 
+AI_DECLARATION_NOTE = ("AI生成声明（法规要求）：本作品含AI生成内容，"
+                       "《人工智能生成合成内容标识办法》（2025-09-01施行）要求发布时主动声明"
+                       "并使用平台提供的标识功能，不得隐匿或删除标识；"
+                       "请在番茄作者后台发布时按平台方式如实声明。")
 NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布接口或操作方式，系统不会模拟登录、绕过验证码或调用非官方接口；"
-                        "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。")
+                        "已生成完整发布包，任务保持待发布状态，请作者在官方作者后台人工发布后再回填发布结果。"
+                        + AI_DECLARATION_NOTE)
 
 
 async def _ensure_queue_record(db: Database, project_id: str, job_id: str,
@@ -407,7 +412,17 @@ async def publish_precheck(db: Database, project_id: str,
                       "与段落，再重新审查",
             "published": (by_number.get(pair["chapter_b"]) or {})
             .get("status") == "PUBLISHED"})
+    readiness = platform_precheck.signing_readiness(
+        all_chapters, duplicate_titles=len(groups),
+        plot_repeat_pairs=len(hard_pairs))
+    add("signing_readiness", "签约就绪度（平台预检）",
+        readiness["level"] == "green",
+        f"{readiness['label']}（{readiness['score']}分）：{readiness['advice']}",
+        level="warning")
+    errors = [i for i in items if not i["ok"] and i["level"] == "error"]
+    warnings = [i for i in items if not i["ok"] and i["level"] == "warning"]
     return {"project_id": project_id, "chapter_count": len(targets),
+            "signing_readiness": readiness,
             "all_passed": not errors, "items": items,
             "errors": errors, "warnings": warnings,
             "duplicate_title_groups": groups, "plot_repeat_pairs": pairs,
@@ -422,6 +437,14 @@ def precheck_report_markdown(report: dict, project_name: str = "") -> str:
     for i in report.get("items") or []:
         mark = "✅" if i["ok"] else "⚠️" if i["level"] == "warning" else "❌"
         lines.append(f"- {mark} {i['label']}：{i['detail']}")
+    readiness = report.get("signing_readiness") or {}
+    if readiness:
+        lines += ["", "## 签约就绪度（平台预检）", "",
+                  f"- 结论：{readiness.get('label')}（{readiness.get('score')}分）",
+                  f"- 建议：{readiness.get('advice')}",
+                  f"- 说明：{readiness.get('disclaimer')}", ""]
+        for f in readiness.get("fixes") or []:
+            lines.append(f"- [优先级{f['priority']}] {f['detail']}。处理：{f['action']}")
     lines += ["", "## 修复提示", ""]
     repairs = report.get("repair_suggestions") or []
     if not repairs:

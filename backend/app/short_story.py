@@ -17,7 +17,7 @@ import hashlib
 import logging
 import re
 
-from . import checks
+from . import checks, platform_precheck
 from .agents import QUALITY_DIMS, log_agent_run, parse_plain_chapter, _strip_overlap
 from .db import Database, DuplicateKeyError
 from .attribution import attribution_from_result, merge_attributions, unknown_attribution
@@ -733,6 +733,22 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
                    if story.get("submission_quality")
                    else "尚未生成审查，暂无投稿质量分"},
     ]
+    # 平台预检（与长篇同款）：AI味/开篇钩子，红灯明确提示别浪费投稿
+    platform = platform_precheck.signing_readiness(
+        [{"chapter_number": 1, "content": body}] if body else [])
+    checklist.append(
+        {"key": "platform_precheck", "label": "平台预检（AI味/开篇钩子，不承诺过审）",
+         "passed": platform["level"] == "green",
+         "detail": f"{platform['label']}（{platform['score']}分）：{platform['advice']}"})
+    checklist.append(
+        {"key": "ai_declaration", "label": "AI生成声明（法规要求，投稿时如实声明）",
+         "passed": False,
+         "detail": "《人工智能生成合成内容标识办法》要求发布AI生成内容主动声明"
+                   "并使用平台标识功能，不得隐匿标识；投稿时在番茄后台确认声明后"
+                   "此项由作者完成，系统不代填"})
+    if platform["level"] == "red" and body:
+        warnings.append("平台预检红灯：" + platform["advice"] + "；"
+                        + "；".join(f["detail"] for f in platform["fixes"][:2]))
     trial_node = compute_trial_reading_node(
         directory["copy_text"], story.get("outline")) if body else None
     metrics_in = story.get("submission_metrics") or {}
@@ -783,6 +799,7 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
             f"{'✓' if c['passed'] else '✗'} {c['label']}：{c['detail']}"
             for c in checklist],
         "warnings": warnings,
+        "platform_precheck": platform,
     }
 
 

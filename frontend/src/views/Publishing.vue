@@ -69,6 +69,18 @@
             <el-button @click="exportReport">导出扫描报告</el-button>
           </div>
           <template v-if="precheck">
+            <el-alert v-if="precheck.signing_readiness" :closable="false" style="margin-bottom:12px"
+              :type="precheck.signing_readiness.level === 'green' ? 'success' : precheck.signing_readiness.level === 'yellow' ? 'warning' : 'error'"
+              :title="`签约就绪度：${precheck.signing_readiness.label}（${precheck.signing_readiness.score}分）`"
+              :description="precheck.signing_readiness.advice + '。' + precheck.signing_readiness.disclaimer" />
+            <template v-if="(precheck.signing_readiness?.fixes || []).length">
+              <div class="nf-card-title">平台预检修改清单（按优先级）</div>
+              <el-table :data="precheck.signing_readiness.fixes" size="small" max-height="320" style="margin-bottom:12px">
+                <el-table-column label="优先级" width="80" prop="priority" />
+                <el-table-column label="问题（证据）" min-width="300" prop="detail" show-overflow-tooltip />
+                <el-table-column label="怎么改" min-width="300" prop="action" show-overflow-tooltip />
+              </el-table>
+            </template>
             <el-alert :type="precheck.all_passed ? 'success' : 'error'" :closable="false"
               :title="precheck.all_passed ? '预检通过' : '预检未通过，不合格项见下表'" style="margin-bottom:12px" />
             <el-table :data="precheck.items || []" size="small" max-height="420">
@@ -109,7 +121,7 @@
               </el-table>
             </template>
           </template>
-          <EmptyHint v-else text="选项目后点全书扫描：重复标题、章号、分卷、字数、错别字、首句、段落、情节重复一次查清" />
+          <EmptyHint v-else text="选项目后点全书扫描：签约就绪度、AI味/模板化、开篇钩子、重复标题、情节重复一次查清；红灯别浪费签约机会" />
         </div>
       </el-tab-pane>
 
