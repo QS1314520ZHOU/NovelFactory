@@ -77,6 +77,9 @@
             <el-tag v-if="isEliminated(row) && row.status !== 'eliminated'" size="small" type="danger" style="margin-left: 4px">
               已淘汰
             </el-tag>
+            <el-tag v-if="row.elimination_recovery && row.status === 'ready'" size="small" type="success" style="margin-left: 4px">
+              复核恢复
+            </el-tag>
             <div v-if="qualityScoreOf(row) != null" class="text-muted">
               质量分 {{ qualityScoreOf(row) }} / 投稿线 {{ passScoreOf(row) }}
               <el-tag size="small" :type="qualityScoreOf(row)! >= passScoreOf(row) ? 'success' : 'danger'">
@@ -257,6 +260,14 @@
             :title="`生成失败${detail.error || detail.last_error ? '：' + (detail.error || detail.last_error) : ''}，可点击重新生成`"
           />
           <el-alert
+            v-if="detail.elimination_recovery && detail.status === 'ready'"
+            type="success"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+            :title="`已复核恢复可投稿：${detail.elimination_recovery.note || '投稿线调整后按已落库审查数据复核达标'}（未重新生成）`"
+          />
+          <el-alert
             v-if="qualityInfo.eliminated"
             type="error"
             :closable="false"
@@ -310,8 +321,10 @@
             </el-descriptions-item>
             <el-descriptions-item label="淘汰状态">
               <el-tag v-if="qualityInfo.eliminated" size="small" type="danger">已淘汰</el-tag>
+              <el-tag v-else-if="detail.elimination_recovery" size="small" type="success">复核恢复可投稿</el-tag>
               <el-tag v-else size="small" type="success">未淘汰</el-tag>
               <span v-if="qualityInfo.reason" class="text-muted" style="margin-left: 8px">{{ qualityInfo.reason }}</span>
+              <span v-else-if="detail.elimination_recovery?.note" class="text-muted" style="margin-left: 8px">{{ detail.elimination_recovery.note }}</span>
             </el-descriptions-item>
             <el-descriptions-item v-if="metricsInfo" label="数据复盘" :span="descColumn">
               阅读量 {{ metricsInfo.reads != null ? fmtNum(metricsInfo.reads) : '—' }} ·

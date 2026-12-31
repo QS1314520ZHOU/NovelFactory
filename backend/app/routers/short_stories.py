@@ -100,6 +100,13 @@ async def _get_story(db: Database, story_id: str) -> dict:
     return story
 
 
+async def _get_story_recovered(db: Database, story_id: str) -> dict:
+    """取稿并惰性复核存量淘汰稿：投稿线调整后达标的自动恢复 ready
+    （不调用模型、不重跑生成），不达标保持 eliminated。"""
+    return await ss.recover_eliminated_story(
+        db, await _get_story(db, story_id))
+
+
 async def _active_task(db: Database, story_id: str) -> dict | None:
     return await db.col("agent_tasks").find_one({
         "task_type": "write_short_story", "payload.story_id": story_id,
@@ -131,11 +138,26 @@ async def list_short_stories(page: int = 1, page_size: int = 12,
                     {"premise": pat}, {"genre": pat}]
     total = await db.col("short_stories").count_documents(q)
     skip, limit = page_args(page, page_size)
-    items = [ss.serialize_story(s) async for s in
-             db.col("short_stories").find(q, {"content": 0, "reviews": 0,
-                                              "generation_segments": 0,
-                                              "shingle_hashes": 0})
-             .sort("updated_at", -1).skip(skip).limit(limit)]
+    rows = [s async for s in
+            db.col("short_stories").find(q, {"content": 0, "reviews": 0,
+                                             "generation_segments": 0,
+                                             "shingle_hashes": 0})
+            .sort("updated_at", -1).skip(skip).limit(limit)]
+    # 本页存量淘汰稿惰性复核（需正文核档位，单独取全文）；恢复的
+    # 从 eliminated 筛选总数中扣除，刷新后分页自然修正
+    for i, row in enumerate(rows):
+        if row.get("status") == "eliminated":
+            full = await db.col("short_stories").find_one({"_id": row["_id"]})
+            if full:
+                out = await ss.recover_eliminated_story(db, full)
+                if out.get("status") != "eliminated":
+                    rows[i] = {k: v for k, v in out.items()
+                               if k not in ("content", "reviews",
+                                            "generation_segments",
+                                            "shingle_hashes")}
+                    if status == "eliminated":
+                        total = max(0, total - 1)
+    items = [ss.serialize_story(s) for s in rows]
     data = paged(items, total, page, page_size)
     data["genres"] = ss.SUGGESTED_GENRES
     data["statuses"] = list(ss.STATUSES)
@@ -221,7 +243,7 @@ async def create_short_story(payload: ShortStoryCreate,
 
 @router.get("/{story_id}")
 async def get_short_story(story_id: str, db: Database = Depends(get_db)):
-    story = await _get_story(db, story_id)
+    story = await _get_story_recovered(db, story_id)
     versions = []
     async for v in db.col("short_story_versions").find(
             {"story_id": story_id},
@@ -412,7 +434,7 @@ async def generate_short_story(story_id: str,
 async def update_submission_status(story_id: str,
                                    payload: SubmissionStatusIn,
                                    db: Database = Depends(get_db)):
-    story = await _get_story(db, story_id)
+    story = await _get_story_recovered(db, story_id)
     status = payload.submission_status or story.get("submission_status") \
         or "not_submitted"
     if status not in ss.SUBMISSION_STATUSES:
@@ -478,5 +500,5 @@ async def update_submission_status(story_id: str,
 @router.get("/{story_id}/submission-package")
 async def get_submission_package(story_id: str,
                                  db: Database = Depends(get_db)):
-    story = await _get_story(db, story_id)
+    story = await _get_story_recovered(db, story_id)
     return ok(ss.build_submission_package(story))

@@ -50,6 +50,15 @@ async def lifespan(app: FastAPI):
     db = Database(config.MONGODB_URI, config.DB_NAME)
     await db.init_indexes()
     await ensure_preset_sources(db)
+    # 存量淘汰稿按当前投稿线复核恢复（如90→88后89.9分稿拉新版直接
+    # 恢复可投稿，不重跑生成）；失败不阻启动，详情/列表读取时还会惰性复核
+    try:
+        from .short_story import recover_eliminated_stories
+        recovered = await recover_eliminated_stories(db)
+        if recovered:
+            logger.info("短故事存量淘汰稿复核恢复 %s 篇", recovered)
+    except Exception:  # noqa: BLE001
+        logger.exception("短故事存量淘汰稿复核恢复失败，待读取时惰性复核")
     app.state.db = db
     worker = Worker(db)
     app.state.worker = worker

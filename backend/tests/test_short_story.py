@@ -688,3 +688,220 @@ async def test_near_line_polish_still_below_eliminated(api):
     assert detail["status"] == "eliminated", detail["status"]
     assert detail["elimination"]["pass_score"] == 88
     assert len(detail["reviews"]) >= 5  # 润色一轮后才淘汰
+
+
+# ---------- 存量淘汰稿复核恢复（投稿线90→88） ----------
+def _eliminated_doc(sid, *, score=89.9, review_total=89.9, dims=None,
+                    reasons=None, pass_score=90.0, content=None):
+    """构造旧投稿线下被淘汰的存量稿（分数/维度/原因均已落库）。"""
+    text = content if content is not None else _text()
+    dimensions = {k: 90.0 for k in
+                  ("hook", "unlock", "conflict", "reversal", "ending",
+                   "continuity", "water", "typo", "compliance", "tier")}
+    dimensions.update(dims or {})
+    if reasons is None:
+        reasons = [
+            {"code": "score_below_line", "dimension": "score",
+             "label": f"投稿质量分 {score} 低于投稿线 {pass_score}",
+             "severity": "major", "evidence": f"score={score}"},
+            {"code": "review_total_below_line", "dimension": "score",
+             "label": f"严格审核总分 {review_total} 低于投稿线 {pass_score}",
+             "severity": "major", "evidence": f"review_total={review_total}"}]
+    metrics = {"score": score, "submission_score": score,
+               "review_total": review_total, "pass_score": pass_score,
+               "submission_line": pass_score, "dimension_floor": 80.0,
+               "dimensions": dimensions, "elimination_reasons": reasons,
+               "passed": False, "passed_submission_line": False}
+    return {
+        "_id": sid, "title": "诡案档案存量稿", "subtitle": "",
+        "synopsis": "简介", "premise": "梗概", "genre": "悬疑推理",
+        "target_tier": "ultra_short", "target_words": 8000,
+        "actual_words": count_cjk_words(text), "status": "eliminated",
+        "stage": "eliminated", "submission_status": "not_submitted",
+        "submission_note": "", "submission_history": [],
+        "submission_metrics": None, "tags": ["悬疑"],
+        "outline": _outline(), "setting_card": None,
+        "title_candidates": [], "content": text,
+        "current_version_id": None, "current_version_number": 1,
+        "version_count": 1,
+        "reviews": [{"round": 4, "passed": False, "metrics": metrics}],
+        "submission_quality": metrics, "submission_package": None,
+        "auto_selected": {"version_number": 1, "total": review_total,
+                          "metrics": metrics, "critical_count": 0,
+                          "continuity_major_count": 0,
+                          "risk_flags": [f"质量分 {score} 未达标自动放行"],
+                          "reason": "返工上限多指标自动选优"},
+        "risk_flags": [f"质量分 {score} 未达标自动放行"],
+        "elimination": {"reasons": reasons, "score": score,
+                        "review_total": review_total,
+                        "pass_score": pass_score, "dimension_floor": 80.0,
+                        "dimensions": dimensions, "version_number": 1,
+                        "at": now(), "note": "返工耗尽仍未达投稿线，淘汰"},
+        "typo_corrections": [], "typo_unresolved": [],
+        "active_task_id": None, "error": None, "ready_at": now(),
+        "submitted_at": None, "submitted_version_number": None,
+        "generation_segments": {}, "generation_key": None,
+        "progress": {"stage": "eliminated", "percent": 100},
+        "created_at": now(), "updated_at": now(),
+    }
+
+
+def test_reevaluate_eliminated_pure_gate():
+    # 89.9 存量稿按88线复核通过（旧90线分数类原因剔除重判）
+    verdict = ss.reevaluate_eliminated_story(_eliminated_doc("story_a"))
+    assert verdict is not None
+    assert verdict["metrics"]["passed"] is True
+    assert verdict["metrics"]["pass_score"] == 88
+    assert verdict["metrics"]["elimination_reasons"] == []
+    assert verdict["recovery"]["previous_pass_score"] == 90
+    assert "复核达标" in verdict["recovery"]["note"]
+    assert verdict["risk_flags"] == []  # 旧线未达标标记清除
+    # 硬伤即使分数>=88 仍不恢复：关键维度<80 / critical / 连续性 /
+    # 合规 / 原创 / 未知原因 code（fail-closed）
+    hard_cases = [
+        _eliminated_doc("s1", score=92, review_total=92,
+                        dims={"reversal": 79.0}),
+        _eliminated_doc("s2", score=92, review_total=92, reasons=[
+            {"code": "critical_issue", "dimension": "continuity",
+             "label": "存在 critical 问题", "severity": "major",
+             "evidence": "x"}]),
+        _eliminated_doc("s3", score=92, review_total=92, reasons=[
+            {"code": "continuity_major", "dimension": "continuity",
+             "label": "连续性 major", "severity": "major", "evidence": "x"}]),
+        _eliminated_doc("s4", score=92, review_total=92, reasons=[
+            {"code": "compliance_redline", "dimension": "compliance",
+             "label": "合规红线", "severity": "major", "evidence": "x"}]),
+        _eliminated_doc("s5", score=92, review_total=92, reasons=[
+            {"code": "originality_failed", "dimension": "water",
+             "label": "原创性未通过", "severity": "major", "evidence": ""}]),
+        _eliminated_doc("s6", score=92, review_total=92, reasons=[
+            {"code": "some_unknown_code", "dimension": "score",
+             "label": "未知淘汰原因", "severity": "major", "evidence": ""}]),
+    ]
+    for doc in hard_cases:
+        assert ss.reevaluate_eliminated_story(doc) is None, doc["_id"]
+    # 分数<88 不恢复（投稿质量分或严格审核总分任一未达线）
+    assert ss.reevaluate_eliminated_story(
+        _eliminated_doc("s7", score=87.9, review_total=92)) is None
+    assert ss.reevaluate_eliminated_story(
+        _eliminated_doc("s8", score=92, review_total=87.9)) is None
+    # 数据缺失不编造不恢复：无关键维度 / 无分数 / 无正文 / 版本对不上
+    no_dims = _eliminated_doc("s9")
+    no_dims["submission_quality"]["dimensions"] = {}
+    no_dims["elimination"]["dimensions"] = {}
+    assert ss.reevaluate_eliminated_story(no_dims) is None
+    no_score = _eliminated_doc("s10")
+    no_score["submission_quality"] = None
+    no_score["elimination"] = None
+    assert ss.reevaluate_eliminated_story(no_score) is None
+    assert ss.reevaluate_eliminated_story(
+        _eliminated_doc("s11", content="")) is None
+    stale = _eliminated_doc("s12")
+    stale["current_version_number"] = 2
+    assert ss.reevaluate_eliminated_story(stale) is None
+    # 字数不落档（正文过短）不恢复
+    assert ss.reevaluate_eliminated_story(
+        _eliminated_doc("s13", content="短。\n\n" * 50)) is None
+    # 非 eliminated 不处理
+    ready = _eliminated_doc("s14")
+    ready["status"] = "ready"
+    assert ss.reevaluate_eliminated_story(ready) is None
+
+
+async def test_eliminated_899_recovers_ready_and_submittable(api):
+    db = api["db"]
+    await db.col("short_stories").insert_one(_eliminated_doc("story_899"))
+    # 详情读取惰性复核：89.9 按88线恢复 ready，不重跑生成
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_899"))
+    assert detail["status"] == "ready", detail["status"]
+    assert detail["stage"] == "submission_package"
+    assert detail["elimination"] is None
+    recovery = detail["elimination_recovery"]
+    assert recovery["previous_pass_score"] == 90
+    assert recovery["pass_score"] == 88 and recovery["score"] == 89.9
+    assert "复核" in recovery["note"]
+    assert recovery["previous_elimination"]["pass_score"] == 90
+    quality = detail["submission_quality"]
+    assert quality["passed"] is True and quality["pass_score"] == 88
+    assert quality["elimination_reasons"] == []
+    assert len(detail["reviews"]) == 1  # 审查历史保留
+    assert detail["risk_flags"] == []
+    # 投稿包可用且带复核恢复说明
+    pkg = data(await api["client"].get(
+        api["api"] + "/short-stories/story_899/submission-package"))
+    assert pkg["status"] == "ready" and pkg["pass_score"] == 88
+    assert any("复核恢复" in w for w in pkg["warnings"])
+    checks_map = {c["key"]: c["passed"] for c in pkg["checklist"]}
+    assert checks_map["ready"] is True
+    assert checks_map["quality_score"] is True
+    # 可标已投稿（此前 eliminated 被拒）
+    sub = data(await api["client"].post(
+        api["api"] + "/short-stories/story_899/submission-status",
+        json={"submission_status": "submitted", "note": "复核恢复后投稿"}))
+    assert sub["submission_status"] == "submitted"
+    # 重复复核幂等：状态与留痕时间不变
+    again = data(await api["client"].get(
+        api["api"] + "/short-stories/story_899"))
+    assert again["status"] == "ready"
+    assert again["elimination_recovery"]["recovered_at"] == \
+        recovery["recovered_at"]
+    doc = await db.col("short_stories").find_one({"_id": "story_899"})
+    out = await ss.recover_eliminated_story(db, doc)
+    assert out["status"] == "ready"
+    assert await ss.recover_eliminated_stories(db) == 0
+
+
+async def test_eliminated_recovery_via_submission_status_and_scan(api):
+    db = api["db"]
+    # 未读详情、直接标已投稿：接口先复核恢复再放行
+    await db.col("short_stories").insert_one(_eliminated_doc("story_direct"))
+    sub = data(await api["client"].post(
+        api["api"] + "/short-stories/story_direct/submission-status",
+        json={"submission_status": "submitted"}))
+    assert sub["status"] == "ready"
+    assert sub["submission_status"] == "submitted"
+    # 启动扫描：只恢复达标的，硬伤/低分保持淘汰；重复扫描幂等
+    await db.col("short_stories").insert_many([
+        _eliminated_doc("story_scan_ok"),
+        _eliminated_doc("story_scan_hard", score=95, review_total=95,
+                        dims={"hook": 70.0}),
+        _eliminated_doc("story_scan_low", score=86, review_total=86),
+    ])
+    assert await ss.recover_eliminated_stories(db) == 1
+    assert await ss.recover_eliminated_stories(db) == 0
+    for sid, expected in (("story_scan_ok", "ready"),
+                          ("story_scan_hard", "eliminated"),
+                          ("story_scan_low", "eliminated")):
+        doc = await db.col("short_stories").find_one({"_id": sid})
+        assert doc["status"] == expected, sid
+    # 列表读取同样惰性恢复并显示恢复标记
+    await db.col("short_stories").insert_one(_eliminated_doc("story_list"))
+    listed = data(await api["client"].get(api["api"] + "/short-stories"))
+    row = next(i for i in listed["items"] if i["id"] == "story_list")
+    assert row["status"] == "ready"
+    assert row["elimination_recovery"]["pass_score"] == 88
+
+
+async def test_eliminated_hard_or_low_stays_eliminated(api):
+    db = api["db"]
+    await db.col("short_stories").insert_many([
+        _eliminated_doc("story_hard_dim", score=92, review_total=92,
+                        dims={"ending": 75.0}),
+        _eliminated_doc("story_hard_critical", score=92, review_total=92,
+                        reasons=[{"code": "critical_issue",
+                                  "dimension": "continuity",
+                                  "label": "存在 critical 问题",
+                                  "severity": "major", "evidence": "x"}]),
+        _eliminated_doc("story_low", score=87.5, review_total=87.5),
+    ])
+    for sid in ("story_hard_dim", "story_hard_critical", "story_low"):
+        detail = data(await api["client"].get(
+            api["api"] + f"/short-stories/{sid}"))
+        assert detail["status"] == "eliminated", sid
+        assert detail["elimination"] is not None
+        assert not detail.get("elimination_recovery")
+        bad = await api["client"].post(
+            api["api"] + f"/short-stories/{sid}/submission-status",
+            json={"submission_status": "submitted"})
+        assert bad.status_code == 400, sid
