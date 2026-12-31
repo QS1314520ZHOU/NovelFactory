@@ -83,8 +83,11 @@
                 <el-option label="最多2轮（未绿自动第二轮）" :value="2" />
                 <el-option label="最多3轮" :value="3" />
               </el-select>
-              <el-input-number v-model="detemplateCostCap" :min="0" :step="10"
-                placeholder="费用上限（0=不限）" style="width: 190px" />
+              <label class="detemplate-cost-cap">
+                <span>费用上限（元，0=不限）</span>
+                <el-input-number v-model="detemplateCostCap" :min="0" :step="10"
+                  aria-label="费用上限（元，0表示不限）" style="width: 170px" />
+              </label>
               <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
               <el-button type="primary" :loading="detemplateStarting"
                 :disabled="detemplateRunning" @click="startDetemplate">开始全书润色</el-button>
@@ -93,6 +96,7 @@
               <el-button v-if="detemplateTask?.paused" type="success"
                 @click="resumeDetemplate">续跑</el-button>
             </div>
+            <div class="text-muted">费用上限填 0 表示本次润色不设金额上限（仍受全局/项目费用上限约束）；填正数则花费达到该金额后停止。</div>
             <div v-if="detemplateEstimate" class="text-muted">
               预估：{{ detemplateEstimate.chapter_count }}章
               （含已发布{{ detemplateEstimate.published_count }}章，润后需去番茄后台替换）、
@@ -906,6 +910,7 @@ onMounted(() => {
   margin-bottom: 8px;
 }
 .detemplate-box { border: 1px solid var(--nf-border, #e4e7ed); border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; }
+.detemplate-cost-cap { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .precheck-evidence {
   margin: 0;
   padding-left: 18px;

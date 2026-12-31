@@ -72,8 +72,16 @@
             <div class="nf-card-title">
               <span>章节计划</span>
               <div style="display: flex; gap: 8px; align-items: center">
-                <el-input-number v-model="genForm.start_chapter" :min="1" placeholder="起始章（可空）" style="width: 170px" />
-                <el-input-number v-model="genForm.count" :min="1" :max="20" style="width: 120px" />
+                <label style="display: inline-flex; align-items: center; gap: 6px; white-space: nowrap">
+                  <span>起始章（可空）</span>
+                  <el-input-number v-model="genForm.start_chapter" :min="1"
+                    aria-label="起始章（可空）" style="width: 140px" />
+                </label>
+                <label style="display: inline-flex; align-items: center; gap: 6px; white-space: nowrap">
+                  <span>生成章数</span>
+                  <el-input-number v-model="genForm.count" :min="1" :max="20"
+                    aria-label="生成章数" style="width: 120px" />
+                </label>
                 <el-button size="small" type="success" :loading="generating" @click="generatePlans">生成计划</el-button>
               </div>
             </div>
