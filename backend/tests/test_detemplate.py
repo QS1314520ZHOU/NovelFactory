@@ -166,7 +166,7 @@ async def test_detemplate_chapter_timeout_skips_and_progress_visible(api, monkey
     assert seen["detail"]["total_in_round"] == 3
     latest = await detemplate.latest_detemplate(db, pid)
     detail = latest["checkpoint"]["progress_detail"]
-    assert detail["percent"] == 90.0
+    assert detail["percent"] == 99.0  # 含失败章自动重试轮
     assert detail["last_chapter_seconds"] >= 0.2
     assert all("超时" in (r.get("error") or "")
                for r in latest["checkpoint"]["results"])
@@ -289,3 +289,32 @@ def test_frontend_resume_button_not_dead_static():
     assert "按当前设置续跑" in vue
     assert "/detemplate/resume" in vue
     assert ':disabled="detemplateRunning && !detemplateTask?.paused"' in vue
+
+
+async def test_failed_chapter_auto_retry_switches_model(api, monkeypatch):
+    """失败章不跳过不管：自动重试一轮、换模型、加严提示词。"""
+    db = api["db"]
+    pid = await _seed(api)
+    calls = []
+
+    async def flaky(db_, **kw):
+        calls.append((kw["chapter"]["chapter_number"], kw.get("model_id"),
+                      kw.get("attempt")))
+        if kw["chapter"]["chapter_number"] == 2 and kw.get("attempt", 1) == 1 \
+                and len([c for c in calls if c[0] == 2]) <= 2:
+            raise ValueError("模拟模型失败")
+        text = ("账房里算盘声停了。她把欠条拍在桌上：“三天，少一文都不行。”"
+                "老周缩着脖子应声。窗外雨声渐密，她盯着门槛边的湿脚印，"
+                "昨晚明明没下雨。这事没完，她把账本锁进柜子，转身去查后院。") * 32
+        return {"title": kw["chapter"].get("title") or "", "content": text,
+                "model_attribution": None}
+    monkeypatch.setattr(detemplate, "detemplate_agent", flaky)
+    task = await detemplate.start_detemplate(db, pid, "all", 1, 0)
+    result = await detemplate.run_detemplate(db, task)
+    assert result["failed_count"] == 0, result
+    assert result["recovered_count"] == 1, result
+    retry_calls = [c for c in calls if c[2] == 2]
+    assert retry_calls and retry_calls[0][0] == 2
+    first_model = [c[1] for c in calls if c[0] == 2][0]
+    assert retry_calls[0][1] != first_model  # 换了模型
+    assert result["score_delta_breakdown"]

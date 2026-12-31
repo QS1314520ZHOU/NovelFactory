@@ -857,15 +857,24 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
                            neighbor_variants: list[str], round_no: int,
                            task_id: str | None,
                            call_limit_override: int | None = None,
-                           model_id: str | None = None) -> dict:
-    """存量去模板化润色：保留剧情事实/人物/伏笔，只换表达与结构骨架。"""
+                           model_id: str | None = None,
+                           attempt: int = 1) -> dict:
+    """存量去模板化结构重写：保留主线事实，换冲突推进与解决方式。
+
+    2026-12-31 实证：只换措辞/句式的表面润色，83章2轮就绪度只涨2分。
+    必须真正重排事件推进：换场景顺序、冲突推进方式、视角距离、
+    爽点落点、解决方式，至少改三项；只换同义词视为不合格。
+    """
     settings = await db.get_settings()
     word_max = int(settings.get("word_count_max", 6000) or 6000)
     orig_words = count_cjk_words(chapter.get("content") or "")
     word_min = max(800, int(orig_words * 0.75))
     system = ("【任务:detemplate_polish】你是中文网络小说主笔，做存量章节去模板化润色。"
-              "铁律：剧情事实、人物关系、已发生事件、伏笔、时间线、结局走向一律不变，"
-              "不新增关键设定、不删关键事件；只换叙事结构、句式、段落节奏与细节表达。"
+              "铁律：主线事实、人物关系、伏笔、时间线、结局走向不变，"
+              "不新增关键设定、不删关键事件；但事件的推进方式必须重写——"
+              "换冲突如何爆发、如何升级、如何解决，换场景与出场顺序，"
+              "换叙述视角距离，换爽点落点位置。只换同义词、只改句式、"
+              "保留原事件顺序逐段对应改写，一律不合格。"
               "所有内容必须原创。" + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
     forbidden = "；".join(f"「{o}」" for o in forbidden_openings[:12]) or "无"
     user = (
@@ -875,7 +884,19 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
         f"【爽点/兑现方式】{variant['payoff']}（与相邻章不同构，相邻章用的是："
         f"{'、'.join(neighbor_variants) or '无'}，本章不得与相邻章同骨架）\n"
         f"【章首切入】{opening_style}；章首句式全书不雷同，禁止与这些已有章首同句式：{forbidden}\n"
-        "【语言要求】删套话（不禁/心中一震/嘴角微微上扬/眼中闪过一丝/深吸一口气/"
+        "【结构重写要求】以下五项至少改三项，并在正文中真实落地："
+        "①冲突推进方式（查证/谈判/对抗/误会/经营/抉择之间换一种推进）；"
+        "②场景与出场顺序（换地点、换谁先出场、结果前置或倒叙）；"
+        "③视角距离（贴身内心/旁观者/对手视角之间换）；"
+        "④爽点落点（提前到中段、延后到章末、或拆成两次小兑现）；"
+        "⑤解决方式（证据定局/妥协/险胜/情感兑现/收获/代价之间换）。"
+        "中段必须有一个原稿没有的转折动作（新信息、新阻力或新选择，"
+        "不得新增关键设定）。写完自检：把新稿与原稿逐段对照，"
+        "若每段都能一一对应，就是表面润色，必须推翻重排。\n"
+        + ("【重试加严】上一稿不合格（失败或骨架未变）：这次先在心里列出"
+           "原稿事件顺序，再明确换掉推进方式与解决方式后重写，"
+           "开场场景必须与原稿不同。\n" if attempt > 1 else "")
+        + "【语言要求】删套话（不禁/心中一震/嘴角微微上扬/眼中闪过一丝/深吸一口气/"
         "就在这时/与此同时/仿佛/宛如等）；句长长短交错、段落长短不一，不要整齐划一；"
         "对白口语化带人物口头禅；加具体生活细节与可核对的数字；"
         "章末换一种收尾方式，不要总结式收尾。\n"

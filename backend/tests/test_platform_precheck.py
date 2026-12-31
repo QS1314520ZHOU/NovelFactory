@@ -138,3 +138,80 @@ def test_publishing_precheck_ui_not_misleading():
     precheck_section = vue.split('name="precheck"')[1].split('name="records"')[0]
     assert 'max-height="420"' not in precheck_section
     assert 'max-height="320"' not in precheck_section
+
+
+_SAME = ("账目不清，她决定查账。\n\n她核对账目，搜集证据。\n\n"
+         "她拿证据对质，证据确凿，对方当场认罪。")
+_VARIED_TEMPLATES = [
+    _SAME,
+    "欠账的人堵门，她开出条件谈判。\n\n讨价还价半天，对方让步。\n\n各退一步，答应赔偿。",
+    "食堂入不敷出，她去采买备货。\n\n招呼客人，盘点库存。\n\n生意红火，口碑传开。",
+    "有人暗算她，她逃出账房躲避追捕。\n\n藏身柴房，甩开追兵。\n\n有惊无险，化险为夷。",
+    "退婚的误会加深，她敞开心扉。\n\n互诉心结，陪伴照顾他。\n\n心结解开，重归于好。",
+    "供货被截胡，她当场翻脸叫板。\n\n双方对峙，她反击。\n\n对方颜面扫地，灰溜溜离开。",
+    "身世之谜浮现，她暗中调查走访。\n\n真相大白，另有隐情。\n\n风雨欲来，暗流涌动。",
+    "两难之下只能选一个，她作出选择。\n\n咬牙答应，孤注一掷。\n\n付出代价，损失惨重。",
+]
+
+
+def test_skeleton_calibration_identical_vs_varied_accounting():
+    """校准：同构样本同构率=1；同为会计题材但推进/解决不同则低位。
+
+    旧版单字关键词（账/查）会把异构样本也判 100% 同构（83/83 实证）。
+    """
+    same = [{"chapter_number": i, "content": _SAME} for i in range(1, 21)]
+    varied = [{"chapter_number": i + 1,
+               "content": _VARIED_TEMPLATES[i % len(_VARIED_TEMPLATES)]}
+              for i in range(24)]
+    assert pp.structure_fingerprint(same)["same_structure_ratio"] >= 0.9
+    r = pp.structure_fingerprint(varied)
+    assert r["same_structure_ratio"] < 0.25, r
+    assert not r["evidence"]
+
+
+def test_score_breakdown_and_delta_explainable():
+    same = [{"chapter_number": i, "content": _SAME} for i in range(1, 21)]
+    varied = [{"chapter_number": i + 1,
+               "content": _VARIED_TEMPLATES[i % len(_VARIED_TEMPLATES)]}
+              for i in range(24)]
+    before = pp.signing_readiness(same)
+    after = pp.signing_readiness(varied)
+    assert before["score_breakdown"]
+    assert abs(100 - sum(b["deduct"] for b in before["score_breakdown"])
+               - before["score"]) < 0.2
+    delta = pp.compare_readiness(before, after)
+    skeleton = next(d for d in delta if d["key"] == "skeleton")
+    assert skeleton["score_delta"] > 10  # 骨架改善贡献可单独解释
+
+
+def test_completeness_unknown_unfinished_finished():
+    ch = [{"chapter_number": i, "content": "她查账。\n\n核对账目。\n\n"
+           "证据确凿，当场认罪，尘埃落定，真相大白，从此过上安稳日子。"}
+          for i in range(1, 6)]
+    assert pp.completeness_check(ch, None)["status"] == "unknown"
+    assert "确认" in pp.completeness_check(ch, None)["evidence"]
+    assert pp.completeness_check(ch, False)["score"] < 30
+    assert pp.completeness_check(ch, True)["score"] >= 80
+    r = pp.signing_readiness(ch)  # 未确认完结须进修改清单提示
+    assert any(f["kind"] == "completeness" for f in r["fixes"])
+    assert r["completeness"]["status"] == "unknown"
+
+
+def test_synopsis_and_innovation_detection():
+    syn = "随后他去了集市。接着他买了东西。于是他回家了。就这样一天过去了。"
+    assert pp.synopsis_style_ratio(syn)["ratio"] >= 0.75
+    varied = [{"chapter_number": i + 1,
+               "content": _VARIED_TEMPLATES[i % len(_VARIED_TEMPLATES)]}
+              for i in range(24)]
+    same = [{"chapter_number": i, "content": _SAME} for i in range(1, 21)]
+    assert pp.signing_readiness(varied, is_finished=True)["innovation"]["score"] \
+        > pp.signing_readiness(same, is_finished=True)["innovation"]["score"]
+
+
+def test_semi_serial_skips_completeness_checks_water():
+    ch = [{"chapter_number": i, "content": _SAME} for i in range(1, 21)]
+    r = pp.signing_readiness(ch, signing_mode="semi_serial")
+    keys = [b["key"] for b in r["score_breakdown"]]
+    assert "water" in keys and "completeness" not in keys
+    assert not any(f["kind"] == "completeness" for f in r["fixes"])
+    assert r["water"]["risk_score"] > 0

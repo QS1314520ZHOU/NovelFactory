@@ -339,7 +339,9 @@ def precheck_conclusion(hard_passed: bool, readiness: dict | None) -> dict:
 
 
 async def publish_precheck(db: Database, project_id: str,
-                           chapter_ids: list[str] | None = None) -> dict:
+                           chapter_ids: list[str] | None = None,
+                           is_finished: bool | None = None,
+                           signing_mode: str = "unknown") -> dict:
     """发布预检清单：全书扫描，不合格项明确列出不静默放行。"""
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
@@ -445,7 +447,8 @@ async def publish_precheck(db: Database, project_id: str,
             .get("status") == "PUBLISHED"})
     readiness = platform_precheck.signing_readiness(
         all_chapters, duplicate_titles=len(groups),
-        plot_repeat_pairs=len(hard_pairs))
+        plot_repeat_pairs=len(hard_pairs), is_finished=is_finished,
+        signing_mode=signing_mode)
     # 签约项置顶：排在表格最后会被 max-height 滚动藏住，作者只看到硬伤全绿
     items.insert(0, {
         "key": "signing_readiness", "label": "签约就绪度（平台预检）",

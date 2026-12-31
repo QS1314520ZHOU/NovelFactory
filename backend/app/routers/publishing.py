@@ -60,10 +60,14 @@ class RollbackVersionIn(BaseModel):
 
 
 @router.get("/projects/{project_id}/precheck")
-async def precheck(project_id: str, db: Database = Depends(get_db)):
-    """存量全书发布预检：重复标题清单/章号/分卷/字数/错别字/情节重复。"""
+async def precheck(project_id: str, is_finished: bool | None = None,
+                   signing_mode: str = "unknown",
+                   db: Database = Depends(get_db)):
+    """存量全书发布预检。is_finished 未传=未确认完结，界面提示确认。"""
     try:
-        return ok(serialize(await publish_precheck(db, project_id)))
+        return ok(serialize(await publish_precheck(
+            db, project_id, is_finished=is_finished,
+            signing_mode=signing_mode)))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

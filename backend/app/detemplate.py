@@ -316,7 +316,7 @@ def _problem_chapter_ids(chapters: list[dict], readiness: dict) -> set:
     fp = readiness.get("structure_fingerprint") or {}
     if (fp.get("same_structure_ratio") or 0) >= 0.4:
         for row in fp.get("chapters") or []:
-            if row.get("dominant_event") == fp.get("dominant_type") \
+            if row.get("full_skeleton") == fp.get("dominant_skeleton") \
                     and row.get("chapter_number") in by_number:
                 ids.add(by_number[row["chapter_number"]])
     for g in (readiness.get("structure") or {}).get("opening_duplicates") or []:
@@ -380,18 +380,33 @@ async def run_detemplate(db: Database, task: dict, *,
         pre = await publish_precheck(db, project_id)
         cp["before"] = {"score": pre["signing_readiness"]["score"],
                         "level": pre["signing_readiness"]["level"],
-                        "label": pre["signing_readiness"]["label"]}
+                        "label": pre["signing_readiness"]["label"],
+                        "score_breakdown": pre["signing_readiness"].get(
+                            "score_breakdown") or []}
     call_budget = max(60, len(payload.get("chapter_ids") or []) * max_rounds * 2 + 20)
     cost_capped = False
-    while cp["round"] <= max_rounds:
+    cp.setdefault("retry_done", False)
+    while cp["round"] <= max_rounds or (
+            cp["round"] == max_rounds + 1 and cp.get("retry_active")):
         round_no = cp["round"]
         chapters = select_scope(await _project_chapters(db, project_id), scope)
-        if round_no > 1:
+        if cp.get("retry_active") and round_no > max_rounds:
+            failed_ids = {r["chapter_id"] for r in cp["results"]
+                          if not r.get("ok")}
+            ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
+            chapters = [c for c in chapters
+                        if c["_id"] in failed_ids - ok_ids]
+            if not chapters:
+                break
+        elif round_no > 1:
             pre = await publish_precheck(db, project_id)
             readiness = pre["signing_readiness"]
             if readiness["level"] == "green":
                 break
             problem_ids = _problem_chapter_ids(chapters, readiness)
+            ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
+            problem_ids |= {r["chapter_id"] for r in cp["results"]
+                            if not r.get("ok")} - ok_ids
             if problem_ids:
                 chapters = [c for c in chapters if c["_id"] in problem_ids]
         assignments = {a["chapter_id"]: a
@@ -524,6 +539,16 @@ async def run_detemplate(db: Database, task: dict, *,
                         {"_id": task_id}, {"payload": 1})
                     live_model_id = ((_t or {}).get("payload") or {}).get(
                         "model_id", payload.get("model_id"))
+                    attempt_no = 1
+                    if cp.get("retry_active") and round_no > max_rounds:
+                        attempt_no = 2
+                        chain = await resolve_chain(
+                            db, "detemplate_polish", project_id)
+                        alternates = [c["_id"] for c in chain
+                                      if c["_id"] != live_model_id]
+                        if alternates:
+                            live_model_id = alternates[0]
+                            result_row["retry_model_id"] = live_model_id
                     try:
                         out = await asyncio.wait_for(
                             detemplate_agent(
@@ -534,7 +559,8 @@ async def run_detemplate(db: Database, task: dict, *,
                                 neighbor_variants=neighbors, round_no=round_no,
                                 task_id=task_id,
                                 call_limit_override=call_budget,
-                                model_id=live_model_id),
+                                model_id=live_model_id,
+                                attempt=attempt_no),
                             timeout=CHAPTER_TIMEOUT_SECONDS)
                     except asyncio.TimeoutError:
                         raise ValueError(
@@ -636,10 +662,24 @@ async def run_detemplate(db: Database, task: dict, *,
         readiness = pre["signing_readiness"]
         cp["after_rounds"].append(
             {"round": round_no, "score": readiness["score"],
-             "level": readiness["level"], "label": readiness["label"]})
+             "level": readiness["level"], "label": readiness["label"],
+             "score_breakdown": readiness.get("score_breakdown") or [],
+             "score_delta_breakdown": platform_precheck.compare_readiness(
+                 cp["before"], readiness)})
         await _save_checkpoint(db, task_id, cp, locked_by=worker_id,
                                execution_token=execution_token)
         if cost_capped or readiness["level"] == "green":
+            break
+        if round_no >= max_rounds:
+            # 失败章自动重试一轮并换模型（实证失败跳过7章无人再管）
+            ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
+            failed_ids = {r["chapter_id"] for r in cp["results"]
+                          if not r.get("ok")} - ok_ids
+            if failed_ids and not cp.get("retry_done"):
+                cp["retry_done"] = True
+                cp["retry_active"] = True
+                cp["round"] = round_no + 1
+                continue
             break
         cp["round"] = round_no + 1
     final = await publish_precheck(db, project_id)
@@ -652,7 +692,14 @@ async def run_detemplate(db: Database, task: dict, *,
                   "label": readiness["label"]},
         "after_rounds": cp["after_rounds"],
         "polished_count": len({r["chapter_id"] for r in ok_rows}),
-        "failed_count": len([r for r in cp["results"] if not r.get("ok")]),
+        "failed_count": len({r["chapter_id"] for r in cp["results"]
+                              if not r.get("ok")}
+                             - {r["chapter_id"] for r in ok_rows}),
+        "recovered_count": len(
+            {r["chapter_id"] for r in cp["results"] if not r.get("ok")}
+            & {r["chapter_id"] for r in ok_rows}),
+        "score_delta_breakdown": platform_precheck.compare_readiness(
+            cp["before"], readiness),
         "needs_platform_replace": sorted({
             r["chapter_number"] for r in ok_rows
             if r.get("needs_platform_replace")}),

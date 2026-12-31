@@ -64,6 +64,17 @@
             <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px">
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
+            <el-select v-model="signingMode" style="width: 200px" aria-label="签约模式">
+              <el-option label="半连载（满30万申请）" value="semi_serial" />
+              <el-option label="完本签约（查完结闭环）" value="complete" />
+              <el-option label="连载签约" value="serial" />
+            </el-select>
+            <el-select v-if="signingMode === 'complete'" v-model="precheckFinished"
+              style="width: 190px" aria-label="本书是否已完结">
+              <el-option label="是否完结：未确认" value="" />
+              <el-option label="已完结（闭环）" value="true" />
+              <el-option label="未完结" value="false" />
+            </el-select>
             <el-button type="primary" :loading="prechecking" @click="doPrecheck">全书扫描预检</el-button>
             <el-button :loading="fixingTitles" :disabled="prechecking" @click="doFixTitles">一键改重复标题</el-button>
             <el-button @click="exportReport">导出扫描报告</el-button>
@@ -222,6 +233,20 @@
                 <strong>{{ m.value }}</strong>
                 <span class="metric-hint">{{ m.hint }}</span>
               </div>
+            </div>
+            <div v-if="(readiness?.score_breakdown || []).length" class="breakdown-strip">
+              <span class="breakdown-title">扣分明细</span>
+              <el-tag v-for="b in readiness.score_breakdown" :key="b.key" effect="plain"
+                :type="b.deduct >= 10 ? 'danger' : b.deduct >= 4 ? 'warning' : 'success'">
+                {{ b.label }} -{{ b.deduct }}/{{ b.max_deduct }}
+              </el-tag>
+            </div>
+            <div v-if="(detemplateTask?.result?.score_delta_breakdown || []).length" class="breakdown-strip">
+              <span class="breakdown-title">润色分数变化</span>
+              <el-tag v-for="b in detemplateTask.result.score_delta_breakdown" :key="b.key" effect="plain"
+                :type="b.score_delta > 0 ? 'success' : b.score_delta < 0 ? 'danger' : 'info'">
+                {{ b.label }} {{ b.score_delta > 0 ? '+' : '' }}{{ b.score_delta }}
+              </el-tag>
             </div>
             <div v-if="(readiness?.worst_chapters || []).length" class="worst-strip">
               <span>AI味最重</span>
@@ -585,6 +610,8 @@ const markFailForm = reactive({ failure_reason: '' })
 const precheckProjectId = ref('')
 const precheck = ref<any>(null)
 const prechecking = ref(false)
+const precheckFinished = ref('')
+const signingMode = ref('semi_serial')
 const fixingTitles = ref(false)
 const renameRows = computed(() => (precheck.value?.duplicate_title_groups || [])
   .flatMap((g: any) => g.rename_suggestions || []))
@@ -646,6 +673,7 @@ const hardCheckItems = computed(() => sortedPrecheckItems.value
 const FIX_TITLES: Record<string, string> = {
   ai_flavor: 'AI味 / 模板化', opening: '开篇钩子', structure: '章首章末雷同',
   same_structure: '全书结构同构', duplicate_title: '重复标题', plot_repeat: '情节重复',
+  completeness: '完结完整度', innovation: '创新度', synopsis_style: '梗概式叙事', water: '注水/空洞',
 }
 function fixTitle(f: any) { return FIX_TITLES[f?.kind] || '待修改项' }
 const renamingId = ref('')
@@ -774,7 +802,8 @@ async function doPrecheck() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
   if (prechecking.value) return
   prechecking.value = true
-  try { precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck`) }
+  try { const q = `?signing_mode=${signingMode.value}` + (precheckFinished.value ? `&is_finished=${precheckFinished.value}` : '')
+    precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck${q}`) }
   catch (e) { /* 拦截器已提示 */ }
   finally { prechecking.value = false }
 }
@@ -1078,6 +1107,8 @@ onMounted(() => {
 .task-meta { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:8px; color:#7b8497; font-size:13px; }
 .result-alert { margin-top:12px; }
 
+.breakdown-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.breakdown-title{font-weight:600}
 /* 就绪度大卡 */
 .readiness-hero { display:flex; gap:20px; align-items:center; padding:20px; margin:14px 0 12px; border:1px solid var(--nf-border); border-left:4px solid #94a3b8; border-radius:12px; background:#fff; }
 .readiness-hero.is-green { border-left-color:#22c55e; background:#f7fdf9; }

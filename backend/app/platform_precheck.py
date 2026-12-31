@@ -167,46 +167,137 @@ def structure_similarity(chapters: list[dict]) -> dict:
                             for g in end_dup[:3]])}
 
 
-EVENT_TYPES = {
-    "查账揭穿": ["账", "查", "揭穿", "证据", "对质"],
-    "打脸反击": ["打脸", "反击", "后悔", "跪", "道歉"],
-    "谈判博弈": ["谈判", "条件", "交易", "筹码", "让步"],
-    "险胜脱困": ["逃", "追杀", "脱困", "险", "救"],
-    "情感兑现": ["心动", "告白", "拥抱", "眼泪", "原谅"],
-    "悬念揭露": ["真相", "原来", "秘密", "身份", "揭开"],
-    "代价抉择": ["选择", "代价", "放弃", "牺牲", "抉择"],
-    "日常经营": ["食堂", "采买", "供货", "经营", "生意"],
+# 多维骨架判定（2026-12-31 实证校准）：旧版单字关键词（账/查/救）
+# 命中即定主导事件，会计题材全书必然「查账揭穿」83/83，润色改措辞
+# 不改题材词，分数纹丝不动。新版只认多字短语、按冲突/推进/解决
+# 三维 + 三段事件序列判定；题材相同但推进与解决不同，不算同构。
+CONFLICT_TYPES = {
+    "账目纠纷": ["账目不清", "对不上账", "亏空", "贪墨", "虚报", "克扣", "欠账", "赖账"],
+    "权力压制": ["以势压人", "逼她就范", "逼他就范", "下令封", "仗势", "威胁开除", "逐出"],
+    "人身威胁": ["追杀", "灭口", "绑架", "下毒", "暗算", "性命", "杀机"],
+    "情感冲突": ["退婚", "误会她", "误会他", "冷战", "决裂", "吃醋", "心结"],
+    "资源争夺": ["抢夺", "竞价", "争夺名额", "断供", "截胡", "垄断"],
+    "身份秘密": ["真实身份", "身世之谜", "隐藏身份", "冒名", "替身"],
+    "经营困境": ["入不敷出", "周转不灵", "货源断", "客源流失", "亏损", "倒闭"],
+    "代价抉择": ["两难", "只能选一个", "不得不放弃", "以命换", "代价是"],
 }
+PROGRESSION_TYPES = {
+    "调查取证": ["查账", "核对账目", "搜集证据", "走访", "暗中调查", "对质", "盘问", "验看"],
+    "谈判交易": ["谈判", "讨价还价", "开出条件", "筹码", "让步", "签下契约", "达成交易"],
+    "对抗冲突": ["当场翻脸", "动手", "交手", "围攻", "反击", "叫板", "对峙"],
+    "逃亡脱困": ["逃出", "躲避追捕", "脱困", "突围", "藏身", "甩开追兵"],
+    "日常经营": ["采买", "供货", "招呼客人", "盘点库存", "安排人手", "修缮", "备货"],
+    "情感推进": ["敞开心扉", "互诉", "陪伴", "照顾她", "照顾他", "心意相通", "和好"],
+    "揭秘反转": ["真相大白", "原来如此", "揭开秘密", "身份揭晓", "反转", "另有隐情"],
+    "抉择行动": ["作出选择", "决定放弃", "咬牙答应", "孤注一掷", "铤而走险"],
+}
+RESOLUTION_TYPES = {
+    "证据定局": ["证据确凿", "无可抵赖", "当场认罪", "水落石出", "铁证如山"],
+    "妥协让步": ["各退一步", "达成和解", "赔礼道歉", "答应赔偿", "握手言和"],
+    "险胜脱困": ["有惊无险", "化险为夷", "死里逃生", "险险避过"],
+    "情感兑现": ["相拥而泣", "破涕为笑", "重归于好", "心结解开"],
+    "收获落地": ["满载而归", "赚了一笔", "口碑传开", "生意红火", "拿到名额"],
+    "代价兑现": ["付出代价", "自食其果", "损失惨重", "伤痕累累"],
+    "悬念留白": ["未完待续", "另有打算", "拭目以待", "风雨欲来", "暗流涌动"],
+    "打脸反击": ["颜面扫地", "灰溜溜", "自取其辱", "搬起石头", "哑口无言"],
+}
+# 兼容旧引用
+EVENT_TYPES = PROGRESSION_TYPES
+
+
+def _classify(text: str, table: dict) -> str:
+    scores = {k: sum(text.count(w) for w in ws) for k, ws in table.items()}
+    best = max(scores, key=scores.get) if scores else "未分类"
+    return best if scores.get(best, 0) >= 1 else "未分类"
+
+
+def _segments(text: str) -> list[str]:
+    paras = _paragraphs(text)
+    if len(paras) >= 3:
+        n = len(paras)
+        return ["\n".join(paras[:n // 3]), "\n".join(paras[n // 3:2 * n // 3]),
+                "\n".join(paras[2 * n // 3:])]
+    third = max(1, len(text) // 3)
+    return [text[:third], text[third:2 * third], text[2 * third:]]
+
+
+def chapter_skeleton(content: str) -> dict:
+    """单章骨架：冲突类型 + 三段推进序列 + 解决方式。"""
+    text = content or ""
+    segs = _segments(text)
+    progression = [_classify(seg, PROGRESSION_TYPES) for seg in segs]
+    sequence: list[str] = []
+    for step in progression:  # 压缩连续重复，只留事件推进顺序
+        if step != "未分类" and (not sequence or sequence[-1] != step):
+            sequence.append(step)
+    conflict = _classify(text, CONFLICT_TYPES)
+    resolution = _classify(segs[-1] if segs else text, RESOLUTION_TYPES)
+    if resolution == "未分类":
+        resolution = _classify(text, RESOLUTION_TYPES)
+    skeleton = "→".join(sequence) if sequence else "未分类"
+    return {"conflict_type": conflict, "progression": progression,
+            "progression_sequence": sequence, "resolution_type": resolution,
+            "skeleton": skeleton,
+            "full_skeleton": f"{conflict}|{skeleton}|{resolution}"}
 
 
 def structure_fingerprint(chapters: list[dict]) -> dict:
-    """章结构指纹：每章主导事件类型，同构占比过高=每章一个骨架。"""
+    """多维同构判定：完整骨架重复 + 相邻同构 + 三维集中度。
+
+    校准口径：题材词相同（都在查账）但推进序列/解决方式不同，
+    同构率保持低位；事件序列与解决方式都雷同才判同构。
+    """
     rows = []
     for c in chapters:
         text = c.get("content") or ""
         if not text.strip():
             continue
-        scores = {k: sum(text.count(w) for w in ws)
-                  for k, ws in EVENT_TYPES.items()}
-        dominant = max(scores, key=scores.get) if max(scores.values()) else "未分类"
+        sk = chapter_skeleton(text)
         rows.append({"chapter_number": c.get("chapter_number"),
-                     "dominant_event": dominant})
-    counts = Counter(r["dominant_event"] for r in rows
-                     if r["dominant_event"] != "未分类")
+                     "dominant_event": sk["skeleton"], **sk})
     total = max(1, len(rows))
-    top_type, top_count = (counts.most_common(1) or [("无", 0)])[0]
-    same_ratio = round(top_count / total, 3)
-    # 连续同构最长串
+    classified = [r for r in rows if r["skeleton"] != "未分类"]
+    skeleton_counts = Counter(r["full_skeleton"] for r in classified)
+    top_skeleton, top_count = (skeleton_counts.most_common(1)
+                               or [("未分类", 0)])[0]
+    exact_ratio = top_count / total
+    adjacent_same = (sum(1 for a, b in zip(rows, rows[1:])
+                         if a["full_skeleton"] == b["full_skeleton"]
+                         and a["skeleton"] != "未分类")
+                     / max(1, len(rows) - 1)) if len(rows) > 1 else 0.0
+    dim_tops: dict[str, dict] = {}
+    concentration = []
+    for key, label in (("conflict_type", "冲突"), ("skeleton", "推进序列"),
+                       ("resolution_type", "解决方式")):
+        counts = Counter(r[key] for r in rows if r[key] != "未分类")
+        top, cnt = (counts.most_common(1) or [("未分类", 0)])[0]
+        ratio = cnt / total
+        dim_tops[label] = {"type": top, "count": cnt,
+                           "ratio": round(ratio, 3)}
+        concentration.append(max(0.0, ratio - 0.4) / 0.6)
+    dim_concentration = sum(concentration) / len(concentration)
+    same_ratio = round(0.55 * exact_ratio + 0.25 * adjacent_same
+                       + 0.20 * dim_concentration, 3)
     longest = run = 1
     for a, b in zip(rows, rows[1:]):
-        run = run + 1 if a["dominant_event"] == b["dominant_event"] else 1
+        run = run + 1 if a["full_skeleton"] == b["full_skeleton"] else 1
         longest = max(longest, run)
-    return {"chapters": rows, "dominant_type": top_type,
+    evidence = []
+    if same_ratio >= 0.4 and len(rows) >= 5:
+        evidence.append(
+            f"完整骨架「{top_skeleton}」占 {top_count}/{len(rows)} 章"
+            f"（{exact_ratio:.0%}），相邻同构 {adjacent_same:.0%}，"
+            + "，".join(f"{k}集中于「{v['type']}」{v['ratio']:.0%}"
+                        for k, v in dim_tops.items())
+            + f"，最长连续 {longest} 章同构")
+    return {"chapters": rows, "dominant_type": top_skeleton,
+            "dominant_skeleton": top_skeleton,
             "same_structure_ratio": same_ratio,
+            "exact_skeleton_ratio": round(exact_ratio, 3),
+            "adjacent_same_ratio": round(adjacent_same, 3),
+            "dimension_tops": dim_tops,
             "longest_same_run": longest if rows else 0,
-            "evidence": ([f"{top_count}/{len(rows)}章同为「{top_type}」骨架"
-                          f"（占比{same_ratio:.0%}），最长连续{longest}章同构"]
-                         if same_ratio >= 0.4 and len(rows) >= 5 else [])}
+            "evidence": evidence}
 
 
 def opening_check(chapters: list[dict]) -> dict:
@@ -277,8 +368,131 @@ def opening_check(chapters: list[dict]) -> dict:
     return {"score": score, "level": level, "items": items, "fixes": fixes}
 
 
+
+SYNOPSIS_MARKERS = ["随后他", "随后她", "接着他", "接着她", "于是他", "于是她",
+                    "他决定", "她决定", "就这样", "几天后", "数日后", "转眼间",
+                    "经过一番", "最终他", "最终她", "从此以后", "与此同时他",
+                    "与此同时她", "然后他", "然后她", "之后他", "之后她"]
+CLOSURE_WORDS = ["尘埃落定", "大结局", "全书完", "圆满收场", "落下帷幕",
+                 "再也没有", "从此过上", "终于安定", "一切都结束了",
+                 "新的生活", "归于平静"]
+ANTAGONIST_FATE = ["认罪伏法", "被逐出", "身败名裂", "自食其果", "锒铛入狱",
+                   "当场认罪", "灰溜溜离开", "得到应有的惩罚", "下场凄惨"]
+FORESHADOW_RESOLVED = ["真相大白", "水落石出", "谜团解开", "前因后果",
+                       "原来如此", "终于明白"]
+FORESHADOW_OPEN = ["谜团未解", "不知所踪", "下落不明", "悬而未决",
+                   "未完待续", "更大的阴谋", "幕后黑手仍"]
+
+
+def synopsis_style_ratio(text: str) -> dict:
+    """梗概式叙事占比：只说发生了什么、不展示场景的概括句占比。
+
+    结构失常官方定义含「梗概式写文，复述剧情提纲」（知乎转述
+    2026-05 低质治理公告，时效见 docs/12）。
+    """
+    sents = _sentences(text or "")
+    if not sents:
+        return {"ratio": 0, "hits": 0, "sentences": 0}
+    hits = sum(1 for sent in sents
+               if any(m in sent for m in SYNOPSIS_MARKERS))
+    return {"ratio": round(hits / len(sents), 3), "hits": hits,
+            "sentences": len(sents)}
+
+
+def completeness_check(chapters: list[dict],
+                       is_finished: bool | None = None) -> dict:
+    """完结完整度：完本签约第一道完结审核看故事是否完整闭环。
+
+    is_finished 未确认时只提示确认、不重扣；确认未完结则明确
+    不适合完本签约；确认已完结则查主线收束/反派结局/伏笔回收信号。
+    """
+    usable = sorted([c for c in chapters if (c.get("content") or "").strip()],
+                    key=lambda c: c.get("chapter_number") or 0)
+    tail = "\n".join(c["content"] for c in usable[-3:])
+    closure = sum(tail.count(w) for w in CLOSURE_WORDS)
+    fate = sum(tail.count(w) for w in ANTAGONIST_FATE)
+    resolved = sum(tail.count(w) for w in FORESHADOW_RESOLVED)
+    open_ends = sum(tail.count(w) for w in FORESHADOW_OPEN)
+    signals = {"closure": closure, "antagonist_fate": fate,
+               "foreshadow_resolved": resolved, "open_ends": open_ends}
+    if is_finished is None:
+        return {"status": "unknown", "score": 60, "signals": signals,
+                "evidence": "是否已完结未确认：完本签约第一道是完结审核，"
+                            "请先确认本书是否已写完闭环再申请"}
+    if not is_finished:
+        return {"status": "unfinished", "score": 20, "signals": signals,
+                "evidence": "本书未完结：完本签约须整本写完闭环，"
+                            "未完结申请会在完结审核被退回"}
+    score = 40 + min(25, closure * 8) + min(20, fate * 7) \
+        + min(15, resolved * 5) - min(20, open_ends * 7)
+    score = round(max(0.0, min(100.0, score)), 1)
+    missing = []
+    if not closure:
+        missing.append("结尾无收束信号（尘埃落定/圆满/新生活等）")
+    if not fate:
+        missing.append("末三章无反派结局交代")
+    if open_ends and not resolved:
+        missing.append("伏笔未回收信号多于回收信号")
+    return {"status": "finished", "score": score, "signals": signals,
+            "evidence": ("；".join(missing) if missing else
+                         "末三章有收束/反派结局/伏笔回收信号")}
+
+
+def innovation_proxy(chapters: list[dict], fingerprint: dict) -> dict:
+    """创新度代理指标（非平台判定）：骨架多样性+类型覆盖+开篇差异。
+
+    质量评估看题材切入/开篇事件/人物设定创新性（知乎转述，
+    docs/12）；本指标只测文本内部多样性，不测与市面作品的雷同。
+    """
+    rows = fingerprint.get("chapters") or []
+    diversity = 1 - (fingerprint.get("same_structure_ratio") or 0)
+    conflicts = {r["conflict_type"] for r in rows
+                 if r["conflict_type"] != "未分类"}
+    resolutions = {r["resolution_type"] for r in rows
+                   if r["resolution_type"] != "未分类"}
+    coverage = (len(conflicts) + len(resolutions)) / 16
+    score = round(min(100.0, diversity * 65 + coverage * 35), 1)
+    return {"score": score, "conflict_types": sorted(conflicts),
+            "resolution_types": sorted(resolutions),
+            "evidence": f"骨架多样性 {diversity:.0%}，冲突类型 "
+                        f"{len(conflicts)} 种、解决方式 {len(resolutions)} 种"
+                        "（内部多样性代理，不测与市面作品雷同）"}
+
+
+
+FILLER_WORDS = ["众所周知", "不得不说", "总而言之", "由此可见", "毫无疑问",
+                "值得一提的是", "综上所述", "说起来", "话说回来", "其实吧"]
+
+
+def water_check(chapters: list[dict], full_text: str) -> dict:
+    """注水/空洞代理：重复句占比 + 填充词密度 + 章长过短占比。
+
+    半连载无完结审核，质量评估看结构失常/空洞注水/创新度；
+    本指标为确定性代理，不等于平台判定。
+    """
+    sents = _sentences(full_text or "")
+    counts = Counter(sents)
+    repeated = sum(c for c in counts.values() if c >= 3)
+    repeat_ratio = round(repeated / max(1, len(sents)), 3)
+    words = max(1, _cjk_len(full_text or ""))
+    filler_density = round(
+        sum((full_text or "").count(w) for w in FILLER_WORDS) * 1000 / words, 2)
+    short = [c for c in chapters if _cjk_len(c.get("content") or "") < 1500]
+    short_ratio = round(len(short) / max(1, len(chapters)), 3)
+    risk = round(min(100.0, repeat_ratio * 120
+                     + min(30, filler_density * 10)
+                     + short_ratio * 30), 1)
+    return {"risk_score": risk, "repeat_sentence_ratio": repeat_ratio,
+            "filler_density_per_1000": filler_density,
+            "short_chapter_ratio": short_ratio,
+            "evidence": f"重复句占比 {repeat_ratio:.0%}、填充词 "
+                        f"{filler_density}/千字、短章占比 {short_ratio:.0%}"}
+
+
 def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
-                      plot_repeat_pairs: int = 0) -> dict:
+                      plot_repeat_pairs: int = 0,
+                      is_finished: bool | None = None,
+                      signing_mode: str = "unknown") -> dict:
     """签约就绪度：红黄绿 + 逐项证据 + 按优先级修改清单。
 
     chapters: [{chapter_number, content, title}]，只用有正文的章。
@@ -300,17 +514,59 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
     opening = opening_check(usable)
     structure = structure_similarity(usable)
     fingerprint = structure_fingerprint(usable)
-    score = 100.0
-    score -= flavor["risk_score"] * 0.45
-    score -= (100 - opening["score"]) * 0.35
-    score -= structure["duplicate_ratio"] * 40
-    if fingerprint["same_structure_ratio"] >= 0.4:
-        score -= (fingerprint["same_structure_ratio"] - 0.4) * 40
-    score -= min(20, duplicate_titles * 10)
-    score -= min(20, plot_repeat_pairs * 10)
+    completeness = completeness_check(usable, is_finished)
+    water = water_check(usable, full_text)
+    semi_serial = signing_mode == "semi_serial"
+    innovation = innovation_proxy(usable, fingerprint)
+    synopsis = synopsis_style_ratio(full_text)
+    # 逐项扣分可解释：每项上限合计100，分数变化能对到具体项。
+    # 权重校准：结构骨架25（平台拒因最相关）、AI味30、开篇25、
+    # 章首章末雷同15、硬伤（重复标题/情节）5（硬伤另有预检拦截）。
+    skeleton_ratio = fingerprint["same_structure_ratio"]
+    breakdown = [
+        {"key": "ai_flavor", "label": "AI味/模板化", "max_deduct": 20,
+         "deduct": round(flavor["risk_score"] * 0.20, 1),
+         "evidence": f"AI味风险 {flavor['risk_score']} 分"},
+        {"key": "opening", "label": "开篇专项", "max_deduct": 20,
+         "deduct": round((100 - opening["score"]) * 0.20, 1),
+         "evidence": f"开篇专项 {opening['score']} 分"},
+        {"key": "skeleton", "label": "结构骨架同构", "max_deduct": 20,
+         "deduct": round(max(0.0, skeleton_ratio - 0.25) / 0.75 * 20, 1),
+         "evidence": (f"同构率 {skeleton_ratio:.0%}（完整骨架重复 "
+                      f"{fingerprint['exact_skeleton_ratio']:.0%}、相邻同构 "
+                      f"{fingerprint['adjacent_same_ratio']:.0%}）")},
+        {"key": "opening_ending_dup", "label": "章首章末雷同",
+         "max_deduct": 10,
+         "deduct": round(structure["duplicate_ratio"] * 10, 1),
+         "evidence": f"章首章末雷同率 {structure['duplicate_ratio']:.0%}"},
+        ({"key": "water", "label": "注水/空洞（半连载质量评估）",
+          "max_deduct": 15,
+          "deduct": round(water["risk_score"] * 0.15, 1),
+          "evidence": water["evidence"]} if semi_serial else
+         {"key": "completeness", "label": "完结完整度", "max_deduct": 15,
+          "deduct": round((100 - completeness["score"]) * 0.15, 1),
+          "evidence": completeness["evidence"]}),
+        {"key": "innovation", "label": "创新度（内部多样性代理）",
+         "max_deduct": 10,
+         "deduct": round((100 - innovation["score"]) * 0.10, 1),
+         "evidence": innovation["evidence"]},
+        {"key": "synopsis_style", "label": "梗概式叙事", "max_deduct": 5,
+         "deduct": round(max(0.0, synopsis["ratio"] - 0.15) / 0.85 * 5, 1),
+         "evidence": f"梗概式概括句占比 {synopsis['ratio']:.0%}"
+                     f"（{synopsis['hits']}/{synopsis['sentences']}句）"},
+        {"key": "hard_defects", "label": "重复标题/情节重复",
+         "max_deduct": 5,
+         "deduct": round(min(5, duplicate_titles * 2.5
+                             + plot_repeat_pairs * 2.5), 1),
+         "evidence": f"重复标题 {duplicate_titles} 组、情节重复 "
+                     f"{plot_repeat_pairs} 对"},
+    ]
     if len(usable) < 3:
-        score -= 15
-    score = round(max(0.0, min(100.0, score)), 1)
+        breakdown.append({"key": "too_few", "label": "章节太少",
+                          "max_deduct": 15, "deduct": 15,
+                          "evidence": f"只有 {len(usable)} 章可检查"})
+    score = round(max(0.0, min(100.0,
+                               100 - sum(b["deduct"] for b in breakdown))), 1)
     if flavor["level"] == "red":
         fixes.append({"priority": 1, "kind": "ai_flavor",
                       "detail": "全书AI味/模板化风险高：" +
@@ -336,6 +592,28 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
                       "detail": fingerprint["evidence"][0],
                       "action": "爽点与章结构轮换：谈判/误会/险胜/情感/悬念"
                                 "交替，不要每章同一骨架；预检是下限不是公式"})
+    if semi_serial and water["risk_score"] >= 40:
+        fixes.append({"priority": 2, "kind": "water",
+                      "detail": "注水/空洞风险：" + water["evidence"],
+                      "action": "删重复句与填充段，每章推进主线或兑现爽点，"
+                                "短章合并或补冲突"})
+    if not semi_serial and (completeness["status"] != "finished"
+                            or completeness["score"] < 60):
+        fixes.append({"priority": 1, "kind": "completeness",
+                      "detail": completeness["evidence"],
+                      "action": "完本签约先过完结审核：确认已完结，主线收束、"
+                                "反派结局、伏笔回收在末三章交代清楚"})
+    if innovation["score"] < 45:
+        fixes.append({"priority": 2, "kind": "innovation",
+                      "detail": innovation["evidence"],
+                      "action": "创新度代理偏低：换题材切入/开篇事件/人物设定，"
+                                "冲突与解决方式别全书一种"})
+    if synopsis["ratio"] >= 0.3:
+        fixes.append({"priority": 2, "kind": "synopsis_style",
+                      "detail": f"梗概式叙事占比 {synopsis['ratio']:.0%}，"
+                                "只说发生了什么不展示场景",
+                      "action": "概括句改场景：对白、动作、具体细节展示，"
+                                "删随后他/接着他式流水账推进"})
     if duplicate_titles:
         fixes.append({"priority": 1, "kind": "duplicate_title",
                       "detail": f"有 {duplicate_titles} 组重复标题",
@@ -362,8 +640,29 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
             "ai_flavor": flavor, "worst_chapters": worst,
             "opening": opening, "structure": structure,
             "structure_fingerprint": fingerprint,
-            "fixes": fixes, "disclaimer": _DISCLAIMER}
+            "completeness": completeness, "water": water,
+            "signing_mode": signing_mode, "innovation": innovation,
+            "synopsis_style": synopsis,
+            "fixes": fixes, "score_breakdown": breakdown,
+            "disclaimer": _DISCLAIMER}
 
+
+
+def compare_readiness(before: dict, after: dict) -> list[dict]:
+    """分数变化逐项解释：哪项扣分变多/变少，各贡献多少分。"""
+    b = {x["key"]: x for x in (before or {}).get("score_breakdown") or []}
+    a = {x["key"]: x for x in (after or {}).get("score_breakdown") or []}
+    rows = []
+    for key in dict.fromkeys([*b, *a]):
+        bd = (b.get(key) or {}).get("deduct", 0)
+        ad = (a.get(key) or {}).get("deduct", 0)
+        rows.append({"key": key,
+                     "label": (a.get(key) or b.get(key) or {}).get("label", key),
+                     "before_deduct": bd, "after_deduct": ad,
+                     "score_delta": round(bd - ad, 1),
+                     "evidence": (a.get(key) or {}).get("evidence", "")})
+    rows.sort(key=lambda x: -abs(x["score_delta"]))
+    return rows
 
 _DISCLAIMER = ("本预检为确定性文本信号检测（套话密度/句式重复/开篇钩子等），"
                "平台审核标准不公开、不给具体拒绝原因；预检结果只提示风险，"
