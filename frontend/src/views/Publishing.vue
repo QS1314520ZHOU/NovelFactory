@@ -91,9 +91,10 @@
                 </el-table-column>
                 <el-table-column label="原标题" min-width="200" prop="old_title" show-overflow-tooltip />
                 <el-table-column label="建议标题" min-width="220" prop="suggested_title" show-overflow-tooltip />
-                <el-table-column label="操作" width="110">
+                <el-table-column label="操作" width="170">
                   <template #default="{ row }">
-                    <el-button size="small" type="primary" text @click="doRename(row)">按建议改名</el-button>
+                    <span v-if="row.published" class="muted">已发布，去番茄后台改</span>
+                    <el-button v-else size="small" type="primary" text @click="doRename(row)">按建议改名</el-button>
                   </template>
                 </el-table-column>
               </el-table>

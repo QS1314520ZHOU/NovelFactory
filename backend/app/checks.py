@@ -1036,28 +1036,153 @@ def short_story_checks(text: str, outline: list[dict] | None = None,
 
 
 # ---------------- 章节标题唯一性与情节重复（发布预检） ----------------
-_CN_NUM = "二三四五六七八九十"
+# 改名口径（Qin 定版）：重复标题保留最早章，后续章标题=原标题+冒号+
+# 本章差异化后缀，后缀写本章实际进展（如《断剑维修局的杀猪盘：并将其逮捕》），
+# 禁止（二）/（续2）/序号这类敷衍后缀。
+_PROGRESS_VERBS = (
+    "逮捕", "抓获", "揭露", "识破", "反击", "反杀", "夺回", "夺下", "攻破",
+    "拿下", "查清", "查明", "曝光", "对峙", "决裂", "翻盘", "逆转", "逃脱",
+    "突围", "清算", "讨回", "逼退", "击溃", "破局", "收网", "落网", "伏诛",
+    "认罪", "招供", "翻供", "潜入", "夜探", "追查", "追踪", "拦截", "营救",
+    "救下", "保住", "守住", "赢下", "签下", "谈成", "拒绝", "离开", "归来",
+    "现身", "出手", "摊牌", "对质", "审问", "搜查", "封锁", "接管", "交接",
+    "推演", "算出", "发现", "找到", "拿到", "交出", "送出", "带走", "留下",
+)
+_GENERIC_SEG = ("本章", "这一章", "故事", "剧情", "继续", "然后", "之后",
+                "开始", "进行", "发展", "推进", "讲述", "描写", "主要")
 
 
 def normalize_chapter_title(title: str) -> str:
     """标题归一：去「第N章」前缀、标点与空白，番茄判重口径保守对齐。"""
     t = re.sub(r"^\s*第\s*[\d一二三四五六七八九十百千]+\s*章\s*[:：、.\-]?\s*",
                "", str(title or ""))
-    return re.sub(r"[\s，。！？、；：「」『』《》〈〉\"'“”‘’·—\-_（）()【】\[\]]+",
+    return re.sub(r"[\s，。！？、；：「」『』《》〈〉\"\'“”‘’·—\-_（）()【】\[\]]+",
                   "", t).lower()
 
 
+def _clean_suffix(seg: str, base_norm: str) -> str:
+    """清洗候选后缀：去引号/语气词/主语套话，截到标题可用长度。"""
+    seg = re.sub(r"[《》「」『』“”‘’\"']", "", str(seg or "")).strip()
+    seg = re.sub(r"^(?:本章|这一章|章节)(?:讲述|描写|主要讲)?[:：]?", "", seg)
+    seg = re.sub(r"^(?:他|她|他们|她们|主角|众人)(?=[\u4e00-\u9fff])", "", seg)
+    seg = seg.strip(" 。，；：、·—-")
+    if not (4 <= len(seg) <= 18):
+        return ""
+    norm = normalize_chapter_title(seg)
+    if not norm or norm in base_norm or base_norm in norm:
+        return ""
+    if any(seg.startswith(g) and len(seg) - len(g) < 4
+           for g in _GENERIC_SEG):
+        return ""
+    return seg
+
+
+def _suffix_candidates(chapter: dict, base: str) -> list[str]:
+    """确定性提取本章差异化后缀：关键事件>摘要>目标>场景>正文首尾句。
+
+    无模型可用时的兜底也走这里——取本章实际进展短语，不加序号。
+    """
+    base_norm = normalize_chapter_title(base)
+    texts: list[str] = []
+
+    def push(v):
+        if isinstance(v, str) and v.strip():
+            texts.append(v)
+        elif isinstance(v, dict):
+            for k in ("event", "summary", "description", "title", "goal",
+                      "name", "location"):
+                if v.get(k):
+                    texts.append(str(v[k]))
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                push(item)
+
+    for field in ("key_events", "events", "summary", "goal",
+                  "outline_summary", "ending_hook", "scenes"):
+        push(chapter.get(field))
+    content = str(chapter.get("content") or "")
+    if content:
+        paras = [p.strip() for p in re.split(r"\n+", content) if p.strip()]
+        if paras:
+            texts += [paras[-1], paras[0]]  # 结尾进展优先于开篇
+    scored: list[tuple[int, int, int, str]] = []
+    seen: set[str] = set()
+    for order, text in enumerate(texts):
+        parts = [part for seg in re.split(r"[。！？；\n]", text)
+                 for part in re.split(r"[，、：:]", seg)]
+        for pos, part in enumerate(parts):
+                cand = _clean_suffix(part, base_norm)
+                if not cand or cand in seen:
+                    continue
+                seen.add(cand)
+                score = 0
+                if any(v in cand for v in _PROGRESS_VERBS):
+                    score += 3
+                # 同分时靠后的分句多为本章结果/进展，优先于起因
+                scored.append((-score, order, -pos, cand))
+    scored.sort()
+    return [c for _s, _o, _p, c in scored]
+
+
+def suggest_unique_title(chapter: dict, taken_titles: list[str]) -> str:
+    """重复标题改名：原标题+冒号+本章差异化后缀，全书唯一。
+
+    后缀写本章实际进展（关键事件/摘要/正文提取）；与已有标题冲突时
+    迭代下一个后缀或组合两个进展短语，禁止（二）/序号敷衍后缀。
+    """
+    base = re.sub(r"^\s*第\s*[\d一二三四五六七八九十百千]+\s*章\s*[:：、.\-]?\s*",
+                  "", str(chapter.get("title") or "")).strip() or "未命名章节"
+    taken = {normalize_chapter_title(t) for t in taken_titles}
+    suffixes = _suffix_candidates(chapter, base)
+    candidates = [f"{base}：{s}" for s in suffixes]
+    # 单后缀全冲突时组合两个不同进展短语再迭代
+    for i, s1 in enumerate(suffixes[:6]):
+        for s2 in suffixes[i + 1:8]:
+            if s2 not in s1 and s1 not in s2:
+                candidates.append(f"{base}：{s1}，{s2}")
+    for cand in candidates:
+        if len(cand) <= 40 and normalize_chapter_title(cand) not in taken:
+            return cand
+    # 无任何内容可提取（空章）：用进展描述池按章号错开，仍不加序号后缀
+    pool = ("局势再变", "暗流涌动", "真相逼近", "风波再起", "棋局翻转",
+            "危机临门", "转机出现", "旧账重提")
+    start = int(chapter.get("chapter_number") or 0) % len(pool)
+    for i in range(len(pool)):
+        cand = f"{base}：{pool[(start + i) % len(pool)]}"
+        if len(cand) <= 40 and normalize_chapter_title(cand) not in taken:
+            return cand
+    return f"{base}：局势再变"[:40]
+
+
 def duplicate_title_groups(chapters: list[dict]) -> list[dict]:
-    """全书重复标题分组：保留最早章，后续章给改名建议。"""
+    """全书重复标题分组：保留最早章，后续章给冒号差异化后缀改名建议。
+
+    建议标题彼此互斥：已生成的建议计入占用，避免两章改出同名。
+    已发布章只给建议（published=True），由作者去平台后台改。
+    """
     by: dict[str, list[dict]] = {}
     for c in sorted(chapters, key=lambda x: x.get("chapter_number") or 0):
         key = normalize_chapter_title(c.get("title") or "")
         if key:
             by.setdefault(key, []).append(c)
+    taken = [c.get("title") or "" for c in chapters]
     groups = []
     for key, rows in by.items():
         if len(rows) < 2:
             continue
+        suggestions = []
+        for c in rows[1:]:
+            sug = suggest_unique_title(
+                c, [t for t in taken
+                    if normalize_chapter_title(t) != key] +
+                [s["suggested_title"] for s in suggestions])
+            suggestions.append({
+                "chapter_id": c.get("_id"),
+                "chapter_number": c.get("chapter_number"),
+                "old_title": c.get("title") or "",
+                "suggested_title": sug,
+                "published": c.get("status") == "PUBLISHED"})
+            taken.append(sug)
         groups.append({
             "normalized_title": key,
             "title": rows[0].get("title") or "",
@@ -1066,44 +1191,9 @@ def duplicate_title_groups(chapters: list[dict]) -> list[dict]:
                           "chapter_number": c.get("chapter_number"),
                           "title": c.get("title") or "",
                           "status": c.get("status") or ""} for c in rows],
-            "rename_suggestions": [
-                {"chapter_id": c.get("_id"),
-                 "chapter_number": c.get("chapter_number"),
-                 "old_title": c.get("title") or "",
-                 "suggested_title": suggest_unique_title(
-                     c, [r.get("title") or "" for r in chapters
-                         if r is not c])}
-                for c in rows[1:]],
+            "rename_suggestions": suggestions,
         })
     return groups
-
-
-def suggest_unique_title(chapter: dict, taken_titles: list[str]) -> str:
-    """按本章内容重拟区分标题：优先摘要/目标关键词，兜底加序数后缀。"""
-    base = re.sub(r"^\s*第\s*[\d一二三四五六七八九十百千]+\s*章\s*[:：、.\-]?\s*",
-                  "", str(chapter.get("title") or "")).strip() or "未命名章节"
-    taken = {normalize_chapter_title(t) for t in taken_titles}
-    hint = ""
-    for field in ("summary", "goal", "outline_summary"):
-        text = str(chapter.get(field) or "")
-        # 取摘要里第一个有区分度的短语（逗号前 4-10 字）
-        for seg in re.split(r"[，。；：、\n]", text):
-            seg = seg.strip()
-            if 4 <= len(seg) <= 12 and normalize_chapter_title(seg) not in \
-                    normalize_chapter_title(base):
-                hint = seg
-                break
-        if hint:
-            break
-    candidates = []
-    if hint:
-        candidates += [f"{base}：{hint}", f"{hint}之后", f"{base}·{hint}"]
-    candidates += [f"{base}（{c}）" for c in _CN_NUM]
-    candidates += [f"{base}（续{i}）" for i in range(2, 20)]
-    for cand in candidates:
-        if normalize_chapter_title(cand) not in taken and len(cand) <= 40:
-            return cand
-    return f"{base}（第{chapter.get('chapter_number')}章）"[:40]
 
 
 def plot_repeat_pairs(chapters: list[dict], *, threshold: float = 0.18,

@@ -154,3 +154,74 @@ async def test_precheck_autofix_and_report(api):
     resp = await client.get(
         base + f"/publishing/projects/{pid}/precheck/report.md")
     assert resp.status_code == 200 and "扫描报告" in resp.text
+
+
+def test_rename_suffix_is_colon_progress_not_ordinal():
+    # Qin 定版：原标题+冒号+本章差异化后缀，禁止（二）/序号敷衍后缀
+    ch = {"title": "断剑维修局的杀猪盘", "chapter_number": 56,
+          "summary": "追查幕后账房，并将其逮捕，维修局当场被封。"}
+    assert checks.suggest_unique_title(
+        ch, ["断剑维修局的杀猪盘"]) == "断剑维修局的杀猪盘：并将其逮捕"
+    ch66 = {"title": "反向并购：万宝阁的毒丸计划", "chapter_number": 66,
+            "key_events": ["利用系统推演揭露其陷阱"],
+            "summary": "识破毒丸条款"}
+    assert checks.suggest_unique_title(
+        ch66, [ch66["title"]]) == \
+        "反向并购：万宝阁的毒丸计划：利用系统推演揭露其陷阱"
+    # 无摘要时从正文结尾提取实际进展，不加序号
+    ch57 = {"title": "断剑维修局的杀猪盘", "chapter_number": 57,
+            "content": "夜探仓库。仓库深处藏着第二本账册，守夜人被当场拿下。"}
+    sug = checks.suggest_unique_title(ch57, ["断剑维修局的杀猪盘"])
+    assert sug.startswith("断剑维修局的杀猪盘：") and "拿下" in sug
+    for bad in ("（二）", "（续", "（第57章）"):
+        assert bad not in sug
+
+
+def test_rename_suggestions_unique_and_published_flagged():
+    rows = [
+        {"_id": "a", "chapter_number": 14, "title": "杀猪盘",
+         "status": "PUBLISHED", "summary": "识破骗局"},
+        {"_id": "b", "chapter_number": 56, "title": "杀猪盘",
+         "status": "ARCHIVED", "summary": "并将其逮捕",
+         "content": "账房被带走，维修局封门。"},
+        {"_id": "c", "chapter_number": 74, "title": "杀猪盘",
+         "status": "ARCHIVED", "summary": "并将其逮捕",
+         "content": "幕后金主现身，毒丸条款被曝光。"},
+        {"_id": "d", "chapter_number": 76, "title": "杀猪盘",
+         "status": "PUBLISHED", "summary": "清算旧账，讨回欠款"},
+    ]
+    groups = checks.duplicate_title_groups(rows)
+    sugs = groups[0]["rename_suggestions"]
+    titles = [s["suggested_title"] for s in sugs]
+    # 建议彼此唯一、全书唯一、均为冒号差异化后缀、无序号后缀
+    assert len({checks.normalize_chapter_title(t) for t in titles}) == 3
+    assert all(t.startswith("杀猪盘：") for t in titles)
+    assert not any("（" in t for t in titles)
+    # 已发布章只给建议并标记，前端提示去后台改
+    assert sugs[-1]["published"] is True
+    assert sugs[0]["published"] is False
+
+
+async def test_precheck_report_suggestion_format(api):
+    db = api["db"]
+    pid = "proj_rename_fmt"
+    await db.col("projects").insert_one(
+        {"_id": pid, "name": "测试书", "genre": "玄幻",
+         "description": "x" * 30})
+    for c in _chapters():
+        await db.col("chapters").insert_one(
+            {**c, "project_id": pid, "version_count": 1,
+             "word_count": 2000})
+    # 计划补关键事件：章节摘要为空时后缀仍写实际进展
+    await db.col("chapters").update_one(
+        {"_id": "c56"}, {"$set": {"summary": "", "content": ""}})
+    await db.col("chapter_plans").insert_one(
+        {"_id": "plan56", "project_id": pid, "chapter_number": 56,
+         "goal": "收网", "key_events": ["并将其逮捕"]})
+    report = await publish_precheck(db, pid)
+    sugs = report["duplicate_title_groups"][0]["rename_suggestions"]
+    by_num = {s["chapter_number"]: s["suggested_title"] for s in sugs}
+    assert by_num[56] == "断剑维修局的杀猪盘：并将其逮捕"
+    assert all("：" in t and "（" not in t for t in by_num.values())
+    md = precheck_report_markdown(report, "测试书")
+    assert "断剑维修局的杀猪盘：并将其逮捕" in md

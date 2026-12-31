@@ -163,8 +163,20 @@ async def _recheck_chapter(db: Database, c: dict) -> list[str]:
 
 
 async def _all_chapters(db: Database, project_id: str) -> list[dict]:
-    return [c async for c in db.col("chapters").find(
+    chapters = [c async for c in db.col("chapters").find(
         {"project_id": project_id}).sort("chapter_number", 1)]
+    # 重复标题改名后缀要写本章实际进展：章节摘要/事件为空时
+    # 从章节计划补目标/关键事件/场景，不编造。
+    plans = {p.get("chapter_number"): p async for p in
+             db.col("chapter_plans").find({"project_id": project_id})}
+    for c in chapters:
+        plan = plans.get(c.get("chapter_number")) or {}
+        for field in ("goal", "key_events", "scenes", "ending_hook"):
+            if not c.get(field) and plan.get(field):
+                c[field] = plan[field]
+        if not c.get("summary") and plan.get("summary"):
+            c["summary"] = plan["summary"]
+    return chapters
 
 
 async def rename_chapter_title(db: Database, chapter_id: str,
