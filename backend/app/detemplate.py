@@ -51,7 +51,7 @@ OPENING_STYLES = [
     "结果前置再倒叙", "人物小动作特写开场", "反常细节开场",
     "期限倒计时开场", "旁人议论切入",
 ]
-SCOPES = ("all", "first3", "first10", "unpublished")
+SCOPES = ("all", "first3", "opening3", "first10", "unpublished")
 MAX_ROUNDS_LIMIT = 3
 # 单章硬超时：模型链重试/续写再长也不能无限卡住整批，超时跳过该章
 CHAPTER_TIMEOUT_SECONDS = 600
@@ -97,7 +97,7 @@ def grade_polish_effect(ai_risk_before, ai_risk_after,
 def select_scope(chapters: list[dict], scope: str) -> list[dict]:
     usable = [c for c in chapters if (c.get("content") or "").strip()]
     usable.sort(key=lambda c: c.get("chapter_number") or 0)
-    if scope == "first3":
+    if scope in ("first3", "opening3"):
         return usable[:3]
     if scope == "first10":
         return usable[:10]
@@ -106,13 +106,25 @@ def select_scope(chapters: list[dict], scope: str) -> list[dict]:
     return usable  # all：全书全改（含已发布）
 
 
+OPENING_FIX_ACTIONS = {
+    "opening_hook": "第1章前500字先出事：把麻烦/损失/反常提前到第一段，"
+                    "先冲突后背景",
+    "protagonist_goal": "第1章给主角具体目标和期限（还多少钱、几天内、"
+                        "拿不到会怎样）",
+    "info_dump": "删开篇境界/势力/历史设定倾倒，只留与本章冲突直接"
+                 "相关的信息",
+}
+
+
 def diagnose_chapters(chapters: list[dict],
-                      readiness: dict | None = None) -> dict:
+                      readiness: dict | None = None,
+                      opening_focus: bool = False) -> dict:
     """诊断→分类：逐章不合格分类（带原文证据），合格章不改。
 
     分类来源：语义诊断（梗概式/套话/对白缺席/抽象抒情）、AI味风险、
     章首雷同、结构骨架同构。无分类=合格，润色跳过并在报告中计数，
-    不为改而改。
+    不为改而改。opening_focus=True 时叠加开篇专项（钩子/目标/信息
+    倾倒/冲突密度/章末钩子），前三章专项打磨用。
     """
     semantic = {d["chapter_number"]: d["findings"] for d in
                 platform_precheck.semantic_diagnosis(chapters)}
@@ -148,6 +160,34 @@ def diagnose_chapters(chapters: list[dict],
         out[c["_id"]] = {"chapter_id": c["_id"], "chapter_number": num,
                          "qualified": not cats, "categories": cats,
                          "ai_risk": risk}
+    if opening_focus and chapters:
+        ordered = sorted(chapters,
+                         key=lambda c: c.get("chapter_number") or 0)[:3]
+        opening = platform_precheck.opening_check(ordered)
+        by_number = {c.get("chapter_number"): c for c in ordered}
+        for item in opening.get("items") or []:
+            if item.get("ok"):
+                continue
+            key = item.get("key") or ""
+            if key in OPENING_FIX_ACTIONS:
+                target = ordered[0]
+                action = OPENING_FIX_ACTIONS[key]
+            elif key.startswith("conflict_ch"):
+                target = by_number.get(int(key.removeprefix("conflict_ch")))
+                action = "本章加一个有人反对主角、且有代价的事件，冲突前置"
+            elif key.startswith("end_hook_ch"):
+                target = by_number.get(int(key.removeprefix("end_hook_ch")))
+                action = "章末留悬念/新麻烦，不要总结式收尾"
+            else:
+                continue
+            if not target:
+                continue
+            entry = out[target["_id"]]
+            entry["categories"].append({
+                "category": f"开篇专项·{item.get('label')}",
+                "evidence": item.get("evidence") or "",
+                "interpretation": action})
+            entry["qualified"] = False
     return out
 
 
@@ -321,7 +361,7 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
     chapters = _filter_chapter_ids(
         select_scope(await _project_chapters(db, project_id), scope),
         chapter_ids)
-    diagnosis = diagnose_chapters(chapters)
+    diagnosis = diagnose_chapters(chapters, opening_focus=scope == "opening3")
     unqualified = [c for c in chapters
                    if not diagnosis[c["_id"]]["qualified"]]
     total_chars = sum(len(c.get("content") or "") for c in unqualified)
@@ -583,6 +623,8 @@ async def run_detemplate(db: Database, task: dict, *,
                         "score": pre["signing_readiness"]["score"],
                         "level": pre["signing_readiness"]["level"],
                         "label": pre["signing_readiness"]["label"],
+                        "opening_score": (pre["signing_readiness"].get(
+                            "opening") or {}).get("score"),
                         "score_breakdown": pre["signing_readiness"].get(
                             "score_breakdown") or []}
     call_budget = max(120, len(payload.get("chapter_ids") or []) * max_rounds * 8 + 20)
@@ -605,15 +647,15 @@ async def run_detemplate(db: Database, task: dict, *,
                         if c["_id"] in failed_ids - ok_ids]
             if not chapters:
                 break
-            diagnosis = diagnose_chapters(chapters)
+            diagnosis = diagnose_chapters(chapters, opening_focus=scope == "opening3")
         else:
-            if round_no > 1:
+            if round_no > 1 and scope != "opening3":
                 pre = await publish_precheck(db, project_id)
                 if pre["signing_readiness"]["level"] == "green":
                     break
             # 诊断→分类→只改不合格章；问题集为空直接停，
             # 绝不退化成全书重改（P0）
-            diagnosis = diagnose_chapters(chapters)
+            diagnosis = diagnose_chapters(chapters, opening_focus=scope == "opening3")
             unqualified_ids = {cid for cid, d in diagnosis.items()
                                if not d["qualified"]}
             if round_no > 1:
@@ -791,7 +833,8 @@ async def run_detemplate(db: Database, task: dict, *,
                                 call_limit_override=call_budget,
                                 model_id=live_model_id,
                                 attempt=attempt_no,
-                                diagnosis=result_row["diagnosis"]),
+                                diagnosis=result_row["diagnosis"],
+                                focus="opening" if scope == "opening3" else None),
                             timeout=CHAPTER_TIMEOUT_SECONDS)
                     except asyncio.TimeoutError:
                         raise ValueError(
@@ -986,6 +1029,15 @@ async def run_detemplate(db: Database, task: dict, *,
                                    - {r["chapter_id"] for r in ok_rows}),
         "reference_only": True,
         "sample_validation": _sample_validation(cp, scope),
+        "opening_validation": (
+            {"before_opening_score": cp["before"].get("opening_score"),
+             "after_opening_score": (readiness.get("opening") or {}).get(
+                 "score"),
+             "remaining_fixes": (readiness.get("opening") or {}).get(
+                 "fixes") or [],
+             "reference_only": True,
+             "note": "开篇专项分是文本风险指标（非官方评分），只当参考"}
+            if scope == "opening3" else None),
         "per_chapter_effect": [
             {"chapter_number": r.get("chapter_number"),
              "round": r.get("round"), "ok": bool(r.get("ok")),

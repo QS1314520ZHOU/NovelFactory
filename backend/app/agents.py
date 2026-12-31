@@ -905,7 +905,8 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
                            call_limit_override: int | None = None,
                            model_id: str | None = None,
                            attempt: int = 1,
-                           diagnosis: list[dict] | None = None) -> dict:
+                           diagnosis: list[dict] | None = None,
+                           focus: str | None = None) -> dict:
     """存量去模板化结构重写：保留主线事实，换冲突推进与解决方式。
 
     2026-12-31 实证：只换措辞/句式的表面润色，83章2轮就绪度只涨2分。
@@ -940,6 +941,11 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
         "句长段长拉开差距；对白口语化带人物口头禅；章末不要总结式收尾。"
         "不得注水：字数与原文接近（±25%），不新增无关情节凑字数；"
         "不得强行倒叙或制造误会改变事件因果。\n"
+        + ("【开篇前三章专项】这是开篇打磨：第一章前500字必须先出事"
+           "（冲突/损失/反常），主角目标与期限在第一章可见，删设定"
+           "倾倒只留与冲突相关的信息；每章至少一个有代价的冲突事件，"
+           "章末留悬念不总结。保留主线事实与伏笔，只重排呈现顺序与"
+           "详略，不新增关键设定。\n" if focus == "opening" else "")
         + ("【重试加严】上一稿未通过复审或不如原稿：这次只改诊断问题，"
            "其余段落尽量保留原稿表达，不要大面积重写。\n" if attempt > 1 else "")
         + f"【原文】\n{chapter.get('content') or ''}\n"
@@ -1421,8 +1427,16 @@ async def memory_agent(db: Database, ctx: dict, text: str, title: str, *, task_i
 # ============ 发布管理 ============
 async def publishing_meta_agent(db: Database, project: dict, chapters: list[dict], task_id: str | None = None) -> dict:
     system = S("publishing_meta", "发布管理 Agent，生成番茄小说平台发布用的书名、简介与标签，并检查合规与吸引力",
-        '{"title":str,"description":str,"tags":[str],"checklist":{"title_ok":bool,"description_ok":bool,"tags_ok":bool},"notes":str}',
-        "书名 6-15 字，简介 100-200 字，标签 3-5 个；不得夸大或使用违规词。")
+        '{"title":str,"description":str,"tags":[str],'
+        '"title_candidates":[str],"description_candidates":[str],'
+        '"cover_prompt":str,"cover_negative_prompt":str,'
+        '"checklist":{"title_ok":bool,"description_ok":bool,"tags_ok":bool},"notes":str}',
+        "书名 6-15 字，简介 100-200 字，标签 3-5 个；不得夸大或使用违规词。"
+        "另给 5 个风格不同的书名候选（爽点直给/悬念/人物处境/反差/口语化各一，"
+        "含首选 title）、3 个简介候选（钩子版/爽点版/情感版，含首选 description）；"
+        "cover_prompt 给可直接粘贴生图工具的中文封面提示词：主角形象、场景、"
+        "配色、构图、书名大字排版位置、番茄竖版封面比例；"
+        "cover_negative_prompt 写不要出现的元素（水印/多余文字/畸形手等）。")
     user = (f"作品：{project.get('name')}，题材：{project.get('genre')}\n简介：{project.get('description')}\n"
             f"章节摘要：{safe_json_dumps([{'n': c.get('chapter_number'), 'title': c.get('title'), 'summary': c.get('summary')} for c in chapters], ensure_ascii=False)[:2500]}")
     res = await call_json(db, task_type="publishing_meta", agent="publishing_manager", system=system, user=user,

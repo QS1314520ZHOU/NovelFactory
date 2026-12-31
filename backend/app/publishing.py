@@ -25,6 +25,65 @@ NO_AUTO_PUBLISH_NOTE = ("未获得番茄小说平台正式授权的自动发布�
                         + AI_DECLARATION_NOTE)
 
 
+def normalize_meta_candidates(meta: dict, project: dict) -> dict:
+    """书名/简介多版本候选 + 封面提示词归一化。
+
+    模型没给候选时用首选书名/简介兜底成单候选并如实标注来源，
+    封面提示词缺失时按书名/题材拼模板，不编造剧情细节。
+    """
+    title = str(meta.get("title") or project.get("name") or "").strip()
+    desc = str(meta.get("description")
+               or project.get("description") or "").strip()
+
+    def _clean(values, fallback, limit):
+        out = []
+        for v in values or []:
+            text = str(v or "").strip()
+            if text and text not in out:
+                out.append(text)
+        if fallback and fallback not in out:
+            out.insert(0, fallback)
+        return out[:limit]
+
+    titles = _clean(meta.get("title_candidates"), title, 5)
+    descs = _clean(meta.get("description_candidates"), desc, 3)
+    cover = str(meta.get("cover_prompt") or "").strip()
+    if not cover:
+        genre = str(project.get("genre") or "网文")
+        cover = (f"番茄小说竖版封面（3:4），{genre}题材，画面中央是主角"
+                 f"半身形象与标志性场景，配色鲜明对比强，顶部预留书名"
+                 f"大字排版区，书名《{title}》用粗体醒目字体，底部小字"
+                 "作者名；无水印、无多余文字、人物面部清晰。")
+    negative = str(meta.get("cover_negative_prompt") or "").strip() or \
+        "水印、多余文字、畸形手、多指、面部扭曲、低清晰度、边框"
+    return {"title": title, "description": desc,
+            "tags": meta.get("tags") or [],
+            "title_candidates": titles,
+            "description_candidates": descs,
+            "cover_prompt": cover,
+            "cover_negative_prompt": negative,
+            "candidates_source": ("模型生成" if len(titles) > 1
+                                  or len(descs) > 1 else "首选兜底")}
+
+
+async def generate_meta_candidates(db: Database, project_id: str) -> dict:
+    """生成书名/简介候选+封面提示词并落项目，供发布包与签约清单用。"""
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    chapters = await _all_chapters(db, project_id)
+    meta = await publishing_meta_agent(db, project, chapters)
+    attribution = meta.pop("_model_attribution", None)
+    candidates = normalize_meta_candidates(meta, project)
+    candidates["model_attribution"] = attribution
+    candidates["generated_at"] = now()
+    await db.col("projects").update_one(
+        {"_id": project_id},
+        {"$set": {"publish_meta_candidates": candidates,
+                  "updated_at": now()}})
+    return candidates
+
+
 async def _ensure_queue_record(db: Database, project_id: str, job_id: str,
                                chapter_id: str) -> None:
     chapter = await db.col("chapters").find_one({"_id": chapter_id})
@@ -483,6 +542,103 @@ async def publish_precheck(db: Database, project_id: str,
             "repair_suggestions": repairs}
 
 
+async def signing_checklist(db: Database, project_id: str,
+                            signing_mode: str = "semi_serial",
+                            is_finished: bool | None = None) -> dict:
+    """签约前清单汇总：模式/字数/封面简介/重复标题/已替换进度。
+
+    字数门槛按 2026-12 查证口径（半连载 30 万、完本按主分类
+    15/30 万、连载 2/5/8 万节点），平台规则以作家后台为准。
+    """
+    from .detemplate import changed_chapters  # 避免循环导入
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    chapters = await _all_chapters(db, project_id)
+    usable = [c for c in chapters if (c.get("content") or "").strip()]
+    total_words = sum(count_cjk_words(c.get("content") or "")
+                      for c in usable)
+    report = await publish_precheck(
+        db, project_id, is_finished=is_finished,
+        signing_mode=signing_mode)
+    readiness = report["signing_readiness"]
+    candidates = project.get("publish_meta_candidates") or {}
+    changed = await changed_chapters(db, project_id)
+    thresholds = {"semi_serial": 300000, "complete": 300000,
+                  "serial": 20000}
+    threshold = thresholds.get(signing_mode, 300000)
+    mode_label = {"semi_serial": "半连载（满30万申请）",
+                  "complete": "完本签约（按主分类15/30万）",
+                  "serial": "连载签约（2/5/8万节点）"}.get(
+                      signing_mode, signing_mode)
+    dup_groups = report.get("duplicate_title_groups") or []
+    items = [
+        {"key": "signing_mode", "label": "签约模式", "ok": True,
+         "detail": mode_label},
+        {"key": "word_count", "label": "字数门槛",
+         "ok": total_words >= threshold,
+         "detail": f"全书 {total_words} 字 / 门槛 {threshold} 字"
+                   + ("" if total_words >= threshold
+                      else f"，还差 {threshold - total_words} 字")
+                   + ("（完本 15 万档分类以创建页显示为准）"
+                      if signing_mode == "complete" else "")},
+        {"key": "chapter_count", "label": "章节数", "ok": bool(usable),
+         "detail": f"共 {len(usable)} 章有正文"},
+        {"key": "readiness", "label": "文本风险指标（非官方评分）",
+         "ok": readiness["level"] == "green",
+         "detail": f"{readiness['score']}分 · {readiness['label']}"},
+        {"key": "duplicate_titles", "label": "重复标题",
+         "ok": not dup_groups,
+         "detail": "无重复标题" if not dup_groups else
+         f"{len(dup_groups)} 组重复，先改名再申请"},
+        {"key": "meta_candidates", "label": "书名/简介候选+封面提示词",
+         "ok": bool(candidates.get("title_candidates")),
+         "detail": (f"书名候选 {len(candidates.get('title_candidates') or [])} 个、"
+                    f"简介候选 {len(candidates.get('description_candidates') or [])} 个、"
+                    "封面提示词已备" if candidates else
+                    "未生成，点生成候选后再申请（封面/简介别用默认）")},
+        {"key": "replaced_progress", "label": "润色章后台替换进度",
+         "ok": changed["needs_replace_count"] == 0,
+         "detail": (f"改动 {changed['total_changed']} 章，已替换 "
+                    f"{changed['replaced_count']} 章，待替换 "
+                    f"{changed['needs_replace_count']} 章；"
+                    f"明显改善 {changed['grade_counts']['improved']}、"
+                    f"无变化 {changed['grade_counts']['unchanged']}、"
+                    f"变差 {changed['grade_counts']['worse']}")},
+        {"key": "hard_checks", "label": "硬伤检查",
+         "ok": report["hard_passed"],
+         "detail": "硬伤全过" if report["hard_passed"] else
+         f"{len(report['errors'])} 项硬伤未过，见预检清单"},
+    ]
+    if signing_mode == "complete":
+        items.insert(2, {
+            "key": "finished", "label": "完结闭环确认",
+            "ok": is_finished is True,
+            "detail": ("已确认完结" if is_finished is True else
+                       "完本签约须写完闭环，未确认/未完结别申请")})
+    blockers = [i for i in items if not i["ok"]]
+    return {"project_id": project_id,
+            "project_name": project.get("name") or "",
+            "signing_mode": signing_mode, "mode_label": mode_label,
+            "total_words": total_words, "word_threshold": threshold,
+            "chapter_count": len(usable),
+            "readiness": {"score": readiness["score"],
+                          "level": readiness["level"],
+                          "label": readiness["label"]},
+            "grade_counts": changed["grade_counts"],
+            "replaced_count": changed["replaced_count"],
+            "total_changed": changed["total_changed"],
+            "needs_replace_count": changed["needs_replace_count"],
+            "meta_candidates": candidates or None,
+            "items": items, "blockers": blockers,
+            "ready": not blockers,
+            "advice": ("清单全绿可尝试申请（平台标准不公开，不保证过审）"
+                       if not blockers else
+                       "先处理未过项再申请，别浪费签约机会："
+                       + "、".join(i["label"] for i in blockers)),
+            "reference_only": True}
+
+
 def precheck_report_markdown(report: dict, project_name: str = "") -> str:
     readiness = report.get("signing_readiness") or {}
     # 旧报告无 conclusion 时按现口径重算，避免「硬伤过=预检通过」误导
@@ -705,7 +861,20 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
                                 "end_chapter": None, "summary": "",
                                 "display_name": "未分卷", "chapter_numbers": ungrouped})
     meta_attribution = meta.pop("_model_attribution", None)
+    # 书名/简介多版本候选 + 封面提示词进发布包（已生成候选优先合并）
+    stored_candidates = project.get("publish_meta_candidates") or {}
+    merged_meta = {**stored_candidates, **{
+        k: v for k, v in meta.items() if v}}
+    candidates = normalize_meta_candidates(
+        {**merged_meta, "title": book_title, "description": book_desc},
+        project)
     publish_meta = {"title": book_title, "description": book_desc, "tags": meta.get("tags", []),
+                    "title_candidates": candidates["title_candidates"],
+                    "description_candidates":
+                        candidates["description_candidates"],
+                    "cover_prompt": candidates["cover_prompt"],
+                    "cover_negative_prompt":
+                        candidates["cover_negative_prompt"],
                     "meta_attribution": meta_attribution,
                     "volumes": volumes_summary,
                     "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
@@ -714,7 +883,19 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
     (work_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     info_md = [f"# 《{book_title}》发布包", "", f"- 题材：{project.get('genre', '')}", f"- 标签：{'、'.join(meta.get('tags', []))}",
                f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
+               "## 书名候选（选一个填后台）", "",
+               *[f"{i}. 《{t}》" for i, t in
+                 enumerate(candidates["title_candidates"], 1)], "",
+               "## 简介候选（选一个填后台）", "",
+               *[f"{i}. {d}" for i, d in
+                 enumerate(candidates["description_candidates"], 1)], "",
+               "## 封面提示词（粘贴生图工具）", "",
+               candidates["cover_prompt"], "",
+               f"负面提示词：{candidates['cover_negative_prompt']}", "",
                f"> {NO_AUTO_PUBLISH_NOTE}", "", "## 章节列表（按卷分组）", ""]
+    write_text_lf(work_dir / "cover_prompt.txt",
+                  candidates["cover_prompt"] + "\n\n负面提示词："
+                  + candidates["cover_negative_prompt"] + "\n")
     for vs in volumes_summary:
         rng = ""
         if vs.get("start_chapter"):

@@ -137,7 +137,7 @@ async def test_empty_problem_set_does_not_degrade_full_book(api, monkeypatch):
         calls["n"] += 1
         return {"content": CLEAN, "title": "t", "model_attribution": None}
     monkeypatch.setattr(detemplate, "detemplate_agent", fake)
-    monkeypatch.setattr(detemplate, "diagnose_chapters", lambda chapters, readiness=None: {
+    monkeypatch.setattr(detemplate, "diagnose_chapters", lambda chapters, readiness=None, opening_focus=False: {
         c["_id"]: {"chapter_id": c["_id"],
                    "chapter_number": c["chapter_number"],
                    "qualified": True, "categories": [], "ai_risk": 0}

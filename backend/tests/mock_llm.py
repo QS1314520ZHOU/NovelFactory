@@ -468,7 +468,17 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
         }
     if marker == "publishing_meta":
         return {"title": "青铜密钥", "description": "一封来自未来的信，一把打不开的青铜钥匙，青石镇的旧井之下埋着三十年前商队失踪的全部真相。苏晚与老周循着地图与名单残页，一步步走近被刻意掩埋的历史。",
-                "tags": ["悬疑", "脑洞", "民俗", "推理"], "checklist": {"title_ok": True, "description_ok": True, "tags_ok": True},
+                "tags": ["悬疑", "脑洞", "民俗", "推理"],
+                "title_candidates": ["青铜密钥", "旧井名单", "未来来信：青石镇秘事",
+                                     "苏晚与打不开的锁", "井下三十年"],
+                "description_candidates": [
+                    "一封来自未来的信，一把打不开的青铜钥匙，旧井之下埋着三十年前的真相。",
+                    "名单残页、神秘送信人，苏晚被迫在七天内查清商队失踪案。",
+                    "她只想守着小镇过日子，旧井却把上一代人的债推到了她面前。"],
+                "cover_prompt": "番茄小说竖版封面（3:4），悬疑题材，少女手持青铜钥匙站在古井边，"
+                                "青灰配色，顶部书名大字《青铜密钥》粗体排版，无水印",
+                "cover_negative_prompt": "水印、多余文字、畸形手",
+                "checklist": {"title_ok": True, "description_ok": True, "tags_ok": True},
                 "notes": "标题简洁有钩子，简介突出核心悬念"}
     if marker == "ops_advice":
         return {"summary": "数据不足时无法判断读者留存，仅基于已导入数据与成本给出建议。",

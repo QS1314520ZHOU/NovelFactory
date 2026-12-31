@@ -12,10 +12,11 @@ from .. import config
 from ..db import Database
 from ..deps import get_db, ok
 from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
-                          deny_auto_publish, mark_publish_failed, mark_published,
+                          deny_auto_publish, generate_meta_candidates,
+                          mark_publish_failed, mark_published,
                           prepare_publish_job, publish_precheck,
                           precheck_report_markdown, rename_chapter_title,
-                          zip_package)
+                          signing_checklist, zip_package)
 from ..detemplate import (changed_chapters, chapter_polish_publish_text,
                           estimate_detemplate, export_changed_package,
                           latest_detemplate, mark_chapter_replaced,
@@ -92,6 +93,31 @@ async def precheck_report(project_id: str, db: Database = Depends(get_db)):
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition":
                  "attachment; filename=publish-precheck-report.md"})
+
+
+@router.get("/projects/{project_id}/signing-checklist")
+async def get_signing_checklist(project_id: str,
+                                signing_mode: str = "semi_serial",
+                                is_finished: bool | None = None,
+                                db: Database = Depends(get_db)):
+    """签约前清单：模式/字数/封面简介/重复标题/已替换进度汇总。"""
+    try:
+        return ok(serialize(await signing_checklist(
+            db, project_id, signing_mode=signing_mode,
+            is_finished=is_finished)))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/meta-candidates")
+async def post_meta_candidates(project_id: str,
+                               db: Database = Depends(get_db)):
+    """生成书名/简介多版本候选+封面提示词，落项目并进发布包。"""
+    try:
+        result = await generate_meta_candidates(db, project_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(result), "书名/简介候选与封面提示词已生成")
 
 
 @router.post("/projects/{project_id}/fix-duplicate-titles")

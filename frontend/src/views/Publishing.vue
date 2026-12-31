@@ -95,6 +95,7 @@
                 <el-select v-model="detemplateScope">
                   <el-option label="全书全改（含已发布章）" value="all" />
                   <el-option label="前3章样章验证（先验真提升再全书）" value="first3" />
+                  <el-option label="开篇前三章专项打磨（钩子/目标/章末悬念）" value="opening3" />
                   <el-option label="前10章" value="first10" />
                   <el-option label="全部未发布章" value="unpublished" />
                 </el-select>
@@ -272,6 +273,54 @@
               </el-table-column>
             </el-table>
             <p class="field-note">{{ changedReport.note }}</p>
+          </section>
+
+          <!-- 签约前清单：模式/字数/封面简介/重复标题/已替换进度 -->
+          <section v-if="signingChecklist" class="detemplate-box signing-box">
+            <div class="section-head">
+              <div>
+                <h3>签约前清单 · {{ signingChecklist.mode_label }}</h3>
+                <p>{{ signingChecklist.advice }}</p>
+              </div>
+              <el-tag :type="signingChecklist.ready ? 'success' : 'warning'">
+                {{ signingChecklist.ready ? '可尝试申请' : `还差 ${signingChecklist.blockers.length} 项` }}
+              </el-tag>
+            </div>
+            <div class="check-grid">
+              <div v-for="item in signingChecklist.items" :key="item.key" class="check-card"
+                :class="item.ok ? 'is-ok' : 'is-warn'">
+                <span class="check-dot" />
+                <div>
+                  <div class="check-title">
+                    <span>{{ item.label }}</span>
+                    <el-tag size="small" :type="item.ok ? 'success' : 'warning'">
+                      {{ item.ok ? '通过' : '未过' }}</el-tag>
+                  </div>
+                  <p>{{ item.detail }}</p>
+                </div>
+              </div>
+            </div>
+            <div class="changed-actions">
+              <el-button type="primary" plain :loading="metaGenerating"
+                @click="generateMetaCandidates">
+                生成书名/简介候选+封面提示词</el-button>
+              <el-button @click="loadSigningChecklist">刷新清单</el-button>
+            </div>
+            <template v-if="signingChecklist.meta_candidates">
+              <p class="field-note">书名候选（点复制）：</p>
+              <div class="grade-strip">
+                <el-tag v-for="t in signingChecklist.meta_candidates.title_candidates"
+                  :key="t" class="copy-tag" @click="copyCandidate(t)">《{{ t }}》</el-tag>
+              </div>
+              <p class="field-note">简介候选：</p>
+              <p v-for="(d, i) in signingChecklist.meta_candidates.description_candidates"
+                :key="i" class="candidate-desc" @click="copyCandidate(d)">
+                {{ i + 1 }}. {{ d }}（点复制）</p>
+              <p class="field-note">封面提示词（点复制，粘贴生图工具）：</p>
+              <p class="candidate-desc"
+                @click="copyCandidate(signingChecklist.meta_candidates.cover_prompt)">
+                {{ signingChecklist.meta_candidates.cover_prompt }}</p>
+            </template>
           </section>
 
           <template v-if="precheck">
@@ -993,12 +1042,39 @@ async function toggleReplaced(row: any, replaced: boolean) {
 function recordUrl(row: any): string {
   return String(row?.external_url || row?.url || '')
 }
+// 签约前清单与书名/简介候选
+const signingChecklist = ref<any>(null)
+const metaGenerating = ref(false)
+async function loadSigningChecklist() {
+  if (!precheckProjectId.value) return
+  try {
+    const q = `?signing_mode=${signingMode.value}`
+      + (precheckFinished.value ? `&is_finished=${precheckFinished.value}` : '')
+    signingChecklist.value = await get(
+      `/api/publishing/projects/${precheckProjectId.value}/signing-checklist${q}`)
+  } catch (e) { /* 拦截器已提示 */ }
+}
+async function generateMetaCandidates() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  metaGenerating.value = true
+  try {
+    await post(
+      `/api/publishing/projects/${precheckProjectId.value}/meta-candidates`, {})
+    ElMessage.success('书名/简介候选与封面提示词已生成，发布包也会带上')
+    await loadSigningChecklist()
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { metaGenerating.value = false }
+}
+async function copyCandidate(text: string) {
+  if (text) await copyText(text, '已复制，去番茄后台粘贴')
+}
 async function doPrecheck() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
   if (prechecking.value) return
   prechecking.value = true
   try { const q = `?signing_mode=${signingMode.value}` + (precheckFinished.value ? `&is_finished=${precheckFinished.value}` : '')
-    precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck${q}`) }
+    precheck.value = await get(`/api/publishing/projects/${precheckProjectId.value}/precheck${q}`)
+    loadSigningChecklist() }
   catch (e) { /* 拦截器已提示 */ }
   finally { prechecking.value = false }
 }
@@ -1301,6 +1377,10 @@ onMounted(() => {
 .worse-advice { margin-left:8px; color:#dc2626; font-weight:600; }
 .changed-box :deep(.row-worse) { background:#fef2f2; }
 .changed-box :deep(.row-worse:hover > td) { background:#fee2e2 !important; }
+.signing-box { border-color:#fde68a; background:#fffdf5; }
+.copy-tag { cursor:pointer; }
+.candidate-desc { margin:6px 0; font-size:13px; line-height:1.65; color:#3d465c; cursor:pointer; overflow-wrap:anywhere; }
+.candidate-desc:hover { color:#1e6fd9; }
 .detemplate-actions :deep(.el-button) { margin-left:0; }
 .field-note { margin:10px 0 0; font-size:12px; color:#8a93a6; }
 .estimate-strip { display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:12px; padding:10px 12px; border-radius:8px; background:#eef5ff; color:#41506b; font-size:13px; }
