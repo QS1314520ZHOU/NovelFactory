@@ -107,6 +107,31 @@ function Stop-ByPidFile([string]$PidFile) {
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
 
+
+function Get-NewestWriteTime([string]$Dir, [string[]]$Exts) {
+    if (-not (Test-Path $Dir)) { return $null }
+    $f = Get-ChildItem -Path $Dir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $Exts -contains $_.Extension.ToLower() -and $_.FullName -notmatch '\\(__pycache__|node_modules|dist)\\' } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($f) { return $f.LastWriteTime }
+    return $null
+}
+
+function Invoke-FrontendBuildIfStale([string]$FrontendDir, [string]$Logs) {
+    # dist 缺失或源码比 dist 新就自动重建，8010 直出界面不再是旧版
+    $distIndex = Join-Path $FrontendDir "dist\index.html"
+    $newestSrc = Get-NewestWriteTime (Join-Path $FrontendDir "src") @(".vue", ".ts", ".js", ".css")
+    $stale = (-not (Test-Path $distIndex)) -or ($newestSrc -and $newestSrc -gt (Get-Item $distIndex).LastWriteTime)
+    if (-not $stale) { return }
+    Write-Host "[3/3] 前端 dist 缺失或已过期，自动重新构建..." -ForegroundColor Cyan
+    Push-Location $FrontendDir
+    & cmd.exe /c "npm run build" *> (Join-Path $Logs "npm-build.log")
+    $buildCode = $LASTEXITCODE
+    Pop-Location
+    if ($buildCode -ne 0) { Write-Host "[警告] 前端构建失败，详见 $(Join-Path $Logs 'npm-build.log')；8010 直出界面可能仍是旧版" -ForegroundColor Yellow }
+    else { Write-Host "[3/3] 前端 dist 已更新" -ForegroundColor Green }
+}
+
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " Novel Factory · AI 小说生产工厂  一键启动" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -156,7 +181,30 @@ if ($MongoRemote) {
 # ---------- 2. 后端 ----------
 $Python = Resolve-Python
 $HealthUrl = "http://127.0.0.1:$BackendPort/api/health"
+$backendStale = $false
 if (Test-Health $HealthUrl 2) {
+    # git pull 后旧进程不会自动加载新代码：源码比进程启动时间新就重启
+    # 只停 pid 文件里本脚本自己启动的进程（Test-PidIdentity 校验 PID 复用）
+    $runningBackend = Test-PidIdentity $BackendPidFile
+    $newestBackendSrc = Get-NewestWriteTime (Join-Path $Root "backend\app") @(".py")
+    if ($runningBackend -and $newestBackendSrc -and $newestBackendSrc -gt $runningBackend.StartTime) {
+        Write-Host "[2/3] 后端源码已更新（git pull 后），重启后端加载新代码..." -ForegroundColor Yellow
+        Stop-ByPidFile $BackendPidFile
+        Start-Sleep -Milliseconds 800
+        $backendStale = $true
+    } elseif (-not $runningBackend -and $newestBackendSrc) {
+        # 不是本脚本启动的：查监听进程启动时间，确实旧于源码才警告，绝不代杀
+        try {
+            $listenPid = (Get-NetTCPConnection -LocalPort $BackendPort -State Listen -ErrorAction Stop |
+                Select-Object -First 1).OwningProcess
+            $listenProc = Get-Process -Id $listenPid -ErrorAction Stop
+            if ($newestBackendSrc -gt $listenProc.StartTime) {
+                Write-Host "[警告] 后端已在运行但不是本脚本启动的，且源码比它新；请先停掉旧后端再启动，否则跑的还是旧代码" -ForegroundColor Yellow
+            }
+        } catch {}
+    }
+}
+if ((Test-Health $HealthUrl 2) -and -not $backendStale) {
     Write-Host "[2/3] 后端已在运行：http://${PrimaryIp}:$BackendPort（监听 $BackendHost）" -ForegroundColor Green
 } else {
     Stop-ByPidFile $BackendPidFile
@@ -202,7 +250,8 @@ $DevUrl = "http://127.0.0.1:$FrontendPort/"
 if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
     Write-Host "[3/3] 未找到 frontend/package.json，跳过前端启动（后端已在 http://${PrimaryIp}:$BackendPort 提供 API）" -ForegroundColor Yellow
 } elseif (Test-Http $DevUrl 2) {
-    Write-Host "[3/3] 前端开发服务已在运行：http://${PrimaryIp}:$FrontendPort/" -ForegroundColor Green
+    Write-Host "[3/3] 前端开发服务已在运行：http://${PrimaryIp}:$FrontendPort/（5173 热更新新源码；8010 直出需 dist 最新）" -ForegroundColor Green
+    Invoke-FrontendBuildIfStale $FrontendDir $Logs
 } else {
     if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
         Write-Host "[3/3] 首次启动：安装前端依赖（npm install，可能需要几分钟）..." -ForegroundColor Cyan
@@ -215,23 +264,7 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
             exit 1
         }
     }
-    $distIndex = Join-Path $FrontendDir "dist\index.html"
-    if (Test-Path $distIndex) {
-        $distTime = (Get-Item $distIndex).LastWriteTime
-        $newestSrc = Get-ChildItem -Path (Join-Path $FrontendDir "src") -Recurse -File |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($newestSrc -and $newestSrc.LastWriteTime -gt $distTime) {
-            Write-Host "[警告] 前端 dist 构建产物已过期（源码比 dist 新），后端直出界面可能是旧版；请运行 npm run build 后重启" -ForegroundColor Yellow
-        }
-    }
-    if (-not (Test-Path $distIndex)) {
-        Write-Host "[3/3] 构建前端生产包（npm run build）..." -ForegroundColor Cyan
-        Push-Location $FrontendDir
-        & cmd.exe /c "npm run build" *> (Join-Path $Logs "npm-build.log")
-        $buildCode = $LASTEXITCODE
-        Pop-Location
-        if ($buildCode -ne 0) { Write-Host "[警告] 前端构建失败，详见 $(Join-Path $Logs 'npm-build.log')；后端 API 仍可用" -ForegroundColor Yellow }
-    }
+    Invoke-FrontendBuildIfStale $FrontendDir $Logs
     Stop-ByPidFile $FrontendPidFile
     $fOut = Join-Path $Logs "frontend.out.log"
     $fErr = Join-Path $Logs "frontend.err.log"

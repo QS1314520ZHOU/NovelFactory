@@ -307,6 +307,37 @@ async def auto_fix_duplicate_titles(db: Database, project_id: str,
     return fixed
 
 
+def precheck_conclusion(hard_passed: bool, readiness: dict | None) -> dict:
+    """预检总标题：硬伤与签约就绪度分开说，非绿绝不显示「预检通过」。
+
+    all_passed 旧口径只看硬错误，签约黄/红灯时界面仍显「预检通过」，
+    误导作者以为没问题（2026-12-31 实证）。总标题以就绪度为准。
+    """
+    readiness = readiness or {}
+    level = readiness.get("level") or "red"
+    score = readiness.get("score", 0)
+    label = readiness.get("label") or "未就绪"
+    if not hard_passed:
+        return {"level": "red",
+                "title": f"预检未通过：有硬伤不合格项，签约就绪度"
+                         f"{'绿' if level == 'green' else '黄' if level == 'yellow' else '红'}灯"
+                         f"（{score}分，{label}）",
+                "all_passed": False}
+    if level == "yellow":
+        return {"level": "yellow",
+                "title": f"硬伤检查通过，但签约就绪度黄灯（{score}分，{label}）："
+                         "改完再申请，别浪费签约机会",
+                "all_passed": False}
+    if level != "green":
+        return {"level": "red",
+                "title": f"硬伤检查通过，但签约就绪度红灯（{score}分，{label}）："
+                         "别申请，先按修改清单整改",
+                "all_passed": False}
+    return {"level": "green",
+            "title": f"预检通过：硬伤检查与签约就绪度均绿灯（{score}分，{label}）",
+            "all_passed": True}
+
+
 async def publish_precheck(db: Database, project_id: str,
                            chapter_ids: list[str] | None = None) -> dict:
     """发布预检清单：全书扫描，不合格项明确列出不静默放行。"""
@@ -415,36 +446,52 @@ async def publish_precheck(db: Database, project_id: str,
     readiness = platform_precheck.signing_readiness(
         all_chapters, duplicate_titles=len(groups),
         plot_repeat_pairs=len(hard_pairs))
-    add("signing_readiness", "签约就绪度（平台预检）",
-        readiness["level"] == "green",
-        f"{readiness['label']}（{readiness['score']}分）：{readiness['advice']}",
-        level="warning")
+    # 签约项置顶：排在表格最后会被 max-height 滚动藏住，作者只看到硬伤全绿
+    items.insert(0, {
+        "key": "signing_readiness", "label": "签约就绪度（平台预检）",
+        "ok": readiness["level"] == "green",
+        "level": "ok" if readiness["level"] == "green" else "warning",
+        "readiness_level": readiness["level"],
+        "detail": f"{readiness['label']}（{readiness['score']}分）："
+                  f"{readiness['advice']}"})
     errors = [i for i in items if not i["ok"] and i["level"] == "error"]
     warnings = [i for i in items if not i["ok"] and i["level"] == "warning"]
+    hard_passed = not errors
+    conclusion = precheck_conclusion(hard_passed, readiness)
     return {"project_id": project_id, "chapter_count": len(targets),
             "signing_readiness": readiness,
-            "all_passed": not errors, "items": items,
+            # all_passed=硬伤过且就绪度绿灯；只过硬伤看 hard_passed
+            "all_passed": conclusion["all_passed"],
+            "hard_passed": hard_passed,
+            "conclusion": conclusion,
+            "conclusion_title": conclusion["title"],
+            "conclusion_level": conclusion["level"],
+            "items": items,
             "errors": errors, "warnings": warnings,
             "duplicate_title_groups": groups, "plot_repeat_pairs": pairs,
             "repair_suggestions": repairs}
 
 
 def precheck_report_markdown(report: dict, project_name: str = "") -> str:
+    readiness = report.get("signing_readiness") or {}
+    # 旧报告无 conclusion 时按现口径重算，避免「硬伤过=预检通过」误导
+    conclusion = report.get("conclusion") or precheck_conclusion(
+        bool(report.get("hard_passed", report.get("all_passed"))), readiness)
     lines = [f"# 《{project_name}》存量全书扫描报告", "",
              f"- 扫描章节：{report.get('chapter_count')} 章",
-             f"- 预检结论：{'通过' if report.get('all_passed') else '未通过'}",
-             "", "## 预检清单", ""]
-    for i in report.get("items") or []:
-        mark = "✅" if i["ok"] else "⚠️" if i["level"] == "warning" else "❌"
-        lines.append(f"- {mark} {i['label']}：{i['detail']}")
-    readiness = report.get("signing_readiness") or {}
+             f"- 预检结论：{conclusion['title']}", ""]
     if readiness:
-        lines += ["", "## 签约就绪度（平台预检）", "",
+        lines += ["## 签约就绪度（平台预检）", "",
                   f"- 结论：{readiness.get('label')}（{readiness.get('score')}分）",
                   f"- 建议：{readiness.get('advice')}",
                   f"- 说明：{readiness.get('disclaimer')}", ""]
         for f in readiness.get("fixes") or []:
             lines.append(f"- [优先级{f['priority']}] {f['detail']}。处理：{f['action']}")
+        lines.append("")
+    lines += ["## 预检清单", ""]
+    for i in report.get("items") or []:
+        mark = "✅" if i["ok"] else "⚠️" if i["level"] == "warning" else "❌"
+        lines.append(f"- {mark} {i['label']}：{i['detail']}")
     lines += ["", "## 修复提示", ""]
     repairs = report.get("repair_suggestions") or []
     if not repairs:

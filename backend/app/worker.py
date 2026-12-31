@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from pymongo import DESCENDING, ASCENDING, ReturnDocument
 
-from . import agents, production, short_story
+from . import agents, detemplate, production, short_story
 from .market_auto import maybe_run_due_market_research
 from .toutiao import maybe_collect_due
 from .overseas import maybe_collect_due as maybe_collect_overseas_due
@@ -261,6 +261,12 @@ class Worker:
                 except Exception:
                     settings = {}
                 timeout = int(settings.get("task_timeout_seconds") or 0)
+                if task.get("task_type") == "detemplate_polish" and timeout > 0:
+                    # 全书批量润色按章数放大超时（83章×真实模型单章数分钟），
+                    # 仍有界：章数×轮次×6分钟，费用/轮次上限在执行体内兜底
+                    _pl = task.get("payload") or {}
+                    timeout = max(timeout, len(_pl.get("chapter_ids") or [])
+                                  * int(_pl.get("max_rounds") or 2) * 360)
                 if timeout > 0 and _time.monotonic() - started > timeout:
                     break
         except asyncio.CancelledError:
@@ -370,6 +376,10 @@ class Worker:
                     if not _fok:
                         raise production.LeaseLost("任务租约已转移，旧执行体中止")
                     result = {"failed": True}
+            elif task_type == "detemplate_polish":
+                result = await detemplate.run_detemplate(
+                    self.db, task, worker_id=self.worker_id,
+                    execution_token=token)
             elif task_type == "publish_prepare":
                 payload = task.get("payload") or {}
                 try:

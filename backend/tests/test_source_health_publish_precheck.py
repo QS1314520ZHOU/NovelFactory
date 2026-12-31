@@ -126,6 +126,10 @@ async def test_precheck_autofix_and_report(api):
              "word_count": 2000})
     report = await publish_precheck(db, pid)
     assert not report["all_passed"]
+    # 签约就绪度置顶，不被表格滚动藏住；结论标题与就绪度一致
+    assert report["items"][0]["key"] == "signing_readiness"
+    assert report["conclusion_title"] == report["conclusion"]["title"]
+    assert not report["conclusion_title"].startswith("预检通过")
     keys = {i["key"]: i for i in report["items"]}
     assert not keys["duplicate_titles"]["ok"]
     assert "第14章保留" in keys["duplicate_titles"]["detail"]

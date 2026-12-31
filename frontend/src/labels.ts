@@ -154,6 +154,7 @@ export const TASK_TYPE_LABELS: LabelMap = {
   write_short_story: '短故事生成',
   plan_novel: '整本策划',
   publish_prepare: '发布包准备',
+  detemplate_polish: '去模板化批量润色',
   market_report: '市场研究报告',
   topic_selection: '选题候选生成',
   world_building: '世界观构建',

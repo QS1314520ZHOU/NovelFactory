@@ -410,7 +410,7 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
             {"index": 1, "title": "地图与纸条", "location": "旧书铺", "time": "清晨", "characters": ["苏晚", "老周"], "pov": "苏晚", "purpose": "引出任务", "conflict": "是否赴约", "turning_point": "纸条背面的暗记", "outcome": "决定先查铁匠铺"},
             {"index": 2, "title": "祠堂偏门", "location": "祠堂", "time": "上午", "characters": ["苏晚", "老周"], "pov": "苏晚", "purpose": "获取新线索", "conflict": "真假地图", "turning_point": "找到水道图与名单帛书", "outcome": "确认内部有人泄密"},
             {"index": 3, "title": "旧井之约", "location": "旧井", "time": "雨夜", "characters": ["苏晚", "老周"], "pov": "苏晚", "purpose": "推进主线冲突", "conflict": "送信人身份不明", "turning_point": "对方留下名单残页", "outcome": "得到下一步线索"}]}
-    if marker in ("chapter_draft", "revise_chapter", "polish_chapter"):
+    if marker in ("chapter_draft", "revise_chapter", "polish_chapter", "detemplate_polish"):
         # 正文/返工为纯文本：首行「标题：...」+ 正文；续写请求只返回续写段落
         if "续写" in user and "已写正文结尾" in user:
             return _gen_content(900 + STATE.counts.get(marker, 0), salt=7)

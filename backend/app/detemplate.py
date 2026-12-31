@@ -1,0 +1,390 @@
+"""存量去模板化批量润色。
+
+Qin 2026-12-31 定版：所有有问题的章节都改、追求完美——默认全书全改
+（含已发布章：系统内落新版本，标记待去平台后台替换），逐章结构变体
+轮换确保相邻章不同构、章首句式全书不雷同；润后重跑预检，目标就绪度
+绿灯，未达标自动第二轮针对性润色（有界轮次 + 费用上限）。进度落
+任务 checkpoint，可暂停/续跑，单章失败跳过不停批。
+"""
+from __future__ import annotations
+
+import logging
+
+from . import platform_precheck
+from .agents import detemplate_agent
+from .db import Database
+from .llm import resolve_chain
+from .production import LeaseLost, TaskCancelled, TaskPaused, _add_version, enqueue_task
+from .publishing import publish_precheck
+from .utils import count_cjk_words, now
+
+logger = logging.getLogger("novelfactory.detemplate")
+
+VARIANTS = [
+    {"name": "冲突现场切入", "structure": "开场即冲突现场，中段对手反扑，结尾代价落地",
+     "payoff": "当场揭穿打脸"},
+    {"name": "倒叙钩子", "structure": "先给结果一角，再倒回起因，结尾回到结果并推进一格",
+     "payoff": "悬念揭露"},
+    {"name": "对白推进", "structure": "以关键对白交锋推进，叙述只补动作与细节",
+     "payoff": "谈判博弈占上风"},
+    {"name": "误会错位", "structure": "信息错位制造误会，中段误会加深，结尾真相露头",
+     "payoff": "误会解开的反转"},
+    {"name": "险境脱困", "structure": "主角被逼入险境，靠细节与人情脱困，留新威胁",
+     "payoff": "险胜脱困"},
+    {"name": "日常经营", "structure": "日常场景里埋账目/人情细节，小事滚成大事",
+     "payoff": "经营收获与口碑"},
+    {"name": "代价抉择", "structure": "两难抉择贯穿全章，选一边付代价，结尾代价兑现",
+     "payoff": "抉择后的情感兑现"},
+    {"name": "证据链推进", "structure": "逐个证据出现、逐个被质疑，最后证据闭环",
+     "payoff": "证据闭环定局"},
+]
+OPENING_STYLES = [
+    "冲突现场第一句出事", "一句对白开场", "具体数字/账目开场",
+    "结果前置再倒叙", "人物小动作特写开场", "反常细节开场",
+    "期限倒计时开场", "旁人议论切入",
+]
+SCOPES = ("all", "first3", "first10", "unpublished")
+MAX_ROUNDS_LIMIT = 3
+
+
+def select_scope(chapters: list[dict], scope: str) -> list[dict]:
+    usable = [c for c in chapters if (c.get("content") or "").strip()]
+    usable.sort(key=lambda c: c.get("chapter_number") or 0)
+    if scope == "first3":
+        return usable[:3]
+    if scope == "first10":
+        return usable[:10]
+    if scope == "unpublished":
+        return [c for c in usable if c.get("status") != "PUBLISHED"]
+    return usable  # all：全书全改（含已发布）
+
+
+def assign_variants(chapters: list[dict], round_no: int = 1) -> list[dict]:
+    """逐章分配结构变体：相邻章不同构，轮次间错位避免第二轮同骨架。"""
+    out = []
+    prev = -1
+    for i, c in enumerate(chapters):
+        idx = (i * 3 + (round_no - 1) * 5) % len(VARIANTS)  # 步长3与8互质，全变体轮换
+        if idx == prev:
+            idx = (idx + 1) % len(VARIANTS)
+        prev = idx
+        out.append({"chapter_id": c["_id"],
+                    "chapter_number": c.get("chapter_number"),
+                    "variant": VARIANTS[idx],
+                    "opening_style": OPENING_STYLES[
+                        (i + (round_no - 1) * 3) % len(OPENING_STYLES)]})
+    return out
+
+
+async def _project_chapters(db: Database, project_id: str) -> list[dict]:
+    return [c async for c in db.col("chapters").find(
+        {"project_id": project_id}).sort("chapter_number", 1)]
+
+
+async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
+                              max_rounds: int = 2) -> dict:
+    chapters = select_scope(await _project_chapters(db, project_id), scope)
+    total_chars = sum(len(c.get("content") or "") for c in chapters)
+    est_cost, model_name, priced = 0.0, "", False
+    try:
+        chain = await resolve_chain(db, "chapter_revise", project_id)
+        cfg = chain[0]
+        model_name = cfg.get("name") or cfg.get("model_name") or ""
+        in_p = float(cfg.get("input_cost_per_1k") or 0)
+        out_p = float(cfg.get("output_cost_per_1k") or 0)
+        priced = bool(in_p or out_p)
+        # 每章每轮：输入≈原文+提示，输出≈原文；第二轮只改问题章按 50% 估
+        rounds_factor = 1 + 0.5 * max(0, max_rounds - 1)
+        est_cost = round((total_chars * 1.2 / 1000 * in_p
+                          + total_chars / 1000 * out_p) * rounds_factor, 4)
+    except Exception as e:  # 无可用模型时如实标注估不出
+        logger.warning("detemplate estimate no model: %s", e)
+    return {"scope": scope, "chapter_count": len(chapters),
+            "published_count": sum(1 for c in chapters
+                                   if c.get("status") == "PUBLISHED"),
+            "total_chars": total_chars, "max_rounds": max_rounds,
+            "estimated_calls": int(len(chapters) * (1 + 0.5 * max(0, max_rounds - 1))),
+            "estimated_cost": est_cost, "priced": priced,
+            "model_name": model_name,
+            "note": ("按首选模型单价粗估，第二轮只改问题章按半数估；"
+                     "实际以模型用量记录为准" if priced else
+                     "模型未配置单价，估不出金额；可在启动时设费用上限，"
+                     "单价为 0 时金额上限不生效")}
+
+
+async def start_detemplate(db: Database, project_id: str, scope: str = "all",
+                           max_rounds: int = 2, cost_cap: float = 0) -> dict:
+    if scope not in SCOPES:
+        raise ValueError(f"润色范围不合法：{scope}")
+    max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
+    cost_cap = max(0.0, float(cost_cap or 0))
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    chapters = select_scope(await _project_chapters(db, project_id), scope)
+    if not chapters:
+        raise ValueError("没有可润色的章节（正文为空）")
+    active = await db.col("agent_tasks").find_one({
+        "project_id": project_id, "task_type": "detemplate_polish",
+        "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
+    if active:
+        active["_deduplicated"] = True
+        return active
+    est = await estimate_detemplate(db, project_id, scope, max_rounds)
+    task, _created = await enqueue_task(
+        db, project_id, "detemplate_polish",
+        {"scope": scope, "max_rounds": max_rounds, "cost_cap": cost_cap,
+         "estimate": est, "chapter_ids": [c["_id"] for c in chapters]},
+        agent="writer")
+    return task
+
+
+async def latest_detemplate(db: Database, project_id: str) -> dict | None:
+    return await db.col("agent_tasks").find_one(
+        {"project_id": project_id, "task_type": "detemplate_polish"},
+        sort=[("created_at", -1)])
+
+
+async def _task_spent(db: Database, task_id: str) -> float:
+    agg = await db.col("model_usage").aggregate([
+        {"$match": {"task_id": task_id}},
+        {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+    return round(agg[0]["cost"], 6) if agg else 0.0
+
+
+def _opening_sample(content: str) -> str:
+    sents = platform_precheck._sentences(content or "")
+    return sents[0][:30] if sents else ""
+
+
+def _problem_chapter_ids(chapters: list[dict], readiness: dict) -> set:
+    """第二轮针对性名单：AI味最重 + 同构骨架章 + 章首雷同章。"""
+    ids: set = set()
+    by_number = {c.get("chapter_number"): c["_id"] for c in chapters}
+    for w in (readiness.get("worst_chapters") or []):
+        if (w.get("risk_score") or 0) >= 40 and w.get("chapter_number") in by_number:
+            ids.add(by_number[w["chapter_number"]])
+    fp = readiness.get("structure_fingerprint") or {}
+    if (fp.get("same_structure_ratio") or 0) >= 0.4:
+        for row in fp.get("chapters") or []:
+            if row.get("dominant_event") == fp.get("dominant_type") \
+                    and row.get("chapter_number") in by_number:
+                ids.add(by_number[row["chapter_number"]])
+    for g in (readiness.get("structure") or {}).get("opening_duplicates") or []:
+        for n in g.get("chapters") or []:
+            if n in by_number:
+                ids.add(by_number[n])
+    return ids
+
+
+async def run_detemplate(db: Database, task: dict, *,
+                         worker_id: str | None = None,
+                         execution_token: str | None = None) -> dict:
+    """批量润色执行体：checkpoint 断点续跑，暂停/取消在章间生效。"""
+    from .production import _pause_if_requested, _save_checkpoint
+    task_id, project_id = task["_id"], task.get("project_id")
+    payload = task.get("payload") or {}
+    scope = payload.get("scope") or "all"
+    max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(payload.get("max_rounds") or 2)))
+    cost_cap = max(0.0, float(payload.get("cost_cap") or 0))
+    cp = dict(task.get("checkpoint") or {})
+    cp.setdefault("stage", "detemplate")
+    cp.setdefault("round", 1)
+    cp.setdefault("done", {})          # {round: [chapter_id]}
+    cp.setdefault("results", [])       # 每章结果留痕
+    cp.setdefault("before", None)
+    cp.setdefault("after_rounds", [])
+    if cp["before"] is None:
+        pre = await publish_precheck(db, project_id)
+        cp["before"] = {"score": pre["signing_readiness"]["score"],
+                        "level": pre["signing_readiness"]["level"],
+                        "label": pre["signing_readiness"]["label"]}
+    call_budget = max(60, len(payload.get("chapter_ids") or []) * max_rounds * 2 + 20)
+    cost_capped = False
+    while cp["round"] <= max_rounds:
+        round_no = cp["round"]
+        chapters = select_scope(await _project_chapters(db, project_id), scope)
+        if round_no > 1:
+            pre = await publish_precheck(db, project_id)
+            readiness = pre["signing_readiness"]
+            if readiness["level"] == "green":
+                break
+            problem_ids = _problem_chapter_ids(chapters, readiness)
+            if problem_ids:
+                chapters = [c for c in chapters if c["_id"] in problem_ids]
+        assignments = {a["chapter_id"]: a
+                       for a in assign_variants(chapters, round_no)}
+        done_ids = set(cp["done"].get(str(round_no)) or [])
+        total = len(chapters)
+        polished_openings = [_opening_sample(c.get("content") or "")
+                             for c in chapters if c["_id"] in done_ids]
+        for idx, chapter in enumerate(chapters):
+            if chapter["_id"] in done_ids:
+                continue
+            await _pause_if_requested(db, task_id, locked_by=worker_id,
+                                      execution_token=execution_token)
+            if cost_cap > 0 and await _task_spent(db, task_id) >= cost_cap:
+                cost_capped = True
+                break
+            assign = assignments[chapter["_id"]]
+            neighbors = [assignments[c["_id"]]["variant"]["name"]
+                         for c in chapters[max(0, idx - 1):idx + 2]
+                         if c["_id"] != chapter["_id"]]
+            result_row = {"chapter_id": chapter["_id"],
+                          "chapter_number": chapter.get("chapter_number"),
+                          "round": round_no, "variant": assign["variant"]["name"],
+                          "published": chapter.get("status") == "PUBLISHED"}
+            try:
+                fresh = await db.col("chapters").find_one({"_id": chapter["_id"]})
+                out = await detemplate_agent(
+                    db, project_id=project_id, chapter=fresh,
+                    variant=assign["variant"],
+                    opening_style=assign["opening_style"],
+                    forbidden_openings=polished_openings,
+                    neighbor_variants=neighbors, round_no=round_no,
+                    task_id=task_id, call_limit_override=call_budget)
+                new_text = (out.get("content") or "").strip()
+                orig_words = count_cjk_words(fresh.get("content") or "")
+                new_words = count_cjk_words(new_text)
+                if not new_text or new_words < orig_words * 0.6 \
+                        or new_words > orig_words * 1.45:
+                    raise ValueError(
+                        f"润色稿字数异常（{orig_words}→{new_words}），保留原稿")
+                before_risk = platform_precheck.analyze_ai_flavor(
+                    fresh.get("content") or "")["risk_score"]
+                after_risk = platform_precheck.analyze_ai_flavor(new_text)["risk_score"]
+                if after_risk > before_risk + 15:
+                    raise ValueError(
+                        f"润色后AI味反而升高（{before_risk}→{after_risk}），保留原稿")
+                latest = await db.col("chapter_versions").find_one(
+                    {"chapter_id": chapter["_id"]}, sort=[("version_number", -1)])
+                new_ver_no = int((latest or {}).get("version_number")
+                                 or fresh.get("version_count") or 0) + 1
+                ver = await _add_version(
+                    db, chapter["_id"], project_id,
+                    chapter.get("chapter_number"), new_ver_no,
+                    fresh.get("title") or out.get("title") or "", new_text,
+                    "detemplate_polish", task_id,
+                    extra={"detemplate_round": round_no,
+                           "variant": assign["variant"]["name"],
+                           "opening_style": assign["opening_style"],
+                           "ai_risk_before": before_risk,
+                           "ai_risk_after": after_risk,
+                           "source_version": fresh.get("version_count"),
+                           "model_attribution": out.get("model_attribution")})
+                if ver.get("content") != new_text:
+                    raise ValueError("版本号被占用，润色稿未落库，保留原稿")
+                update = {"content": new_text,
+                          "word_count": new_words,
+                          "current_version_id": ver["_id"],
+                          "version_count": new_ver_no,
+                          "updated_at": now()}
+                if fresh.get("status") == "PUBLISHED":
+                    # 已发布章也落新版本，标记待作者去平台后台替换
+                    update["platform_replace_pending"] = True
+                    update["platform_replace_version"] = new_ver_no
+                    result_row["needs_platform_replace"] = True
+                await db.col("chapters").update_one(
+                    {"_id": chapter["_id"]}, {"$set": update})
+                polished_openings.append(_opening_sample(new_text))
+                result_row.update({"ok": True, "version_number": new_ver_no,
+                                   "ai_risk_before": before_risk,
+                                   "ai_risk_after": after_risk})
+            except (TaskPaused, TaskCancelled, LeaseLost):
+                raise
+            except Exception as e:  # 单章失败跳过不停批
+                logger.warning("detemplate chapter %s failed: %s",
+                               chapter.get("chapter_number"), e)
+                result_row.update({"ok": False, "error": str(e)[:300]})
+            cp["results"].append(result_row)
+            done_ids.add(chapter["_id"])
+            cp["done"][str(round_no)] = sorted(done_ids)
+            cp["progress_detail"] = {
+                "round": round_no, "max_rounds": max_rounds,
+                "done_in_round": len(done_ids), "total_in_round": total,
+                "scope": scope, "cost_cap": cost_cap,
+                "spent": await _task_spent(db, task_id),
+                "before": cp["before"]}
+            await _save_checkpoint(
+                db, task_id, cp, locked_by=worker_id,
+                execution_token=execution_token,
+                progress=int(90 * ((round_no - 1) + len(done_ids) / max(1, total))
+                             / max_rounds))
+        # 本轮结束重跑预检对比
+        pre = await publish_precheck(db, project_id)
+        readiness = pre["signing_readiness"]
+        cp["after_rounds"].append(
+            {"round": round_no, "score": readiness["score"],
+             "level": readiness["level"], "label": readiness["label"]})
+        await _save_checkpoint(db, task_id, cp, locked_by=worker_id,
+                               execution_token=execution_token)
+        if cost_capped or readiness["level"] == "green":
+            break
+        cp["round"] = round_no + 1
+    final = await publish_precheck(db, project_id)
+    readiness = final["signing_readiness"]
+    ok_rows = [r for r in cp["results"] if r.get("ok")]
+    result = {
+        "scope": scope, "rounds_run": len(cp["after_rounds"]),
+        "before": cp["before"],
+        "after": {"score": readiness["score"], "level": readiness["level"],
+                  "label": readiness["label"]},
+        "after_rounds": cp["after_rounds"],
+        "polished_count": len({r["chapter_id"] for r in ok_rows}),
+        "failed_count": len([r for r in cp["results"] if not r.get("ok")]),
+        "needs_platform_replace": sorted({
+            r["chapter_number"] for r in ok_rows
+            if r.get("needs_platform_replace")}),
+        "spent": await _task_spent(db, task_id), "cost_cap": cost_cap,
+        "cost_capped": cost_capped,
+        "reached_green": readiness["level"] == "green",
+        "note": ("就绪度已绿灯（预检不承诺平台过审）"
+                 if readiness["level"] == "green" else
+                 "未达绿灯：已达轮次/费用上限，剩余问题见发布预检修改清单"
+                 if cost_capped or len(cp["after_rounds"]) >= max_rounds else
+                 "未达绿灯，见发布预检修改清单"),
+    }
+    cp["stage"] = "done"
+    cp["result"] = result
+    await _save_checkpoint(db, task_id, cp, locked_by=worker_id,
+                           execution_token=execution_token,
+                           progress=100, result=result)
+    fresh = await db.col("agent_tasks").find_one({"_id": task_id})
+    expect = {}
+    if worker_id:
+        expect["locked_by"] = worker_id
+    if execution_token:
+        expect["execution_token"] = execution_token
+    if fresh and fresh.get("status") not in ("APPROVED", "FAILED"):
+        await db.transition_task(
+            fresh, "APPROVED",
+            f"去模板化批量润色完成：就绪度 {cp['before']['score']}→"
+            f"{readiness['score']}分（{readiness['label']}）",
+            expect=expect or None)
+    return result
+
+
+async def rollback_chapter_version(db: Database, chapter_id: str,
+                                   version_number: int) -> dict:
+    """回滚到指定历史版本（润色不满意时恢复，历史版本不删）。"""
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    if not chapter:
+        raise ValueError("章节不存在")
+    ver = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id, "version_number": int(version_number)})
+    if not ver:
+        raise ValueError(f"第{version_number}版不存在")
+    update = {"content": ver.get("content") or "",
+              "title": ver.get("title") or chapter.get("title"),
+              "word_count": count_cjk_words(ver.get("content") or ""),
+              "current_version_id": ver["_id"],
+              "version_count": int(version_number),
+              "updated_at": now()}
+    if chapter.get("status") == "PUBLISHED":
+        update["platform_replace_pending"] = True
+        update["platform_replace_version"] = int(version_number)
+    await db.col("chapters").update_one({"_id": chapter_id}, {"$set": update})
+    await db.log("去模板化润色",
+                 f"第{chapter.get('chapter_number')}章回滚到 v{version_number}",
+                 project_id=chapter.get("project_id"))
+    return await db.col("chapters").find_one({"_id": chapter_id})

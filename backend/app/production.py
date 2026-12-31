@@ -57,7 +57,8 @@ async def cancel_split_children(db: Database, parent_task_id: str | None) -> int
     return cancelled
 
 
-TASK_TYPES = ("write_chapter", "plan_novel", "publish_prepare", "write_short_story")
+TASK_TYPES = ("write_chapter", "plan_novel", "publish_prepare", "write_short_story",
+              "detemplate_polish")
 ACTIVE_TASK_STATUSES = ["PENDING", "RUNNING", "REVIEWING", "REVISING",
                         "APPROVED", "ARCHIVED", "PUBLISH_PENDING"]
 
@@ -92,6 +93,15 @@ def validate_task_payload(task_type: str, payload) -> dict:
                     any(not isinstance(x, str) or not x for x in ids):
                 raise ValueError("publish_prepare 载荷 chapter_ids 必须是章节 ID 字符串列表")
             out["chapter_ids"] = list(dict.fromkeys(ids))
+    elif task_type == "detemplate_polish":
+        if out.get("scope", "all") not in ("all", "first3", "first10", "unpublished"):
+            raise ValueError("detemplate_polish 载荷 scope 不合法")
+        mr = out.get("max_rounds", 2)
+        if isinstance(mr, bool) or not isinstance(mr, int) or not 1 <= mr <= 3:
+            raise ValueError("detemplate_polish 载荷 max_rounds 必须是 1-3 的整数")
+        cap = out.get("cost_cap", 0)
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap < 0:
+            raise ValueError("detemplate_polish 载荷 cost_cap 必须是非负数")
     return out
 
 

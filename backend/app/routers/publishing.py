@@ -16,6 +16,8 @@ from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
                           prepare_publish_job, publish_precheck,
                           precheck_report_markdown, rename_chapter_title,
                           zip_package)
+from ..detemplate import (estimate_detemplate, latest_detemplate,
+                          rollback_chapter_version, start_detemplate)
 from ..netguard import validate_http_url
 from ..utils import page_args, paged, serialize
 from ..volumes import chapter_volume_fields, project_volumes
@@ -43,6 +45,16 @@ class MarkFailedIn(BaseModel):
 
 class RenameTitleIn(BaseModel):
     title: str
+
+
+class DetemplateIn(BaseModel):
+    scope: str = "all"          # all=全书全改（含已发布）/first3/first10/unpublished
+    max_rounds: int = 2
+    cost_cap: float = 0         # 0=不设金额上限（仍受全局/项目上限）
+
+
+class RollbackVersionIn(BaseModel):
+    version_number: int
 
 
 @router.get("/projects/{project_id}/precheck")
@@ -84,6 +96,47 @@ async def rename_title(chapter_id: str, payload: RenameTitleIn,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(chapter), "章节已改名")
+
+
+@router.post("/projects/{project_id}/detemplate/estimate")
+async def detemplate_estimate(project_id: str, payload: DetemplateIn,
+                              db: Database = Depends(get_db)):
+    """去模板化批量润色费用预估（启动前给作者看）。"""
+    try:
+        return ok(await estimate_detemplate(
+            db, project_id, payload.scope, payload.max_rounds))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/detemplate/start")
+async def detemplate_start(project_id: str, payload: DetemplateIn,
+                           db: Database = Depends(get_db)):
+    """启动去模板化批量润色：默认全书全改，进度在任务 checkpoint。"""
+    try:
+        task = await start_detemplate(db, project_id, payload.scope,
+                                      payload.max_rounds, payload.cost_cap)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(task), "去模板化批量润色已启动，可在发布预检页看进度、暂停/续跑")
+
+
+@router.get("/projects/{project_id}/detemplate/latest")
+async def detemplate_latest(project_id: str, db: Database = Depends(get_db)):
+    task = await latest_detemplate(db, project_id)
+    return ok(serialize(task) if task else None)
+
+
+@router.post("/chapters/{chapter_id}/rollback-version")
+async def rollback_version(chapter_id: str, payload: RollbackVersionIn,
+                           db: Database = Depends(get_db)):
+    """润色不满意回滚到历史版本（历史不删，已发布章标记待后台替换）。"""
+    try:
+        chapter = await rollback_chapter_version(
+            db, chapter_id, payload.version_number)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(chapter), f"已回滚到 v{payload.version_number}")
 
 
 @router.post("/prepare")

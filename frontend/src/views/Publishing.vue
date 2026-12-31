@@ -68,35 +68,131 @@
             <el-button :loading="fixingTitles" :disabled="prechecking" @click="doFixTitles">一键改重复标题</el-button>
             <el-button @click="exportReport">导出扫描报告</el-button>
           </div>
+          <!-- 存量去模板化批量润色：默认全书全改（含已发布，落新版本待后台替换） -->
+          <div class="detemplate-box">
+            <div class="nf-card-title">存量去模板化批量润色</div>
+            <div class="toolbar">
+              <el-select v-model="detemplateScope" style="width: 220px">
+                <el-option label="全书全改（含已发布章）" value="all" />
+                <el-option label="前3章" value="first3" />
+                <el-option label="前10章" value="first10" />
+                <el-option label="全部未发布章" value="unpublished" />
+              </el-select>
+              <el-select v-model="detemplateRounds" style="width: 150px">
+                <el-option label="最多1轮" :value="1" />
+                <el-option label="最多2轮（未绿自动第二轮）" :value="2" />
+                <el-option label="最多3轮" :value="3" />
+              </el-select>
+              <el-input-number v-model="detemplateCostCap" :min="0" :step="10"
+                placeholder="费用上限（0=不限）" style="width: 190px" />
+              <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
+              <el-button type="primary" :loading="detemplateStarting"
+                :disabled="detemplateRunning" @click="startDetemplate">开始全书润色</el-button>
+              <el-button v-if="detemplateRunning && !detemplateTask?.paused"
+                @click="pauseDetemplate">暂停</el-button>
+              <el-button v-if="detemplateTask?.paused" type="success"
+                @click="resumeDetemplate">续跑</el-button>
+            </div>
+            <div v-if="detemplateEstimate" class="text-muted">
+              预估：{{ detemplateEstimate.chapter_count }}章
+              （含已发布{{ detemplateEstimate.published_count }}章，润后需去番茄后台替换）、
+              约{{ detemplateEstimate.estimated_calls }}次模型调用
+              <template v-if="detemplateEstimate.priced">
+                、约{{ detemplateEstimate.estimated_cost }}元（{{ detemplateEstimate.model_name }}）
+              </template>
+              。{{ detemplateEstimate.note }}
+            </div>
+            <template v-if="detemplateTask">
+              <el-progress :percentage="detemplateTask.progress || 0"
+                :status="detemplateTask.status === 'APPROVED' ? 'success' : detemplateTask.status === 'FAILED' ? 'exception' : undefined" />
+              <div class="text-muted">
+                状态：{{ detemplateTask.paused ? '已暂停（断点保留）' : labelOf(STATUS_LABELS, detemplateTask.status) }}
+                <template v-if="detemplateTask.checkpoint?.progress_detail">
+                  · 第{{ detemplateTask.checkpoint.progress_detail.round }}/{{ detemplateTask.checkpoint.progress_detail.max_rounds }}轮
+                  · 本轮 {{ detemplateTask.checkpoint.progress_detail.done_in_round }}/{{ detemplateTask.checkpoint.progress_detail.total_in_round }}章
+                  · 已花费 {{ detemplateTask.checkpoint.progress_detail.spent }}元
+                </template>
+                <template v-if="detemplateTask.checkpoint?.before">
+                  · 就绪度 {{ detemplateTask.checkpoint.before.score }}分
+                  <template v-if="detemplateTask.result?.after">
+                    → {{ detemplateTask.result.after.score }}分（{{ detemplateTask.result.after.label }}）
+                  </template>
+                </template>
+              </div>
+              <el-alert v-if="detemplateTask.result" :closable="false" style="margin-top:8px"
+                :type="detemplateTask.result.reached_green ? 'success' : 'warning'"
+                :title="`润色完成：改了${detemplateTask.result.polished_count}章，失败跳过${detemplateTask.result.failed_count}章，就绪度 ${detemplateTask.result.before?.score}→${detemplateTask.result.after?.score}分`"
+                :description="detemplateTask.result.note
+                  + ((detemplateTask.result.needs_platform_replace || []).length
+                    ? `。已发布章需去番茄后台替换：第${detemplateTask.result.needs_platform_replace.join('、')}章`
+                    : '')" />
+            </template>
+          </div>
           <template v-if="precheck">
-            <el-alert v-if="precheck.signing_readiness" :closable="false" style="margin-bottom:12px"
-              :type="precheck.signing_readiness.level === 'green' ? 'success' : precheck.signing_readiness.level === 'yellow' ? 'warning' : 'error'"
-              :title="`签约就绪度：${precheck.signing_readiness.label}（${precheck.signing_readiness.score}分）`"
-              :description="precheck.signing_readiness.advice + '。' + precheck.signing_readiness.disclaimer" />
+            <!-- 总标题吸顶常驻：就绪度非绿时绝不显示「预检通过」 -->
+            <el-alert class="precheck-conclusion" :closable="false"
+              :type="precheckConclusion.level === 'green' ? 'success' : precheckConclusion.level === 'yellow' ? 'warning' : 'error'"
+              :title="precheckConclusion.title"
+              :description="precheck.signing_readiness
+                ? precheck.signing_readiness.advice + '。' + precheck.signing_readiness.disclaimer
+                : '不合格项见下表'" />
+            <!-- 就绪度分数与证据单独成卡常驻，不进限高表格、不被滚动藏住 -->
+            <div v-if="precheck.signing_readiness" class="precheck-readiness-card">
+              <div class="precheck-readiness-head">
+                <span>签约就绪度</span>
+                <el-tag :type="precheck.signing_readiness.level === 'green' ? 'success' : precheck.signing_readiness.level === 'yellow' ? 'warning' : 'danger'">
+                  {{ precheck.signing_readiness.level === 'green' ? '绿灯' : precheck.signing_readiness.level === 'yellow' ? '黄灯' : '红灯' }}
+                  · {{ precheck.signing_readiness.score }}分 · {{ precheck.signing_readiness.label }}
+                </el-tag>
+              </div>
+              <ul class="precheck-evidence">
+                <li v-if="precheck.signing_readiness.ai_flavor">
+                  AI味/模板化风险 {{ precheck.signing_readiness.ai_flavor.risk_score }}分
+                  <template v-if="(precheck.signing_readiness.ai_flavor.evidence || []).length">
+                    ：{{ precheck.signing_readiness.ai_flavor.evidence.join('；') }}
+                  </template>
+                </li>
+                <li v-if="precheck.signing_readiness.opening">
+                  开篇专项 {{ precheck.signing_readiness.opening.score }}分
+                  <template v-if="(precheck.signing_readiness.opening.fixes || []).length">
+                    ：{{ precheck.signing_readiness.opening.fixes[0] }}
+                  </template>
+                </li>
+                <li v-if="(precheck.signing_readiness.worst_chapters || []).length">
+                  AI味最重章节：{{ precheck.signing_readiness.worst_chapters.slice(0, 3).map((w: any) => `第${w.chapter_number}章（风险${w.risk_score}）`).join('、') }}
+                </li>
+                <li v-for="(f, i) in (precheck.signing_readiness.fixes || []).slice(0, 3)" :key="i">
+                  [优先级{{ f.priority }}] {{ f.detail }}。处理：{{ f.action }}
+                </li>
+              </ul>
+            </div>
             <template v-if="(precheck.signing_readiness?.fixes || []).length">
               <div class="nf-card-title">平台预检修改清单（按优先级）</div>
-              <el-table :data="precheck.signing_readiness.fixes" size="small" max-height="320" style="margin-bottom:12px">
+              <el-table :data="precheck.signing_readiness.fixes" size="small" style="margin-bottom:12px">
                 <el-table-column label="优先级" width="80" prop="priority" />
-                <el-table-column label="问题（证据）" min-width="300" prop="detail" show-overflow-tooltip />
-                <el-table-column label="怎么改" min-width="300" prop="action" show-overflow-tooltip />
+                <el-table-column label="问题（证据）" min-width="300" prop="detail" />
+                <el-table-column label="怎么改" min-width="300" prop="action" />
               </el-table>
             </template>
-            <el-alert :type="precheck.all_passed ? 'success' : 'error'" :closable="false"
-              :title="precheck.all_passed ? '预检通过' : '预检未通过，不合格项见下表'" style="margin-bottom:12px" />
-            <el-table :data="precheck.items || []" size="small" max-height="420">
+            <div class="nf-card-title">硬伤与签约检查清单（签约就绪度置顶）</div>
+            <el-table :data="sortedPrecheckItems" size="small">
               <el-table-column label="检查项" width="180" prop="label" />
               <el-table-column label="结果" width="90">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.ok ? 'success' : row.level === 'warning' ? 'warning' : 'danger'">
-                    {{ row.ok ? '通过' : row.level === 'warning' ? '警告' : '不通过' }}
+                  <el-tag size="small" :type="row.key === 'signing_readiness'
+                      ? (row.readiness_level === 'green' ? 'success' : row.readiness_level === 'yellow' ? 'warning' : 'danger')
+                      : row.ok ? 'success' : row.level === 'warning' ? 'warning' : 'danger'">
+                    {{ row.key === 'signing_readiness'
+                      ? (row.readiness_level === 'green' ? '绿灯' : row.readiness_level === 'yellow' ? '黄灯' : '红灯')
+                      : row.ok ? '通过' : row.level === 'warning' ? '警告' : '不通过' }}
                   </el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="详情" min-width="320" prop="detail" show-overflow-tooltip />
+              <el-table-column label="详情" min-width="320" prop="detail" />
             </el-table>
             <template v-if="(precheck.duplicate_title_groups || []).length">
               <div class="nf-card-title mt-12">重复标题改名建议（保留最早章）</div>
-              <el-table :data="renameRows" size="small" max-height="420">
+              <el-table :data="renameRows" size="small">
                 <el-table-column label="章节" width="90">
                   <template #default="{ row }">第{{ row.chapter_number }}章</template>
                 </el-table-column>
@@ -112,7 +208,7 @@
             </template>
             <template v-if="(precheck.repair_suggestions || []).length">
               <div class="nf-card-title mt-12">修复提示（保留哪章、改哪章、情节怎么改）</div>
-              <el-table :data="precheck.repair_suggestions" size="small" max-height="420">
+              <el-table :data="precheck.repair_suggestions" size="small">
                 <el-table-column label="章节" width="90">
                   <template #default="{ row }">第{{ row.chapter_number }}章</template>
                 </el-table-column>
@@ -341,7 +437,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post, downloadBlob } from '../api'
 import { fmtTime, itemsOf, publishText } from '../format'
@@ -399,7 +495,109 @@ const prechecking = ref(false)
 const fixingTitles = ref(false)
 const renameRows = computed(() => (precheck.value?.duplicate_title_groups || [])
   .flatMap((g: any) => g.rename_suggestions || []))
+// 签约项置顶（旧数据排最后会被表格滚动藏住，前端再兜底排一次）
+const sortedPrecheckItems = computed(() => {
+  const items = [...(precheck.value?.items || [])]
+  return items.sort((a: any, b: any) =>
+    (a.key === 'signing_readiness' ? 0 : 1) - (b.key === 'signing_readiness' ? 0 : 1))
+})
+// 总标题以签约就绪度为准：非绿绝不显示「预检通过」（后端 conclusion 优先，旧数据前端推导）
+const precheckConclusion = computed(() => {
+  const p = precheck.value || {}
+  if (p.conclusion?.title) return p.conclusion
+  const r = p.signing_readiness || {}
+  const hardPassed = p.hard_passed ?? !(p.items || []).some(
+    (i: any) => !i.ok && i.level === 'error')
+  const lamp = r.level === 'green' ? '绿灯' : r.level === 'yellow' ? '黄灯' : '红灯'
+  if (!hardPassed) {
+    return { level: 'red', title: `预检未通过：有硬伤不合格项，签约就绪度${lamp}（${r.score ?? 0}分，${r.label || '未就绪'}）` }
+  }
+  if (r.level === 'yellow') {
+    return { level: 'yellow', title: `硬伤检查通过，但签约就绪度黄灯（${r.score}分，${r.label}）：改完再申请，别浪费签约机会` }
+  }
+  if (r.level !== 'green') {
+    return { level: 'red', title: `硬伤检查通过，但签约就绪度红灯（${r.score ?? 0}分，${r.label || '未就绪'}）：别申请，先按修改清单整改` }
+  }
+  return { level: 'green', title: `预检通过：硬伤检查与签约就绪度均绿灯（${r.score}分，${r.label}）` }
+})
 const renamingId = ref('')
+// 去模板化批量润色
+const detemplateScope = ref('all')
+const detemplateRounds = ref(2)
+const detemplateCostCap = ref(0)
+const detemplateEstimate = ref<any>(null)
+const detemplateEstimating = ref(false)
+const detemplateStarting = ref(false)
+const detemplateTask = ref<any>(null)
+let detemplateTimer: any = null
+const detemplateRunning = computed(() =>
+  ['PENDING', 'RUNNING', 'REVIEWING', 'REVISING'].includes(detemplateTask.value?.status))
+function detemplatePayload() {
+  return { scope: detemplateScope.value, max_rounds: detemplateRounds.value,
+           cost_cap: detemplateCostCap.value || 0 }
+}
+async function estimateDetemplate() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  detemplateEstimating.value = true
+  try {
+    detemplateEstimate.value = await post(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/estimate`,
+      detemplatePayload())
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { detemplateEstimating.value = false }
+}
+async function loadDetemplateLatest() {
+  if (!precheckProjectId.value) return
+  try {
+    detemplateTask.value = await get(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/latest`)
+  } catch (e) { /* 拦截器已提示 */ }
+  if (detemplateRunning.value && !detemplateTimer) {
+    detemplateTimer = setInterval(async () => {
+      await loadDetemplateLatest()
+      if (!detemplateRunning.value) {
+        clearInterval(detemplateTimer); detemplateTimer = null
+        doPrecheck()
+      }
+    }, 5000)
+  }
+}
+async function startDetemplate() {
+  if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
+  if (!detemplateEstimate.value) await estimateDetemplate()
+  const est = detemplateEstimate.value
+  try {
+    await ElMessageBox.confirm(
+      `将润色${est?.chapter_count ?? ''}章（含已发布${est?.published_count ?? 0}章，落新版本、需去番茄后台替换），`
+      + `最多${detemplateRounds.value}轮，未达绿灯自动针对性再润；`
+      + (est?.priced ? `预估约${est.estimated_cost}元，` : '模型未配单价估不出金额，')
+      + (detemplateCostCap.value ? `费用上限${detemplateCostCap.value}元。` : '未设费用上限。')
+      + '进度可暂停续跑，单章失败跳过。确认开始？',
+      '开始去模板化批量润色',
+      { type: 'warning', confirmButtonText: '确认开始', cancelButtonText: '取消' })
+  } catch (e) { return }
+  detemplateStarting.value = true
+  try {
+    detemplateTask.value = await post(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/start`,
+      detemplatePayload())
+    ElMessage.success('去模板化批量润色已启动')
+    loadDetemplateLatest()
+  } catch (e) { /* 拦截器已提示 */ }
+  finally { detemplateStarting.value = false }
+}
+async function pauseDetemplate() {
+  if (!detemplateTask.value?._id) return
+  await post(`/api/tasks/${detemplateTask.value._id}/pause`, {})
+  ElMessage.success('已请求暂停，当前章完成后停在断点')
+  loadDetemplateLatest()
+}
+async function resumeDetemplate() {
+  if (!detemplateTask.value?._id) return
+  await post(`/api/tasks/${detemplateTask.value._id}/resume`, {})
+  ElMessage.success('已续跑')
+  loadDetemplateLatest()
+}
 function recordUrl(row: any): string {
   return String(row?.external_url || row?.url || '')
 }
@@ -502,7 +700,7 @@ function loadTab() {
   if (tab.value === 'jobs') loadJobs()
   else if (tab.value === 'precheck') {
     if (!precheckProjectId.value) precheckProjectId.value = store.currentProjectId
-    if (precheckProjectId.value) doPrecheck()
+    if (precheckProjectId.value) { doPrecheck(); loadDetemplateLatest() }
   } else loadRecords()
 }
 
@@ -671,6 +869,7 @@ watch(
   },
 )
 
+onUnmounted(() => { if (detemplateTimer) clearInterval(detemplateTimer) })
 onMounted(() => {
   store.loadProjects()
   if (store.currentProjectId) {
@@ -682,3 +881,35 @@ onMounted(() => {
   loadRecords()
 })
 </script>
+
+<style scoped>
+/* 预检总标题吸顶常驻，滚动看表格时就绪度黄/红灯不被滚出视野 */
+.precheck-conclusion {
+  position: sticky;
+  top: -18px;
+  z-index: 20;
+  margin-bottom: 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.precheck-readiness-card {
+  border: 1px solid var(--nf-border, #e4e7ed);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+}
+.precheck-readiness-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.detemplate-box { border: 1px solid var(--nf-border, #e4e7ed); border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; }
+.precheck-evidence {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+</style>

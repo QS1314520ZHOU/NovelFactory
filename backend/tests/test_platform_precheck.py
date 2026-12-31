@@ -1,6 +1,9 @@
 """平台预检回归：签约/投稿被拒后的 AI 味与开篇检测。"""
+from pathlib import Path
+
 from app import platform_precheck as pp
 from app.checks import quality_heuristics
+from app.publishing import precheck_conclusion, precheck_report_markdown
 from app.short_story import build_submission_package
 
 CLICHE = ("他不禁心中一震，嘴角微微上扬，眼中闪过一丝精光。就在这时，"
@@ -80,3 +83,56 @@ def test_structure_fingerprint_same_skeleton():
     assert r["same_structure_ratio"] >= 0.4 and r["evidence"]
     readiness = pp.signing_readiness(chapters)
     assert any(f["kind"] == "same_structure" for f in readiness["fixes"])
+
+
+def test_precheck_conclusion_non_green_never_says_passed():
+    """2026-12-31 实证：硬伤全绿但就绪度黄灯，标题显「预检通过」误导作者。"""
+    yellow = precheck_conclusion(
+        True, {"level": "yellow", "score": 62, "label": "改完再申请"})
+    assert yellow["level"] == "yellow" and not yellow["all_passed"]
+    assert "硬伤检查通过，但签约就绪度黄灯（62分" in yellow["title"]
+    assert not yellow["title"].startswith("预检通过")
+    red = precheck_conclusion(
+        True, {"level": "red", "score": 30, "label": "未就绪，别申请"})
+    assert red["level"] == "red" and not red["all_passed"]
+    assert "硬伤检查通过，但签约就绪度红灯（30分" in red["title"]
+    green = precheck_conclusion(
+        True, {"level": "green", "score": 88, "label": "可尝试申请"})
+    assert green["all_passed"] and green["title"].startswith("预检通过")
+    hard_fail = precheck_conclusion(
+        False, {"level": "green", "score": 88, "label": "可尝试申请"})
+    assert not hard_fail["all_passed"]
+    assert hard_fail["title"].startswith("预检未通过")
+
+
+def test_precheck_report_conclusion_and_readiness_first():
+    report = {
+        "chapter_count": 3, "hard_passed": True, "all_passed": False,
+        "signing_readiness": {"level": "yellow", "score": 62,
+                              "label": "改完再申请", "advice": "改完再申请",
+                              "disclaimer": "不承诺过审", "fixes": []},
+        "items": [{"key": "signing_readiness", "label": "签约就绪度（平台预检）",
+                   "ok": False, "level": "warning", "detail": "黄灯"},
+                  {"key": "duplicate_titles", "label": "章节标题全书唯一",
+                   "ok": True, "level": "ok", "detail": "无重复标题"}],
+        "repair_suggestions": []}
+    md = precheck_report_markdown(report, "测试书")
+    assert "硬伤检查通过，但签约就绪度黄灯" in md
+    assert "预检结论：通过" not in md
+    assert md.index("签约就绪度（平台预检）") < md.index("预检清单")
+
+
+def test_publishing_precheck_ui_not_misleading():
+    """前端静态回归：总标题吸顶、证据卡常驻、签约项置顶、无误导标题。"""
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/Publishing.vue").read_text(encoding="utf-8")
+    assert "precheck.all_passed ? '预检通过'" not in vue
+    assert "硬伤检查通过，但签约就绪度黄灯" in vue
+    assert "硬伤检查通过，但签约就绪度红灯" in vue
+    assert "precheck-conclusion" in vue and "position: sticky" in vue
+    assert "precheck-readiness-card" in vue
+    assert "sortedPrecheckItems" in vue
+    # 预检清单/修改清单不再限高藏行
+    precheck_section = vue.split('name="precheck"')[1].split('name="records"')[0]
+    assert 'max-height="420"' not in precheck_section
+    assert 'max-height="320"' not in precheck_section

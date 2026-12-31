@@ -19,7 +19,7 @@ STATUS_LABELS_CN = {
 }
 TASK_TYPE_LABELS_CN = {
     "write_chapter": "章节生产", "plan_novel": "整本策划", "publish_prepare": "发布包准备",
-    "write_short_story": "短故事生产",
+    "write_short_story": "短故事生产", "detemplate_polish": "去模板化批量润色",
 }
 SETTING_LABELS_CN = {
     "worker_concurrency": "全局并发任务数", "project_concurrency": "单项目并发任务数",
@@ -137,7 +137,9 @@ def serialize(doc: Any) -> Any:
                 # 只下发检查点摘要，不回全文（正文/pending_issues 等体积大且含内部状态）
                 out["checkpoint"] = {ck: serialize(v.get(ck)) for ck in
                             ("stage", "round", "rework_count", "current_version_number",
-                             "current_title", "memory_version", "split_to_chapter")
+                             "current_title", "memory_version", "split_to_chapter",
+                             # 去模板化批量润色进度（前端常驻可见）
+                             "progress_detail", "before", "after_rounds", "result")
                             if v.get(ck) is not None}
                 continue
             key = "id" if k == "_id" else k

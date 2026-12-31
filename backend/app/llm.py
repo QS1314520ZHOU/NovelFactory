@@ -467,7 +467,8 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                    project_id: str | None = None, task_id: str | None = None,
                    json_mode: bool = False, temperature: float | None = None,
                    max_tokens: int | None = None, model_id: str | None = None,
-                   max_models: int = 3, tools: list[dict] | None = None) -> dict:
+                   max_models: int = 3, tools: list[dict] | None = None,
+                   call_limit_override: int | None = None) -> dict:
     """调用模型并自动重试/切换备用模型。返回 content 与调用元数据。"""
     settings = await db.get_settings()
     if temperature is None:
@@ -483,7 +484,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
     # 中文约 1 字/token 以上，按 chars/1 估；取链上最贵模型（软上限，见文档）
     estimate = max((_cost(c, prompt_chars, int(max_tokens)) for c in chain), default=0.0)
     # 单任务调用上限（含失败尝试）：按 model_usage 已记录次数计数
-    call_limit = int(settings.get("max_llm_calls_per_task") or 0)
+    call_limit = int(call_limit_override) if call_limit_override else int(settings.get("max_llm_calls_per_task") or 0)
     errors: list[str] = []
     fallback_from: str | None = None
     fallback_from_name: str | None = None

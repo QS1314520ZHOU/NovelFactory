@@ -690,7 +690,8 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
                               ctx: dict, task_id: str | None, temperature: float,
                               word_min: int, fallback_title: str,
                               word_max: int = 0,
-                              model_id: str | None = None) -> tuple[str, str, dict]:
+                              model_id: str | None = None,
+                              call_limit_override: int | None = None) -> tuple[str, str, dict]:
     """纯文本正文调用：截断或字数不足时续写拼接，不整章重来。最多续写 3 次。
 
     解析失败/空正文重试一次；续写失败保留已有草稿交审查判定，不整章丢弃。
@@ -702,7 +703,8 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
         res = await call_llm(db, task_type=task_type, agent="writer", messages=messages,
                              project_id=ctx["project_id"], task_id=task_id,
                              temperature=temperature, max_tokens=8192,
-                             model_id=model_id)
+                             model_id=model_id,
+                             call_limit_override=call_limit_override)
         calls.append(res)
         try:
             title, content = parse_plain_chapter(res["content"], fallback_title)
@@ -740,6 +742,7 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
                                  messages=cont_messages, project_id=ctx["project_id"],
                                  task_id=task_id, temperature=temperature,
                                  model_id=model_id,
+                                 call_limit_override=call_limit_override,
                                  max_tokens=min(8192, max(1024, remaining * 2)))
             calls.append(res)
             _t, more = parse_plain_chapter(res["content"], title, allow_title=False)
@@ -845,6 +848,60 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
             "model_attribution": attribution_from_result(
                 res, agent="writer", task_type="chapter_revise",
                 stage="polish" if polish else "revision")}
+
+
+
+async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
+                           variant: dict, opening_style: str,
+                           forbidden_openings: list[str],
+                           neighbor_variants: list[str], round_no: int,
+                           task_id: str | None,
+                           call_limit_override: int | None = None) -> dict:
+    """存量去模板化润色：保留剧情事实/人物/伏笔，只换表达与结构骨架。"""
+    settings = await db.get_settings()
+    word_max = int(settings.get("word_count_max", 6000) or 6000)
+    orig_words = count_cjk_words(chapter.get("content") or "")
+    word_min = max(800, int(orig_words * 0.75))
+    system = ("【任务:detemplate_polish】你是中文网络小说主笔，做存量章节去模板化润色。"
+              "铁律：剧情事实、人物关系、已发生事件、伏笔、时间线、结局走向一律不变，"
+              "不新增关键设定、不删关键事件；只换叙事结构、句式、段落节奏与细节表达。"
+              "所有内容必须原创。" + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
+    forbidden = "；".join(f"「{o}」" for o in forbidden_openings[:12]) or "无"
+    user = (
+        f"第{chapter.get('chapter_number')}章《{chapter.get('title') or ''}》"
+        f"（去模板化第{round_no}轮）\n"
+        f"【本章指定结构变体】{variant['name']}：{variant['structure']}\n"
+        f"【爽点/兑现方式】{variant['payoff']}（与相邻章不同构，相邻章用的是："
+        f"{'、'.join(neighbor_variants) or '无'}，本章不得与相邻章同骨架）\n"
+        f"【章首切入】{opening_style}；章首句式全书不雷同，禁止与这些已有章首同句式：{forbidden}\n"
+        "【语言要求】删套话（不禁/心中一震/嘴角微微上扬/眼中闪过一丝/深吸一口气/"
+        "就在这时/与此同时/仿佛/宛如等）；句长长短交错、段落长短不一，不要整齐划一；"
+        "对白口语化带人物口头禅；加具体生活细节与可核对的数字；"
+        "章末换一种收尾方式，不要总结式收尾。\n"
+        f"【原文】\n{chapter.get('content') or ''}\n"
+        "输出润色后的完整正文（不要只给片段），标题保持原标题，"
+        "必须从第一句完整写起，字数与原文接近（±25%）。")
+    ctx = {"project_id": project_id,
+           "chapter_number": chapter.get("chapter_number")}
+    title, content, res = await _call_plain_chapter(
+        db, task_type="chapter_revise", system=system, user=user, ctx=ctx,
+        task_id=task_id, temperature=0.9, word_min=word_min,
+        word_max=max(word_max, int(orig_words * 1.3)),
+        fallback_title=chapter.get("title") or f"第{chapter.get('chapter_number')}章",
+        call_limit_override=call_limit_override)
+    if not content:
+        raise LLMJsonError("去模板化润色返回了空正文")
+    await log_agent_run(
+        db, project_id=project_id, task_id=task_id, agent="writer",
+        status="success",
+        input_summary=f"第{chapter.get('chapter_number')}章去模板化润色第{round_no}轮（{variant['name']}）",
+        output={"title": title, "word_count": count_cjk_words(content),
+                "variant": variant["name"]},
+        llm=res, extra={"stage": "detemplate", "round": round_no})
+    return {"title": title, "content": content, "llm": res,
+            "model_attribution": attribution_from_result(
+                res, agent="writer", task_type="chapter_revise",
+                stage="detemplate")}
 
 
 QUALITY_DIMS = [("plot_advance", "情节推进"), ("character", "人物表现"), ("language", "语言自然度"),
