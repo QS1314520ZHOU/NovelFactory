@@ -56,61 +56,96 @@
           <el-tag size="small" :type="guardTagType">{{ scoreGuard?.status_cn || '加载中' }}</el-tag>
         </div>
         <template v-if="guardPoints.length">
-          <div class="nf-grid-2">
+          <div class="nf-grid-2 guard-layout">
             <EChart :option="guardOption" height="260px" />
-            <div>
-              <p>
-                近{{ scoreGuard.trend.recent_window }}章均分
-                <b>{{ scoreGuard.trend.recent_avg ?? '—' }}</b>
-                <span v-if="scoreGuard.trend.prior_avg != null">
-                  ，此前均分 {{ scoreGuard.trend.prior_avg }}
-                  （{{ scoreGuard.trend.mean_drop > 0 ? '下降' : '变化' }} {{ scoreGuard.trend.mean_drop }} 分）
-                </span>
-                ；当前连降 {{ scoreGuard.trend.decline_run }} 章
-              </p>
+            <div class="guard-panel">
+              <div class="guard-metrics">
+                <div class="guard-metric">
+                  <div class="guard-metric-label">近{{ scoreGuard.trend.recent_window }}章均分</div>
+                  <div class="guard-metric-value">{{ scoreGuard.trend.recent_avg ?? '—' }}</div>
+                </div>
+                <div class="guard-metric">
+                  <div class="guard-metric-label">此前均分</div>
+                  <div class="guard-metric-value">{{ scoreGuard.trend.prior_avg ?? '—' }}</div>
+                  <div v-if="scoreGuard.trend.prior_avg != null" class="guard-metric-sub"
+                       :class="{ 'is-drop': scoreGuard.trend.mean_drop > 0 }">
+                    {{ scoreGuard.trend.mean_drop > 0 ? '下降' : '变化' }} {{ scoreGuard.trend.mean_drop }} 分
+                  </div>
+                </div>
+                <div class="guard-metric">
+                  <div class="guard-metric-label">连降章数</div>
+                  <div class="guard-metric-value">{{ scoreGuard.trend.decline_run }}<span class="guard-metric-unit">章</span></div>
+                </div>
+                <div class="guard-metric">
+                  <div class="guard-metric-label">守卫状态</div>
+                  <div class="guard-metric-value guard-metric-status">
+                    <span class="guard-chip" :class="`is-${guardTagType}`">{{ scoreGuard?.status_cn || '加载中' }}</span>
+                  </div>
+                </div>
+              </div>
+
               <template v-if="guardEvent">
-                <p>
-                  <b>触发：</b>{{ guardEvent.triggers?.map((t: any) => t.label).join('；') }}
-                  （策略等级 {{ guardEvent.level }}）
-                </p>
-                <p><b>诊断结论：</b>{{ guardEvent.diagnosis?.conclusion }}</p>
-                <p>
-                  <b>已应用策略：</b>{{ guardEvent.strategy?.actions?.map((a: any) => a.label).join('、') }}
-                </p>
-                <p>
-                  <b>应用章节：</b>{{ guardEvent.strategy?.applied_chapters?.length
-                    ? guardEvent.strategy.applied_chapters.map((n: number) => `第${n}章`).join('、')
-                    : '下一章生产时自动应用' }}
-                  <span v-if="guardEvent.strategy?.anchor">
-                    ；风格锚点第{{ guardEvent.strategy.anchor.chapter_number }}章
-                    （{{ guardEvent.strategy.anchor.total }} 分）
-                  </span>
-                </p>
-                <p>
-                  <b>观察结果：</b>{{ guardObservationText }}
-                </p>
+                <div class="guard-section">
+                  <div class="guard-section-title">
+                    触发原因
+                    <span class="guard-level">策略等级 {{ guardEvent.level }}</span>
+                  </div>
+                  <div class="guard-tags">
+                    <span v-for="t in guardEvent.triggers || []" :key="t.label" class="guard-chip is-warning">
+                      {{ t.label }}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="guard-section">
+                  <div class="guard-section-title">诊断结论</div>
+                  <p v-if="guardEvent.diagnosis?.conclusion" class="guard-conclusion">
+                    {{ guardEvent.diagnosis.conclusion }}
+                  </p>
+                  <ul v-if="guardEvent.diagnosis?.causes?.length" class="guard-causes">
+                    <li v-for="row in guardEvent.diagnosis.causes" :key="row.label">
+                      <span class="guard-chip guard-chip-small"
+                            :class="row.level === '主要可能' ? 'is-danger' : row.level === '可能' ? 'is-warning' : 'is-info'">
+                        {{ row.level }}
+                      </span>
+                      <span class="guard-cause-label">{{ row.label }}</span>
+                      <span class="guard-cause-evidence">{{ row.conclusion }}</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div class="guard-section">
+                  <div class="guard-section-title">已应用策略</div>
+                  <div class="guard-tags">
+                    <span v-for="a in guardEvent.strategy?.actions || []" :key="a.label" class="guard-chip is-success">
+                      {{ a.label }}
+                    </span>
+                  </div>
+                </div>
+
+                <dl class="guard-rows">
+                  <div>
+                    <dt>应用章节</dt>
+                    <dd>
+                      {{ guardEvent.strategy?.applied_chapters?.length
+                        ? guardEvent.strategy.applied_chapters.map((n: number) => `第${n}章`).join('、')
+                        : '下一章生产时自动应用' }}
+                      <span v-if="guardEvent.strategy?.anchor" class="guard-row-sub">
+                        风格锚点：第{{ guardEvent.strategy.anchor.chapter_number }}章（{{ guardEvent.strategy.anchor.total }} 分）
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>观察结果</dt>
+                    <dd>{{ guardObservationText }}</dd>
+                  </div>
+                </dl>
               </template>
-              <p v-else class="text-muted">
-                未触发守卫。连续{{ scoreGuard.settings?.decline_chapters }}章下降、或近
-                {{ scoreGuard.settings?.mean_window }}章均分下降
-                {{ scoreGuard.settings?.mean_drop_threshold }}分时自动诊断并切换策略。
+              <p v-else class="guard-normal">
+                分数走势正常，未触发守卫。
               </p>
             </div>
           </div>
-          <el-table v-if="guardEvent?.diagnosis?.causes?.length"
-                    :data="guardEvent.diagnosis.causes" size="small" style="margin-top: 8px">
-            <el-table-column label="可能原因" width="150" prop="label" />
-            <el-table-column label="判断" width="100">
-              <template #default="{ row }">
-                <el-tag size="small" :type="row.level === '主要可能' ? 'danger' : row.level === '可能' ? 'warning' : 'info'">
-                  {{ row.level }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="证据与结论" min-width="260">
-              <template #default="{ row }">{{ row.conclusion }}</template>
-            </el-table-column>
-          </el-table>
         </template>
         <EmptyHint v-else text="暂无章节分数数据，归档章节后显示趋势" />
       </div>
@@ -718,3 +753,55 @@ onMounted(() => {
 
 onBeforeUnmount(stopPoll)
 </script>
+
+<style scoped>
+.guard-layout { align-items: start; }
+.guard-panel { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.guard-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.guard-metric {
+  border: 1px solid var(--nf-border); border-radius: 6px;
+  padding: 10px 12px; min-width: 0; background: #fbfcfe;
+}
+.guard-metric-label { font-size: 12px; color: #7b8497; white-space: nowrap; }
+.guard-metric-value { font-size: 22px; font-weight: 700; color: #1f2937; margin-top: 4px; line-height: 1.2; }
+.guard-metric-unit { font-size: 12px; font-weight: 400; color: #7b8497; margin-left: 2px; }
+.guard-metric-sub { font-size: 12px; color: #7b8497; margin-top: 2px; }
+.guard-metric-sub.is-drop { color: #c45656; }
+.guard-metric-status { font-size: 14px; padding-top: 3px; }
+.guard-section-title {
+  font-size: 13px; font-weight: 600; color: #333a4d; margin-bottom: 8px;
+  display: flex; align-items: center; gap: 8px;
+}
+.guard-level { font-size: 12px; font-weight: 400; color: #7b8497; }
+.guard-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.guard-chip {
+  display: inline-block; border: 1px solid; border-radius: 4px;
+  font-size: 12px; line-height: 1.5; padding: 3px 9px; overflow-wrap: anywhere;
+}
+.guard-chip-small { padding: 1px 7px; }
+.guard-chip.is-warning { color: #9a6206; background: #fdf6ec; border-color: #f0d9ae; }
+.guard-chip.is-success { color: #2f7d32; background: #f0f9eb; border-color: #c2e7b0; }
+.guard-chip.is-danger { color: #b23a3a; background: #fef0f0; border-color: #f3c2c2; }
+.guard-chip.is-info { color: #5b6478; background: #f4f6fa; border-color: #d8dee9; }
+.guard-conclusion { margin: 0; font-size: 13px; line-height: 1.7; color: #333a4d; }
+.guard-causes { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.guard-causes li { display: flex; align-items: baseline; gap: 8px; font-size: 13px; line-height: 1.6; min-width: 0; }
+.guard-causes .guard-chip { flex: none; }
+.guard-cause-label { flex: none; font-weight: 600; color: #333a4d; }
+.guard-cause-evidence { color: #5b6478; min-width: 0; overflow-wrap: anywhere; }
+.guard-rows { margin: 0; border-top: 1px solid var(--nf-border); }
+.guard-rows > div {
+  display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px;
+  padding: 9px 0; border-bottom: 1px solid var(--nf-border);
+  font-size: 13px; line-height: 1.6;
+}
+.guard-rows dt { color: #7b8497; }
+.guard-rows dd { margin: 0; color: #333a4d; overflow-wrap: anywhere; }
+.guard-row-sub { display: block; color: #7b8497; font-size: 12px; }
+.guard-normal { margin: 0; font-size: 13px; color: #5b6478; }
+@media (max-width: 640px) {
+  .guard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .guard-causes li { flex-wrap: wrap; }
+  .guard-cause-evidence { flex-basis: 100%; }
+}
+</style>
