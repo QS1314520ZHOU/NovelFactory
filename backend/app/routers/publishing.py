@@ -51,6 +51,7 @@ class DetemplateIn(BaseModel):
     scope: str = "all"          # all=全书全改（含已发布）/first3/first10/unpublished
     max_rounds: int = 2
     cost_cap: float = 0         # 0=不设金额上限（仍受全局/项目上限）
+    model_id: str | None = None  # 空=自动优先快模型（Flash类）
 
 
 class RollbackVersionIn(BaseModel):
@@ -104,7 +105,8 @@ async def detemplate_estimate(project_id: str, payload: DetemplateIn,
     """去模板化批量润色费用预估（启动前给作者看）。"""
     try:
         return ok(await estimate_detemplate(
-            db, project_id, payload.scope, payload.max_rounds))
+            db, project_id, payload.scope, payload.max_rounds,
+            model_id=payload.model_id))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -115,7 +117,8 @@ async def detemplate_start(project_id: str, payload: DetemplateIn,
     """启动去模板化批量润色：默认全书全改，进度在任务 checkpoint。"""
     try:
         task = await start_detemplate(db, project_id, payload.scope,
-                                      payload.max_rounds, payload.cost_cap)
+                                      payload.max_rounds, payload.cost_cap,
+                                      model_id=payload.model_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(serialize(task), "去模板化批量润色已启动，可在发布预检页看进度、暂停/续跑")

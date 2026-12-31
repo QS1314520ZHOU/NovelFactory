@@ -856,7 +856,8 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
                            forbidden_openings: list[str],
                            neighbor_variants: list[str], round_no: int,
                            task_id: str | None,
-                           call_limit_override: int | None = None) -> dict:
+                           call_limit_override: int | None = None,
+                           model_id: str | None = None) -> dict:
     """存量去模板化润色：保留剧情事实/人物/伏笔，只换表达与结构骨架。"""
     settings = await db.get_settings()
     word_max = int(settings.get("word_count_max", 6000) or 6000)
@@ -884,11 +885,11 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
     ctx = {"project_id": project_id,
            "chapter_number": chapter.get("chapter_number")}
     title, content, res = await _call_plain_chapter(
-        db, task_type="chapter_revise", system=system, user=user, ctx=ctx,
+        db, task_type="detemplate_polish", system=system, user=user, ctx=ctx,
         task_id=task_id, temperature=0.9, word_min=word_min,
         word_max=max(word_max, int(orig_words * 1.3)),
         fallback_title=chapter.get("title") or f"第{chapter.get('chapter_number')}章",
-        call_limit_override=call_limit_override)
+        call_limit_override=call_limit_override, model_id=model_id)
     if not content:
         raise LLMJsonError("去模板化润色返回了空正文")
     await log_agent_run(
@@ -900,7 +901,7 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
         llm=res, extra={"stage": "detemplate", "round": round_no})
     return {"title": title, "content": content, "llm": res,
             "model_attribution": attribution_from_result(
-                res, agent="writer", task_type="chapter_revise",
+                res, agent="writer", task_type="detemplate_polish",
                 stage="detemplate")}
 
 

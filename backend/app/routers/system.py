@@ -37,6 +37,7 @@ TASK_TYPES = [
     {"key": "scene_plan", "label": "场景计划"},
     {"key": "chapter_draft", "label": "主笔正文创作"},
     {"key": "chapter_revise", "label": "返工修订"},
+    {"key": "detemplate_polish", "label": "去模板化批量润色（建议快模型）"},
     {"key": "quality_review", "label": "质量审查"},
     {"key": "originality_review", "label": "原创性审查"},
     {"key": "compliance_review", "label": "合规审查"},

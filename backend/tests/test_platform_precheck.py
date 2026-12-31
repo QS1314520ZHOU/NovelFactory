@@ -123,15 +123,17 @@ def test_precheck_report_conclusion_and_readiness_first():
 
 
 def test_publishing_precheck_ui_not_misleading():
-    """前端静态回归：总标题吸顶、证据卡常驻、签约项置顶、无误导标题。"""
+    """前端静态回归：就绪度大卡常驻、指标卡、证据折叠、无误导标题。"""
     vue = (Path(__file__).resolve().parents[2]
            / "frontend/src/views/Publishing.vue").read_text(encoding="utf-8")
     assert "precheck.all_passed ? '预检通过'" not in vue
     assert "硬伤检查通过，但签约就绪度黄灯" in vue
     assert "硬伤检查通过，但签约就绪度红灯" in vue
-    assert "precheck-conclusion" in vue and "position: sticky" in vue
-    assert "precheck-readiness-card" in vue
-    assert "sortedPrecheckItems" in vue
+    # 2026-12-31 UI重做：就绪度大卡+分数环+指标小卡+修改卡片折叠证据
+    assert "readiness-hero" in vue and "score-ring" in vue
+    assert "metric-grid" in vue and "readinessMetrics" in vue
+    assert "fix-card" in vue and "evidence-fold" in vue
+    assert "check-grid" in vue and "hardCheckItems" in vue
     # 预检清单/修改清单不再限高藏行
     precheck_section = vue.split('name="precheck"')[1].split('name="records"')[0]
     assert 'max-height="420"' not in precheck_section

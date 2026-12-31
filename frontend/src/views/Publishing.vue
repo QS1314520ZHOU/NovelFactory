@@ -69,61 +69,108 @@
             <el-button @click="exportReport">导出扫描报告</el-button>
           </div>
           <!-- 存量去模板化批量润色：默认全书全改（含已发布，落新版本待后台替换） -->
-          <div class="detemplate-box">
-            <div class="nf-card-title">存量去模板化批量润色</div>
-            <div class="toolbar">
-              <el-select v-model="detemplateScope" style="width: 220px">
-                <el-option label="全书全改（含已发布章）" value="all" />
-                <el-option label="前3章" value="first3" />
-                <el-option label="前10章" value="first10" />
-                <el-option label="全部未发布章" value="unpublished" />
-              </el-select>
-              <el-select v-model="detemplateRounds" style="width: 150px">
-                <el-option label="最多1轮" :value="1" />
-                <el-option label="最多2轮（未绿自动第二轮）" :value="2" />
-                <el-option label="最多3轮" :value="3" />
-              </el-select>
-              <label class="detemplate-cost-cap">
+          <section class="detemplate-box">
+            <div class="section-head">
+              <div>
+                <h3>存量去模板化批量润色</h3>
+                <p>逐章换结构与开场句式，保留剧情；已发布章落新版本，完成后去番茄后台替换。</p>
+              </div>
+              <el-tag v-if="detemplateRunning" type="warning" effect="plain">润色进行中</el-tag>
+            </div>
+            <div class="detemplate-form">
+              <label class="field">
+                <span>润色范围</span>
+                <el-select v-model="detemplateScope">
+                  <el-option label="全书全改（含已发布章）" value="all" />
+                  <el-option label="前3章" value="first3" />
+                  <el-option label="前10章" value="first10" />
+                  <el-option label="全部未发布章" value="unpublished" />
+                </el-select>
+              </label>
+              <label class="field">
+                <span>润色轮次</span>
+                <el-select v-model="detemplateRounds">
+                  <el-option label="最多1轮" :value="1" />
+                  <el-option label="最多2轮（未绿自动第二轮）" :value="2" />
+                  <el-option label="最多3轮" :value="3" />
+                </el-select>
+              </label>
+              <label class="field">
+                <span>润色模型（默认快模型）</span>
+                <el-select v-model="detemplateModelId" clearable
+                  placeholder="自动优先快模型（Flash类）">
+                  <el-option v-for="m in detemplateModels" :key="m._id"
+                    :label="`${m.name || m.model_name}（${m.model_name}）`"
+                    :value="m._id" />
+                </el-select>
+              </label>
+              <label class="field">
                 <span>费用上限（元，0=不限）</span>
                 <el-input-number v-model="detemplateCostCap" :min="0" :step="10"
-                  aria-label="费用上限（元，0表示不限）" style="width: 170px" />
+                  aria-label="费用上限（元，0表示不限）" />
               </label>
-              <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
-              <el-button type="primary" :loading="detemplateStarting"
-                :disabled="detemplateRunning" @click="startDetemplate">开始全书润色</el-button>
-              <el-button v-if="detemplateRunning && !detemplateTask?.paused"
-                @click="pauseDetemplate">暂停</el-button>
-              <el-button v-if="detemplateTask?.paused" type="success"
-                @click="resumeDetemplate">续跑</el-button>
+              <div class="detemplate-actions">
+                <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
+                <el-button type="primary" :loading="detemplateStarting"
+                  :disabled="detemplateRunning" @click="startDetemplate">开始全书润色</el-button>
+                <el-button v-if="detemplateRunning && !detemplateTask?.paused"
+                  @click="pauseDetemplate">暂停</el-button>
+                <el-button v-if="detemplateTask?.paused" type="success"
+                  @click="resumeDetemplate">续跑</el-button>
+              </div>
             </div>
-            <div class="text-muted">费用上限填 0 表示本次润色不设金额上限（仍受全局/项目费用上限约束）；填正数则花费达到该金额后停止。</div>
-            <div v-if="detemplateEstimate" class="text-muted">
-              预估：{{ detemplateEstimate.chapter_count }}章
-              （含已发布{{ detemplateEstimate.published_count }}章，润后需去番茄后台替换）、
-              约{{ detemplateEstimate.estimated_calls }}次模型调用
-              <template v-if="detemplateEstimate.priced">
-                、约{{ detemplateEstimate.estimated_cost }}元（{{ detemplateEstimate.model_name }}）
-              </template>
-              。{{ detemplateEstimate.note }}
+            <p class="field-note">费用上限填 0 表示本次润色不设金额上限（仍受全局/项目费用上限约束）；填正数则花费达到该金额后停止。</p>
+            <div v-if="detemplateEstimate" class="estimate-strip">
+              <span><b>{{ detemplateEstimate.chapter_count }}</b> 章</span>
+              <span>已发布 <b>{{ detemplateEstimate.published_count }}</b> 章需后台替换</span>
+              <span>约 <b>{{ detemplateEstimate.estimated_calls }}</b> 次模型调用</span>
+              <span v-if="detemplateEstimate.priced">约 <b>{{ detemplateEstimate.estimated_cost }} 元</b></span>
+              <span v-else>模型未配单价，估不出金额</span>
+              <span v-if="detemplateEstimate.model_name">
+                模型 <b>{{ detemplateEstimate.model_name }}</b>（{{ detemplateEstimate.model_source }}）
+              </span>
+              <span v-if="detemplateEstimate.avg_chapter_seconds">
+                单章约 <b>{{ fmtDuration(detemplateEstimate.avg_chapter_seconds) }}</b>
+                · {{ detemplateEstimate.concurrency }}路并发预计 {{ fmtDuration(detemplateEstimate.eta_seconds) }}
+              </span>
+              <span v-else>暂无该模型历史耗时，跑几章后显示预计剩余</span>
             </div>
             <template v-if="detemplateTask">
-              <el-progress :percentage="detemplateTask.progress || 0"
-                :status="detemplateTask.status === 'APPROVED' ? 'success' : detemplateTask.status === 'FAILED' ? 'exception' : undefined" />
-              <div class="text-muted">
-                状态：{{ detemplateTask.paused ? '已暂停（断点保留）' : labelOf(STATUS_LABELS, detemplateTask.status) }}
-                <template v-if="detemplateTask.checkpoint?.progress_detail">
-                  · 第{{ detemplateTask.checkpoint.progress_detail.round }}/{{ detemplateTask.checkpoint.progress_detail.max_rounds }}轮
-                  · 本轮 {{ detemplateTask.checkpoint.progress_detail.done_in_round }}/{{ detemplateTask.checkpoint.progress_detail.total_in_round }}章
-                  · 已花费 {{ detemplateTask.checkpoint.progress_detail.spent }}元
-                </template>
-                <template v-if="detemplateTask.checkpoint?.before">
-                  · 就绪度 {{ detemplateTask.checkpoint.before.score }}分
-                  <template v-if="detemplateTask.result?.after">
-                    → {{ detemplateTask.result.after.score }}分（{{ detemplateTask.result.after.label }}）
-                  </template>
-                </template>
+              <div class="task-strip">
+                <el-progress :percentage="detemplatePercent"
+                  :format="() => `${detemplatePercent.toFixed(1)}%`"
+                  :status="detemplateTask.status === 'APPROVED' ? 'success' : detemplateTask.status === 'FAILED' ? 'exception' : undefined" />
+                <div class="task-meta">
+                  <span>{{ detemplateTask.paused ? '已暂停（断点保留）' : labelOf(STATUS_LABELS, detemplateTask.status) }}</span>
+                  <span v-if="detemplateDetail">
+                    第{{ detemplateDetail.round }}/{{ detemplateDetail.max_rounds }}轮 ·
+                    已完成 {{ detemplateDetail.done_in_round }}/{{ detemplateDetail.total_in_round }}章 ·
+                    已花费 {{ detemplateDetail.spent }}元
+                  </span>
+                  <span v-if="(detemplateDetail?.active_chapters || []).length" class="current-chapter">
+                    并发润色中（{{ detemplateDetail.concurrency || 1 }}路）：
+                    {{ detemplateDetail.active_chapters.map((a: any) => `第${a.chapter_number}章`).join('、') }}
+                  </span>
+                  <span v-else-if="detemplateDetail?.current_chapter_number" class="current-chapter">
+                    正在润色第{{ detemplateDetail.current_chapter_number }}章
+                    · 本章已用 {{ fmtDuration(currentElapsedSeconds) }}
+                  </span>
+                  <span v-if="detemplateDetail?.remaining_in_round != null">
+                    本轮还剩 {{ detemplateDetail.remaining_in_round }}章
+                  </span>
+                  <span v-if="detemplateDetail?.avg_chapter_seconds">
+                    平均每章 {{ fmtDuration(detemplateDetail.avg_chapter_seconds) }}
+                    <template v-if="detemplateDetail.eta_seconds">· 本轮预计还需 {{ fmtDuration(detemplateDetail.eta_seconds) }}</template>
+                  </span>
+                  <span v-if="detemplateTask.checkpoint?.before">
+                    就绪度 {{ detemplateTask.checkpoint.before.score }}分
+                    <template v-if="detemplateTask.result?.after">
+                      → {{ detemplateTask.result.after.score }}分（{{ detemplateTask.result.after.label }}）
+                    </template>
+                  </span>
+                </div>
               </div>
-              <el-alert v-if="detemplateTask.result" :closable="false" style="margin-top:8px"
+              <el-alert v-if="detemplateTask.result" :closable="false" class="result-alert"
                 :type="detemplateTask.result.reached_green ? 'success' : 'warning'"
                 :title="`润色完成：改了${detemplateTask.result.polished_count}章，失败跳过${detemplateTask.result.failed_count}章，就绪度 ${detemplateTask.result.before?.score}→${detemplateTask.result.after?.score}分`"
                 :description="detemplateTask.result.note
@@ -131,95 +178,132 @@
                     ? `。已发布章需去番茄后台替换：第${detemplateTask.result.needs_platform_replace.join('、')}章`
                     : '')" />
             </template>
-          </div>
+          </section>
+
           <template v-if="precheck">
-            <!-- 总标题吸顶常驻：就绪度非绿时绝不显示「预检通过」 -->
-            <el-alert class="precheck-conclusion" :closable="false"
-              :type="precheckConclusion.level === 'green' ? 'success' : precheckConclusion.level === 'yellow' ? 'warning' : 'error'"
-              :title="precheckConclusion.title"
-              :description="precheck.signing_readiness
-                ? precheck.signing_readiness.advice + '。' + precheck.signing_readiness.disclaimer
-                : '不合格项见下表'" />
-            <!-- 就绪度分数与证据单独成卡常驻，不进限高表格、不被滚动藏住 -->
-            <div v-if="precheck.signing_readiness" class="precheck-readiness-card">
-              <div class="precheck-readiness-head">
-                <span>签约就绪度</span>
-                <el-tag :type="precheck.signing_readiness.level === 'green' ? 'success' : precheck.signing_readiness.level === 'yellow' ? 'warning' : 'danger'">
-                  {{ precheck.signing_readiness.level === 'green' ? '绿灯' : precheck.signing_readiness.level === 'yellow' ? '黄灯' : '红灯' }}
-                  · {{ precheck.signing_readiness.score }}分 · {{ precheck.signing_readiness.label }}
-                </el-tag>
+            <!-- 就绪度大卡：结论一眼可见，非绿绝不显示「预检通过」 -->
+            <section v-if="readiness" class="readiness-hero" :class="`is-${readiness.level}`">
+              <div class="score-ring" :aria-label="`签约就绪度${readiness.score}分`">
+                <svg viewBox="0 0 84 84" role="img">
+                  <circle class="ring-track" cx="42" cy="42" r="34" />
+                  <circle class="ring-value" cx="42" cy="42" r="34"
+                    :stroke-dasharray="scoreRing.dash" />
+                </svg>
+                <div class="score-center">
+                  <strong>{{ readiness.score }}</strong>
+                  <span>就绪度</span>
+                </div>
               </div>
-              <ul class="precheck-evidence">
-                <li v-if="precheck.signing_readiness.ai_flavor">
-                  AI味/模板化风险 {{ precheck.signing_readiness.ai_flavor.risk_score }}分
-                  <template v-if="(precheck.signing_readiness.ai_flavor.evidence || []).length">
-                    ：{{ precheck.signing_readiness.ai_flavor.evidence.join('；') }}
-                  </template>
-                </li>
-                <li v-if="precheck.signing_readiness.opening">
-                  开篇专项 {{ precheck.signing_readiness.opening.score }}分
-                  <template v-if="(precheck.signing_readiness.opening.fixes || []).length">
-                    ：{{ precheck.signing_readiness.opening.fixes[0] }}
-                  </template>
-                </li>
-                <li v-if="(precheck.signing_readiness.worst_chapters || []).length">
-                  AI味最重章节：{{ precheck.signing_readiness.worst_chapters.slice(0, 3).map((w: any) => `第${w.chapter_number}章（风险${w.risk_score}）`).join('、') }}
-                </li>
-                <li v-for="(f, i) in (precheck.signing_readiness.fixes || []).slice(0, 3)" :key="i">
-                  [优先级{{ f.priority }}] {{ f.detail }}。处理：{{ f.action }}
-                </li>
-              </ul>
-            </div>
-            <template v-if="(precheck.signing_readiness?.fixes || []).length">
-              <div class="nf-card-title">平台预检修改清单（按优先级）</div>
-              <el-table :data="precheck.signing_readiness.fixes" size="small" style="margin-bottom:12px">
-                <el-table-column label="优先级" width="80" prop="priority" />
-                <el-table-column label="问题（证据）" min-width="300" prop="detail" />
-                <el-table-column label="怎么改" min-width="300" prop="action" />
-              </el-table>
-            </template>
-            <div class="nf-card-title">硬伤与签约检查清单（签约就绪度置顶）</div>
-            <el-table :data="sortedPrecheckItems" size="small">
-              <el-table-column label="检查项" width="180" prop="label" />
-              <el-table-column label="结果" width="90">
-                <template #default="{ row }">
-                  <el-tag size="small" :type="row.key === 'signing_readiness'
-                      ? (row.readiness_level === 'green' ? 'success' : row.readiness_level === 'yellow' ? 'warning' : 'danger')
-                      : row.ok ? 'success' : row.level === 'warning' ? 'warning' : 'danger'">
-                    {{ row.key === 'signing_readiness'
-                      ? (row.readiness_level === 'green' ? '绿灯' : row.readiness_level === 'yellow' ? '黄灯' : '红灯')
-                      : row.ok ? '通过' : row.level === 'warning' ? '警告' : '不通过' }}
+              <div class="readiness-main">
+                <div class="readiness-title-row">
+                  <h3>签约就绪度 · {{ readinessLamp }}</h3>
+                  <el-tag :type="readiness.level === 'green' ? 'success' : readiness.level === 'yellow' ? 'warning' : 'danger'">
+                    {{ readiness.label }}
                   </el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column label="详情" min-width="320" prop="detail" />
-            </el-table>
-            <template v-if="(precheck.duplicate_title_groups || []).length">
-              <div class="nf-card-title mt-12">重复标题改名建议（保留最早章）</div>
-              <el-table :data="renameRows" size="small">
-                <el-table-column label="章节" width="90">
-                  <template #default="{ row }">第{{ row.chapter_number }}章</template>
-                </el-table-column>
-                <el-table-column label="原标题" min-width="200" prop="old_title" show-overflow-tooltip />
-                <el-table-column label="建议标题" min-width="220" prop="suggested_title" show-overflow-tooltip />
-                <el-table-column label="操作" width="170">
-                  <template #default="{ row }">
-                    <span v-if="row.published" class="muted">已发布，去番茄后台改</span>
-                    <el-button v-else size="small" type="primary" text :loading="renamingId === row.chapter_id" :disabled="!!renamingId" @click="doRename(row)">按建议改名</el-button>
-                  </template>
-                </el-table-column>
-              </el-table>
-            </template>
-            <template v-if="(precheck.repair_suggestions || []).length">
-              <div class="nf-card-title mt-12">修复提示（保留哪章、改哪章、情节怎么改）</div>
-              <el-table :data="precheck.repair_suggestions" size="small">
-                <el-table-column label="章节" width="90">
-                  <template #default="{ row }">第{{ row.chapter_number }}章</template>
-                </el-table-column>
-                <el-table-column label="问题" min-width="260" prop="detail" show-overflow-tooltip />
-                <el-table-column label="处理" min-width="300" prop="action" show-overflow-tooltip />
-              </el-table>
-            </template>
+                </div>
+                <p class="readiness-conclusion">{{ precheckConclusion.title }}</p>
+                <p class="readiness-advice">{{ readiness.advice }}</p>
+                <details class="disclaimer">
+                  <summary>预检说明</summary>
+                  <p>{{ readiness.disclaimer }}</p>
+                </details>
+              </div>
+            </section>
+            <el-alert v-else :closable="false" type="error" :title="precheckConclusion.title" />
+
+            <div v-if="readiness" class="metric-grid">
+              <div v-for="m in readinessMetrics" :key="m.label" class="metric-card" :class="`is-${m.level}`">
+                <span class="metric-label">{{ m.label }}</span>
+                <strong>{{ m.value }}</strong>
+                <span class="metric-hint">{{ m.hint }}</span>
+              </div>
+            </div>
+            <div v-if="(readiness?.worst_chapters || []).length" class="worst-strip">
+              <span>AI味最重</span>
+              <el-tag v-for="w in readiness.worst_chapters.slice(0, 3)" :key="w.chapter_number"
+                type="warning" effect="plain">
+                第{{ w.chapter_number }}章 · 风险{{ w.risk_score }}
+              </el-tag>
+            </div>
+
+            <section v-if="(readiness?.fixes || []).length" class="precheck-section">
+              <div class="section-head compact">
+                <h3>修改清单</h3>
+                <span>{{ readiness.fixes.length }} 项 · 按优先级</span>
+              </div>
+              <div class="fix-grid">
+                <article v-for="(f, i) in readiness.fixes" :key="i" class="fix-card">
+                  <div class="fix-head">
+                    <el-tag size="small" :type="f.priority === 1 ? 'danger' : 'warning'">
+                      优先级{{ f.priority }}
+                    </el-tag>
+                    <h4>{{ fixTitle(f) }}</h4>
+                  </div>
+                  <p class="fix-action">{{ f.action }}</p>
+                  <details class="evidence-fold">
+                    <summary>查看证据</summary>
+                    <p>{{ f.detail }}</p>
+                  </details>
+                </article>
+              </div>
+            </section>
+
+            <section class="precheck-section">
+              <div class="section-head compact">
+                <h3>硬伤检查</h3>
+                <span>{{ hardCheckItems.filter((i: any) => i.ok).length }}/{{ hardCheckItems.length }} 通过</span>
+              </div>
+              <div class="check-grid">
+                <div v-for="item in hardCheckItems" :key="item.key" class="check-card"
+                  :class="item.ok ? 'is-ok' : item.level === 'warning' ? 'is-warn' : 'is-bad'">
+                  <span class="check-dot" />
+                  <div>
+                    <div class="check-title">
+                      <span>{{ item.label }}</span>
+                      <el-tag size="small" :type="item.ok ? 'success' : item.level === 'warning' ? 'warning' : 'danger'">
+                        {{ item.ok ? '通过' : item.level === 'warning' ? '警告' : '不通过' }}
+                      </el-tag>
+                    </div>
+                    <p>{{ item.detail }}</p>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section v-if="renameRows.length" class="precheck-section">
+              <div class="section-head compact"><h3>重复标题改名建议</h3><span>保留最早章</span></div>
+              <div class="rename-list">
+                <div v-for="row in renameRows" :key="row.chapter_id" class="rename-row">
+                  <span class="chapter-chip">第{{ row.chapter_number }}章</span>
+                  <div class="rename-titles">
+                    <span>{{ row.old_title }}</span>
+                    <span class="rename-arrow">→</span>
+                    <strong>{{ row.suggested_title }}</strong>
+                  </div>
+                  <span v-if="row.published" class="muted">已发布，去番茄后台改</span>
+                  <el-button v-else size="small" type="primary" text
+                    :loading="renamingId === row.chapter_id" :disabled="!!renamingId"
+                    @click="doRename(row)">按建议改名</el-button>
+                </div>
+              </div>
+            </section>
+
+            <section v-if="(precheck.repair_suggestions || []).length" class="precheck-section">
+              <div class="section-head compact"><h3>修复提示</h3><span>{{ precheck.repair_suggestions.length }} 处</span></div>
+              <div class="fix-grid">
+                <article v-for="(row, i) in precheck.repair_suggestions" :key="i" class="fix-card">
+                  <div class="fix-head">
+                    <span class="chapter-chip">第{{ row.chapter_number }}章</span>
+                    <h4>{{ row.kind === 'plot_repeat' ? '情节重复' : '待修复' }}</h4>
+                  </div>
+                  <p class="fix-action">{{ row.action }}</p>
+                  <details class="evidence-fold">
+                    <summary>查看证据</summary>
+                    <p>{{ row.detail }}</p>
+                  </details>
+                </article>
+              </div>
+            </section>
           </template>
           <EmptyHint v-else text="选项目后点全书扫描：签约就绪度、AI味/模板化、开篇钩子、重复标题、情节重复一次查清；红灯别浪费签约机会" />
         </div>
@@ -524,11 +608,48 @@ const precheckConclusion = computed(() => {
   }
   return { level: 'green', title: `预检通过：硬伤检查与签约就绪度均绿灯（${r.score}分，${r.label}）` }
 })
+const readiness = computed(() => precheck.value?.signing_readiness || null)
+const readinessLamp = computed(() => readiness.value?.level === 'green' ? '绿灯'
+  : readiness.value?.level === 'yellow' ? '黄灯' : '红灯')
+const scoreRing = computed(() => {
+  const score = Math.max(0, Math.min(100, Number(readiness.value?.score || 0)))
+  const c = 2 * Math.PI * 34
+  return { dash: `${(score / 100) * c} ${c}` }
+})
+const readinessMetrics = computed(() => {
+  const r = readiness.value || {}
+  const fp = r.structure_fingerprint || {}
+  const openingDups = (r.structure?.opening_duplicates || [])
+    .reduce((n: number, g: any) => n + (g.chapters?.length || 0), 0)
+  const pct = (v: any) => v == null ? '—' : `${Math.round(Number(v) * 100)}%`
+  return [
+    { label: 'AI味风险', value: r.ai_flavor ? `${r.ai_flavor.risk_score}分` : '—',
+      hint: r.ai_flavor?.level === 'red' ? '风险高' : r.ai_flavor?.level === 'yellow' ? '中等' : '较低',
+      level: r.ai_flavor?.level || 'green' },
+    { label: '开篇专项', value: r.opening ? `${r.opening.score}分` : '—',
+      hint: r.opening?.level === 'green' ? '钩子达标' : '需加强', level: r.opening?.level || 'green' },
+    { label: '结构同构', value: pct(fp.same_structure_ratio),
+      hint: fp.dominant_type ? `主骨架「${fp.dominant_type}」` : '未分类',
+      level: (fp.same_structure_ratio || 0) >= 0.7 ? 'red' : (fp.same_structure_ratio || 0) >= 0.4 ? 'yellow' : 'green' },
+    { label: '章首雷同', value: `${openingDups}章`,
+      hint: openingDups ? '同句式开场' : '无明显雷同',
+      level: openingDups >= 8 ? 'red' : openingDups >= 3 ? 'yellow' : 'green' },
+  ]
+})
+const hardCheckItems = computed(() => sortedPrecheckItems.value
+  .filter((i: any) => i.key !== 'signing_readiness'))
+const FIX_TITLES: Record<string, string> = {
+  ai_flavor: 'AI味 / 模板化', opening: '开篇钩子', structure: '章首章末雷同',
+  same_structure: '全书结构同构', duplicate_title: '重复标题', plot_repeat: '情节重复',
+}
+function fixTitle(f: any) { return FIX_TITLES[f?.kind] || '待修改项' }
 const renamingId = ref('')
 // 去模板化批量润色
 const detemplateScope = ref('all')
 const detemplateRounds = ref(2)
 const detemplateCostCap = ref(0)
+const detemplateModelId = ref('')
+const detemplateModels = ref<any[]>([])
 const detemplateEstimate = ref<any>(null)
 const detemplateEstimating = ref(false)
 const detemplateStarting = ref(false)
@@ -536,9 +657,39 @@ const detemplateTask = ref<any>(null)
 let detemplateTimer: any = null
 const detemplateRunning = computed(() =>
   ['PENDING', 'RUNNING', 'REVIEWING', 'REVISING'].includes(detemplateTask.value?.status))
+const detemplateDetail = computed(() => detemplateTask.value?.checkpoint?.progress_detail || null)
+const detemplatePercent = computed(() => {
+  const d = detemplateDetail.value
+  if (d?.percent != null) return Math.min(100, Number(d.percent) || 0)
+  if (d?.total_in_round) {
+    return Math.round(900 * ((d.round - 1) + d.done_in_round / d.total_in_round)
+      / Math.max(1, d.max_rounds)) / 10
+  }
+  return Math.min(100, Number(detemplateTask.value?.progress) || 0)
+})
+const nowTick = ref(Date.now())
+let tickTimer: any = null
+const currentElapsedSeconds = computed(() => {
+  const d = detemplateDetail.value
+  if (!d?.current_started_at) return Number(d?.current_elapsed_seconds) || 0
+  return Math.max(0, Math.floor((nowTick.value - Date.parse(d.current_started_at)) / 1000))
+})
+function fmtDuration(sec: any) {
+  const n = Math.max(0, Math.round(Number(sec) || 0))
+  if (n < 60) return `${n}秒`
+  const m = Math.floor(n / 60)
+  return m < 60 ? `${m}分${n % 60}秒` : `${Math.floor(m / 60)}小时${m % 60}分`
+}
 function detemplatePayload() {
   return { scope: detemplateScope.value, max_rounds: detemplateRounds.value,
-           cost_cap: detemplateCostCap.value || 0 }
+           cost_cap: detemplateCostCap.value || 0,
+           model_id: detemplateModelId.value || null }
+}
+async function loadDetemplateModels() {
+  try {
+    const data: any = await get('/api/models')
+    detemplateModels.value = (data?.items || []).filter((m: any) => m.enabled !== false)
+  } catch (e) { /* 拦截器已提示 */ }
 }
 async function estimateDetemplate() {
   if (!precheckProjectId.value) { ElMessage.warning('先选择项目'); return }
@@ -563,7 +714,7 @@ async function loadDetemplateLatest() {
         clearInterval(detemplateTimer); detemplateTimer = null
         doPrecheck()
       }
-    }, 5000)
+    }, 3000)
   }
 }
 async function startDetemplate() {
@@ -704,6 +855,7 @@ function loadTab() {
   if (tab.value === 'jobs') loadJobs()
   else if (tab.value === 'precheck') {
     if (!precheckProjectId.value) precheckProjectId.value = store.currentProjectId
+    loadDetemplateModels()
     if (precheckProjectId.value) { doPrecheck(); loadDetemplateLatest() }
   } else loadRecords()
 }
@@ -873,8 +1025,12 @@ watch(
   },
 )
 
-onUnmounted(() => { if (detemplateTimer) clearInterval(detemplateTimer) })
+onUnmounted(() => {
+  if (detemplateTimer) clearInterval(detemplateTimer)
+  if (tickTimer) clearInterval(tickTimer)
+})
 onMounted(() => {
+  tickTimer = setInterval(() => { nowTick.value = Date.now() }, 1000)
   store.loadProjects()
   if (store.currentProjectId) {
     jobFilter.project_id = store.currentProjectId
@@ -887,34 +1043,97 @@ onMounted(() => {
 </script>
 
 <style scoped>
-/* 预检总标题吸顶常驻，滚动看表格时就绪度黄/红灯不被滚出视野 */
-.precheck-conclusion {
-  position: sticky;
-  top: -18px;
-  z-index: 20;
-  margin-bottom: 12px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+.section-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:14px; }
+.section-head h3 { margin:0; font-size:15px; font-weight:600; }
+.section-head p { margin:4px 0 0; color:#7b8497; font-size:13px; line-height:1.5; }
+.section-head.compact { align-items:center; margin:0 0 12px; }
+.section-head.compact span { color:#7b8497; font-size:13px; white-space:nowrap; }
+
+/* 润色表单：标签齐全、控件对齐 */
+.detemplate-box { border:1px solid var(--nf-border); border-radius:10px; padding:16px; margin:14px 0; background:#fbfcfe; }
+.detemplate-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; align-items:end; }
+.field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.field > span { font-size:13px; color:#5b6478; font-weight:600; }
+.field :deep(.el-select), .field :deep(.el-input-number) { width:100%; }
+.detemplate-actions { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:8px; }
+.detemplate-actions :deep(.el-button) { margin-left:0; }
+.field-note { margin:10px 0 0; font-size:12px; color:#8a93a6; }
+.estimate-strip { display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:12px; padding:10px 12px; border-radius:8px; background:#eef5ff; color:#41506b; font-size:13px; }
+.task-strip { margin-top:14px; }
+.current-chapter { color:#b45309; font-weight:600; }
+.task-meta { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:8px; color:#7b8497; font-size:13px; }
+.result-alert { margin-top:12px; }
+
+/* 就绪度大卡 */
+.readiness-hero { display:flex; gap:20px; align-items:center; padding:20px; margin:14px 0 12px; border:1px solid var(--nf-border); border-left:4px solid #94a3b8; border-radius:12px; background:#fff; }
+.readiness-hero.is-green { border-left-color:#22c55e; background:#f7fdf9; }
+.readiness-hero.is-yellow { border-left-color:#f59e0b; background:#fffaf0; }
+.readiness-hero.is-red { border-left-color:#ef4444; background:#fff7f7; }
+.score-ring { position:relative; width:104px; height:104px; flex:0 0 104px; }
+.score-ring svg { width:104px; height:104px; transform:rotate(-90deg); }
+.score-ring circle { fill:none; stroke-width:9; }
+.ring-track { stroke:#e8edf5; }
+.ring-value { stroke:#94a3b8; stroke-linecap:round; }
+.is-green .ring-value { stroke:#22c55e; }
+.is-yellow .ring-value { stroke:#f59e0b; }
+.is-red .ring-value { stroke:#ef4444; }
+.score-center { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.score-center strong { font-size:28px; line-height:1; font-weight:700; }
+.score-center span { margin-top:5px; font-size:12px; color:#7b8497; }
+.readiness-main { min-width:0; flex:1; }
+.readiness-title-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+.readiness-title-row h3 { margin:0; font-size:18px; font-weight:700; }
+.readiness-conclusion { margin:10px 0 0; font-size:15px; line-height:1.6; font-weight:600; }
+.readiness-advice { margin:6px 0 0; color:#5b6478; font-size:13px; line-height:1.6; }
+.disclaimer { margin-top:8px; color:#8a93a6; font-size:12px; }
+.disclaimer summary, .evidence-fold summary { cursor:pointer; width:fit-content; }
+.disclaimer p { margin:6px 0 0; line-height:1.6; }
+
+/* 指标小卡 */
+.metric-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.metric-card { display:flex; flex-direction:column; gap:4px; padding:14px 16px; border:1px solid var(--nf-border); border-top:3px solid #94a3b8; border-radius:10px; background:#fff; min-width:0; }
+.metric-card.is-green { border-top-color:#22c55e; }
+.metric-card.is-yellow { border-top-color:#f59e0b; }
+.metric-card.is-red { border-top-color:#ef4444; }
+.metric-label { font-size:13px; color:#7b8497; }
+.metric-card strong { font-size:24px; line-height:1.2; font-weight:700; overflow-wrap:anywhere; }
+.metric-hint { font-size:12px; color:#8a93a6; overflow-wrap:anywhere; }
+.worst-strip { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:13px; color:#5b6478; }
+
+/* 修改清单与检查网格 */
+.precheck-section { margin-top:20px; }
+.fix-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.fix-card { border:1px solid var(--nf-border); border-radius:10px; padding:14px 16px; background:#fff; min-width:0; }
+.fix-head { display:flex; align-items:center; gap:9px; min-width:0; }
+.fix-head h4 { margin:0; font-size:14px; font-weight:600; overflow-wrap:anywhere; }
+.fix-action { margin:10px 0 0; font-size:13px; line-height:1.65; color:#3d465c; overflow-wrap:anywhere; }
+.evidence-fold { margin-top:10px; padding-top:10px; border-top:1px dashed #e4e9f2; font-size:13px; color:#7b8497; }
+.evidence-fold p { margin:8px 0 0; line-height:1.7; overflow-wrap:anywhere; }
+.check-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.check-card { display:flex; gap:10px; padding:12px 14px; border:1px solid var(--nf-border); border-radius:10px; background:#fff; min-width:0; }
+.check-dot { width:9px; height:9px; border-radius:50%; margin-top:6px; flex:0 0 9px; background:#94a3b8; }
+.check-card.is-ok .check-dot { background:#22c55e; }
+.check-card.is-warn .check-dot { background:#f59e0b; }
+.check-card.is-bad .check-dot { background:#ef4444; }
+.check-card > div { min-width:0; flex:1; }
+.check-title { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:14px; font-weight:600; }
+.check-card p { margin:5px 0 0; font-size:13px; line-height:1.55; color:#7b8497; overflow-wrap:anywhere; }
+.rename-list { display:flex; flex-direction:column; gap:8px; }
+.rename-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:11px 14px; border:1px solid var(--nf-border); border-radius:10px; background:#fff; }
+.chapter-chip { padding:3px 9px; border-radius:999px; background:#eef2f8; color:#526078; font-size:12px; font-weight:600; white-space:nowrap; }
+.rename-titles { display:flex; align-items:center; flex-wrap:wrap; gap:8px; flex:1; min-width:220px; font-size:13px; overflow-wrap:anywhere; }
+.rename-arrow { color:#9aa4b8; }
+
+@media (max-width: 900px) {
+  .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .detemplate-form { grid-template-columns:1fr 1fr; }
+  .field:last-of-type { grid-column:1/-1; }
 }
-.precheck-readiness-card {
-  border: 1px solid var(--nf-border, #e4e7ed);
-  border-radius: 8px;
-  padding: 12px 16px;
-  margin-bottom: 12px;
-}
-.precheck-readiness-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-weight: 600;
-  margin-bottom: 8px;
-}
-.detemplate-box { border: 1px solid var(--nf-border, #e4e7ed); border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; }
-.detemplate-cost-cap { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
-.precheck-evidence {
-  margin: 0;
-  padding-left: 18px;
-  line-height: 1.7;
-  word-break: break-word;
+@media (max-width: 640px) {
+  .readiness-hero { flex-direction:column; align-items:flex-start; padding:16px; }
+  .fix-grid, .check-grid, .detemplate-form { grid-template-columns:1fr; }
+  .field:last-of-type { grid-column:auto; }
+  .detemplate-actions :deep(.el-button) { flex:1 1 auto; }
+  .rename-titles { min-width:0; flex-basis:100%; }
 }
 </style>

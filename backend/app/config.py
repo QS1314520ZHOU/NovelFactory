@@ -117,7 +117,7 @@ DEFAULT_SETTINGS: dict = {
 MODEL_TASK_TYPES = (
     "market_report", "topic_selection", "plan_novel", "world_building",
     "characters", "plot_plan", "scene_plan", "chapter_draft", "chapter_revise",
-    "quality_review", "originality_review", "compliance_review",
+    "detemplate_polish", "quality_review", "originality_review", "compliance_review",
     "memory_extract", "publishing_meta", "ops_analysis",
 )
 
