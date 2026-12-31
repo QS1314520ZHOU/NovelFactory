@@ -9,11 +9,13 @@ Qin 2026-12-31 定版：所有有问题的章节都改、追求完美——默�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 
-from . import platform_precheck
-from .agents import detemplate_agent
+from . import checks, platform_precheck
+from .agents import (compliance_review_agent, detemplate_agent,
+                     originality_review_agent, quality_review_agent)
 from .db import Database
 from .llm import resolve_chain
 from .production import LeaseLost, TaskCancelled, TaskPaused, _add_version, enqueue_task
@@ -62,6 +64,139 @@ def select_scope(chapters: list[dict], scope: str) -> list[dict]:
     if scope == "unpublished":
         return [c for c in usable if c.get("status") != "PUBLISHED"]
     return usable  # all：全书全改（含已发布）
+
+
+def diagnose_chapters(chapters: list[dict],
+                      readiness: dict | None = None) -> dict:
+    """诊断→分类：逐章不合格分类（带原文证据），合格章不改。
+
+    分类来源：语义诊断（梗概式/套话/对白缺席/抽象抒情）、AI味风险、
+    章首雷同、结构骨架同构。无分类=合格，润色跳过并在报告中计数，
+    不为改而改。
+    """
+    semantic = {d["chapter_number"]: d["findings"] for d in
+                platform_precheck.semantic_diagnosis(chapters)}
+    structure = platform_precheck.structure_similarity(chapters)
+    opening_dup = {n for g in structure["opening_duplicates"]
+                   for n in g["chapters"]}
+    fingerprint = (readiness or {}).get("structure_fingerprint") or \
+        platform_precheck.structure_fingerprint(chapters)
+    dominant = fingerprint.get("dominant_skeleton")
+    skeleton_ratio = fingerprint.get("same_structure_ratio") or 0
+    skeleton_by_number = {r["chapter_number"]: r
+                          for r in fingerprint.get("chapters") or []}
+    out = {}
+    for c in chapters:
+        num = c.get("chapter_number")
+        cats = [dict(f) for f in semantic.get(num, [])]
+        risk = platform_precheck.analyze_ai_flavor(
+            c.get("content") or "")["risk_score"]
+        if risk >= 40 and not any(x["category"] == "套话堆叠" for x in cats):
+            cats.append({"category": "AI味风险高",
+                         "evidence": _opening_sample(c.get("content") or ""),
+                         "interpretation": f"AI味风险 {risk} 分（文本风险指标）"})
+        if num in opening_dup:
+            cats.append({"category": "章首句式雷同",
+                         "evidence": _opening_sample(c.get("content") or ""),
+                         "interpretation": "章首句式与多章雷同，换切入方式"})
+        row = skeleton_by_number.get(num) or {}
+        if skeleton_ratio >= 0.4 and row.get("full_skeleton") == dominant:
+            cats.append({"category": "结构骨架同构",
+                         "evidence": _opening_sample(c.get("content") or ""),
+                         "interpretation": f"完整骨架「{dominant}」同构率 "
+                         f"{skeleton_ratio:.0%}，推进/解决方式与多章雷同"})
+        out[c["_id"]] = {"chapter_id": c["_id"], "chapter_number": num,
+                         "qualified": not cats, "categories": cats,
+                         "ai_risk": risk}
+    return out
+
+
+def _filter_chapter_ids(chapters: list[dict],
+                        chapter_ids: list[str] | None) -> list[dict]:
+    """chapter_ids 范围必须生效：给了名单只改名单内章（P0）。"""
+    if not chapter_ids:
+        return chapters
+    wanted = set(chapter_ids)
+    return [c for c in chapters if c["_id"] in wanted]
+
+
+def _review_composite(review: dict, ai_risk: float) -> float:
+    score = float(review.get("quality_total") or 0) - ai_risk * 0.2
+    score -= {"低": 0, "中": 8, "高": 25}.get(
+        review.get("originality_risk"), 8)
+    if not review.get("compliance_passed"):
+        score -= 50
+    score -= 15 * int(review.get("critical_count") or 0)
+    score -= 5 * int(review.get("major_count") or 0)
+    return round(score, 1)
+
+
+def choose_better(before: dict, after: dict, before_risk: float,
+                  after_risk: float) -> dict:
+    """对比选优：复审不如原稿保留原稿，合规/critical 一票否决。"""
+    reasons = []
+    if not after.get("compliance_passed"):
+        reasons.append("润色稿合规复审未通过")
+    if int(after.get("critical_count") or 0) > int(
+            before.get("critical_count") or 0):
+        reasons.append("润色稿新增 critical 问题")
+    b = _review_composite(before, before_risk)
+    a = _review_composite(after, after_risk)
+    if a < b - 1:
+        reasons.append(f"综合分 {b}→{a}，不如原稿")
+    return {"accept": not reasons, "before_composite": b,
+            "after_composite": a, "reasons": reasons or ["复审不劣于原稿"]}
+
+
+def _review_summary(q: dict, o: dict, c: dict) -> dict:
+    issues = (q.get("issues") or []) + (o.get("issues") or []) \
+        + (c.get("violations") or [])
+    return {"quality_scores": q.get("scores") or {},
+            "quality_total": q.get("llm_total"),
+            "quality_summary": q.get("summary") or "",
+            "originality_risk": o.get("risk_level"),
+            "originality_summary": o.get("summary") or "",
+            "compliance_passed": bool(c.get("passed")),
+            "compliance_risk": c.get("risk_level"),
+            "compliance_summary": c.get("summary") or "",
+            "critical_count": sum(1 for i in issues
+                                  if i.get("severity") == "critical"),
+            "major_count": sum(1 for i in issues
+                               if i.get("severity") == "major"),
+            "issues": [{"type": i.get("type"), "severity": i.get("severity"),
+                        "evidence": str(i.get("evidence") or "")[:160],
+                        "suggestion": str(i.get("suggestion") or "")[:160]}
+                       for i in issues[:12]]}
+
+
+async def _independent_review(db: Database, *, project_id: str,
+                              project_name: str, chapter: dict, text: str,
+                              title: str, task_id: str, round_no: int,
+                              version_number: int,
+                              compare_docs: list[dict]) -> dict:
+    """独立复审：六维质量 + 原创 + 合规三路并行（复用现有审查 Agent）。"""
+    ctx = {"project_id": project_id, "project_name": project_name,
+           "chapter_number": chapter.get("chapter_number"),
+           "bible": {}, "characters": [], "chapter_plan": {}}
+    sim = checks.originality_similarity(text, compare_docs)
+    q, o, c = await asyncio.gather(
+        quality_review_agent(db, ctx, text, title, task_id=task_id,
+                             round_no=round_no,
+                             version_number=version_number),
+        originality_review_agent(db, ctx, text, task_id=task_id,
+                                 round_no=round_no,
+                                 version_number=version_number,
+                                 compare_docs=sim["top"]),
+        compliance_review_agent(
+            db, ctx, text, task_id=task_id, round_no=round_no,
+            version_number=version_number,
+            prefilter_hits=checks.compliance_prefilter(text)))
+    summary = _review_summary(q, o, c)
+    summary["model_attribution"] = {
+        "quality": q.get("model_attribution"),
+        "originality": o.get("model_attribution"),
+        "compliance": c.get("model_attribution")}
+    return summary
 
 
 def assign_variants(chapters: list[dict], round_no: int = 1) -> list[dict]:
@@ -141,9 +276,15 @@ async def _avg_latency_seconds(db: Database, model_id: str) -> float | None:
 
 async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
                               max_rounds: int = 2,
-                              model_id: str | None = None) -> dict:
-    chapters = select_scope(await _project_chapters(db, project_id), scope)
-    total_chars = sum(len(c.get("content") or "") for c in chapters)
+                              model_id: str | None = None,
+                              chapter_ids: list[str] | None = None) -> dict:
+    chapters = _filter_chapter_ids(
+        select_scope(await _project_chapters(db, project_id), scope),
+        chapter_ids)
+    diagnosis = diagnose_chapters(chapters)
+    unqualified = [c for c in chapters
+                   if not diagnosis[c["_id"]]["qualified"]]
+    total_chars = sum(len(c.get("content") or "") for c in unqualified)
     est_cost, model_name, priced = 0.0, "", False
     picked = {}
     try:
@@ -153,8 +294,8 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
         in_p = float(cfg.get("input_cost_per_1k") or 0)
         out_p = float(cfg.get("output_cost_per_1k") or 0)
         priced = bool(in_p or out_p)
-        # 每章每轮：输入≈原文+提示，输出≈原文；第二轮只改问题章按 50% 估
-        rounds_factor = 1 + 0.5 * max(0, max_rounds - 1)
+        # 每不合格章每轮：1次改写+原稿/新稿各三路复审（原稿复审可缓存）
+        rounds_factor = (1 + 0.5 * max(0, max_rounds - 1)) * 3
         est_cost = round((total_chars * 1.2 / 1000 * in_p
                           + total_chars / 1000 * out_p) * rounds_factor, 4)
     except Exception as e:  # 无可用模型时如实标注估不出
@@ -163,20 +304,24 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
     concurrency = max(1, min(6, int(settings.get("worker_concurrency") or 2)))
     avg_seconds = (await _avg_latency_seconds(db, picked["model_id"])
                    if picked else None)
-    eta_seconds = (round(avg_seconds * len(chapters)
+    eta_seconds = (round(avg_seconds * len(unqualified) * 4
                          * (1 + 0.5 * max(0, max_rounds - 1)) / concurrency)
                    if avg_seconds else None)
     return {"scope": scope, "chapter_count": len(chapters),
+            "unqualified_count": len(unqualified),
+            "qualified_skipped": len(chapters) - len(unqualified),
+            "chapter_ids": [c["_id"] for c in chapters],
             "model_id": picked.get("model_id"), "model_source": picked.get("source"),
             "concurrency": concurrency, "avg_chapter_seconds": avg_seconds,
             "eta_seconds": eta_seconds,
             "published_count": sum(1 for c in chapters
                                    if c.get("status") == "PUBLISHED"),
             "total_chars": total_chars, "max_rounds": max_rounds,
-            "estimated_calls": int(len(chapters) * (1 + 0.5 * max(0, max_rounds - 1))),
+            "estimated_calls": int(len(unqualified) * 7 * (1 + 0.5 * max(0, max_rounds - 1))),
             "estimated_cost": est_cost, "priced": priced,
             "model_name": model_name,
-            "note": ("按首选模型单价粗估，第二轮只改问题章按半数估；"
+            "note": ("只改诊断不合格章（合格章跳过）；每章含改写+原稿/新稿"
+                     "六维/原创/合规独立复审，按首选模型单价粗估；"
                      "实际以模型用量记录为准" if priced else
                      "模型未配置单价，估不出金额；可在启动时设费用上限，"
                      "单价为 0 时金额上限不生效")}
@@ -184,7 +329,8 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
 
 async def start_detemplate(db: Database, project_id: str, scope: str = "all",
                            max_rounds: int = 2, cost_cap: float = 0,
-                           model_id: str | None = None) -> dict:
+                           model_id: str | None = None,
+                           chapter_ids: list[str] | None = None) -> dict:
     if scope not in SCOPES:
         raise ValueError(f"润色范围不合法：{scope}")
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
@@ -192,9 +338,11 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
         raise ValueError("项目不存在")
-    chapters = select_scope(await _project_chapters(db, project_id), scope)
+    chapters = _filter_chapter_ids(
+        select_scope(await _project_chapters(db, project_id), scope),
+        chapter_ids)
     if not chapters:
-        raise ValueError("没有可润色的章节（正文为空）")
+        raise ValueError("没有可润色的章节（正文为空或不在指定范围）")
     active = await db.col("agent_tasks").find_one({
         "project_id": project_id, "task_type": "detemplate_polish",
         "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
@@ -202,9 +350,11 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
         # 已有活跃/暂停任务时点「开始」= 按当前设置续跑（换模型生效），
         # 绝不静默返回旧任务让用户以为按钮坏了。
         return await resume_detemplate(
-            db, project_id, scope, max_rounds, cost_cap, model_id=model_id)
+            db, project_id, scope, max_rounds, cost_cap, model_id=model_id,
+            chapter_ids=chapter_ids)
     est = await estimate_detemplate(db, project_id, scope, max_rounds,
-                                    model_id=model_id)
+                                    model_id=model_id,
+                                    chapter_ids=chapter_ids)
     task, _created = await enqueue_task(
         db, project_id, "detemplate_polish",
         {"scope": scope, "max_rounds": max_rounds, "cost_cap": cost_cap,
@@ -222,7 +372,8 @@ def _executor_live(task: dict) -> bool:
 
 async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
                             max_rounds: int = 2, cost_cap: float = 0,
-                            model_id: str | None = None) -> dict:
+                            model_id: str | None = None,
+                            chapter_ids: list[str] | None = None) -> dict:
     """续跑暂停/失败/僵尸润色任务，并应用当前界面设置（尤其换模型）。
 
     旧逻辑续跑只清 paused：后端重启后 RUNNING+paused+旧租约无人执行，
@@ -241,10 +392,17 @@ async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
         sort=[("created_at", -1)])
     if not task:
         return await start_detemplate(db, project_id, scope, max_rounds,
-                                      cost_cap, model_id=model_id)
-    est = await estimate_detemplate(db, project_id, scope, max_rounds,
-                                    model_id=model_id)
+                                      cost_cap, model_id=model_id,
+                                      chapter_ids=chapter_ids)
+    # 续跑按当前范围重算 chapter_ids，旧范围不得残留（P0）
+    scoped = _filter_chapter_ids(
+        select_scope(await _project_chapters(db, project_id), scope),
+        chapter_ids)
+    est = await estimate_detemplate(
+        db, project_id, scope, max_rounds, model_id=model_id,
+        chapter_ids=[c["_id"] for c in scoped])
     payload = {**(task.get("payload") or {}), "scope": scope,
+               "chapter_ids": [c["_id"] for c in scoped],
                "max_rounds": max_rounds, "cost_cap": cost_cap,
                "model_id": est.get("model_id"),
                "model_name": est.get("model_name"),
@@ -376,20 +534,29 @@ async def run_detemplate(db: Database, task: dict, *,
     cp.setdefault("results", [])       # 每章结果留痕
     cp.setdefault("before", None)
     cp.setdefault("after_rounds", [])
+    cp.setdefault("diagnosis_rounds", [])
+    cp.setdefault("review_cache", {})
+    cp.setdefault("qualified_skipped", [])
     if cp["before"] is None:
         pre = await publish_precheck(db, project_id)
-        cp["before"] = {"score": pre["signing_readiness"]["score"],
+        cp["before"] = {"score_kind": platform_precheck.SCORE_KIND,
+                        "score": pre["signing_readiness"]["score"],
                         "level": pre["signing_readiness"]["level"],
                         "label": pre["signing_readiness"]["label"],
                         "score_breakdown": pre["signing_readiness"].get(
                             "score_breakdown") or []}
-    call_budget = max(60, len(payload.get("chapter_ids") or []) * max_rounds * 2 + 20)
+    call_budget = max(120, len(payload.get("chapter_ids") or []) * max_rounds * 8 + 20)
     cost_capped = False
+    _proj = await db.col("projects").find_one({"_id": project_id}) or {}
+    project_name = _proj.get("name") or ""
     cp.setdefault("retry_done", False)
     while cp["round"] <= max_rounds or (
             cp["round"] == max_rounds + 1 and cp.get("retry_active")):
         round_no = cp["round"]
-        chapters = select_scope(await _project_chapters(db, project_id), scope)
+        # chapter_ids 范围全程生效（P0：旧版执行体忽略名单改全书）
+        chapters = _filter_chapter_ids(
+            select_scope(await _project_chapters(db, project_id), scope),
+            payload.get("chapter_ids"))
         if cp.get("retry_active") and round_no > max_rounds:
             failed_ids = {r["chapter_id"] for r in cp["results"]
                           if not r.get("ok")}
@@ -398,17 +565,38 @@ async def run_detemplate(db: Database, task: dict, *,
                         if c["_id"] in failed_ids - ok_ids]
             if not chapters:
                 break
-        elif round_no > 1:
-            pre = await publish_precheck(db, project_id)
-            readiness = pre["signing_readiness"]
-            if readiness["level"] == "green":
+            diagnosis = diagnose_chapters(chapters)
+        else:
+            if round_no > 1:
+                pre = await publish_precheck(db, project_id)
+                if pre["signing_readiness"]["level"] == "green":
+                    break
+            # 诊断→分类→只改不合格章；问题集为空直接停，
+            # 绝不退化成全书重改（P0）
+            diagnosis = diagnose_chapters(chapters)
+            unqualified_ids = {cid for cid, d in diagnosis.items()
+                               if not d["qualified"]}
+            if round_no > 1:
+                ok_ids = {r["chapter_id"] for r in cp["results"]
+                          if r.get("ok")}
+                unqualified_ids |= {r["chapter_id"] for r in cp["results"]
+                                    if not r.get("ok")} - ok_ids
+            qualified = [c for c in chapters
+                         if c["_id"] not in unqualified_ids]
+            for c in qualified:
+                if c["_id"] not in cp["qualified_skipped"]:
+                    cp["qualified_skipped"].append(c["_id"])
+            cp["diagnosis_rounds"].append({
+                "round": round_no, "candidate_count": len(chapters),
+                "unqualified_count": len(unqualified_ids),
+                "qualified_skipped_count": len(qualified),
+                "categories": sorted({x["category"] for d in
+                                      diagnosis.values()
+                                      for x in d["categories"]})})
+            if not unqualified_ids:
                 break
-            problem_ids = _problem_chapter_ids(chapters, readiness)
-            ok_ids = {r["chapter_id"] for r in cp["results"] if r.get("ok")}
-            problem_ids |= {r["chapter_id"] for r in cp["results"]
-                            if not r.get("ok")} - ok_ids
-            if problem_ids:
-                chapters = [c for c in chapters if c["_id"] in problem_ids]
+            chapters = [c for c in chapters
+                        if c["_id"] in unqualified_ids]
         assignments = {a["chapter_id"]: a
                        for a in assign_variants(chapters, round_no)}
         done_ids = set(cp["done"].get(str(round_no)) or [])
@@ -518,6 +706,8 @@ async def run_detemplate(db: Database, task: dict, *,
                     "chapter_id": chapter["_id"],
                     "chapter_number": chapter.get("chapter_number"),
                     "round": round_no, "variant": assign["variant"]["name"],
+                    "diagnosis": (diagnosis.get(chapter["_id"]) or {})
+                    .get("categories") or [],
                     "published": chapter.get("status") == "PUBLISHED"}
                 started = time.monotonic()
                 current = {"chapter_number": chapter.get("chapter_number"),
@@ -560,7 +750,8 @@ async def run_detemplate(db: Database, task: dict, *,
                                 task_id=task_id,
                                 call_limit_override=call_budget,
                                 model_id=live_model_id,
-                                attempt=attempt_no),
+                                attempt=attempt_no,
+                                diagnosis=result_row["diagnosis"]),
                             timeout=CHAPTER_TIMEOUT_SECONDS)
                     except asyncio.TimeoutError:
                         raise ValueError(
@@ -577,9 +768,65 @@ async def run_detemplate(db: Database, task: dict, *,
                         fresh.get("content") or "")["risk_score"]
                     after_risk = platform_precheck.analyze_ai_flavor(
                         new_text)["risk_score"]
-                    if after_risk > before_risk + 15:
+                    # 独立复审原稿 vs 新稿（六维/原创/合规）→对比选优；
+                    # 原稿复审按内容哈希缓存，跨轮不重复调用
+                    compare_docs = [
+                        {"chapter_id": c["_id"], "project_id": project_id,
+                         "chapter_number": c.get("chapter_number"),
+                         "title": c.get("title") or "",
+                         "content": c.get("content") or ""}
+                        for c in chapters if c["_id"] != chapter["_id"]]
+                    orig_hash = hashlib.sha256(
+                        (fresh.get("content") or "").encode()).hexdigest()[:16]
+                    cache_key = f"{chapter['_id']}:{orig_hash}"
+                    before_review = cp["review_cache"].get(cache_key)
+                    review_tasks = []
+                    if before_review is None:
+                        review_tasks.append(_independent_review(
+                            db, project_id=project_id,
+                            project_name=project_name, chapter=fresh,
+                            text=fresh.get("content") or "",
+                            title=fresh.get("title") or "",
+                            task_id=task_id, round_no=round_no,
+                            version_number=int(
+                                fresh.get("version_count") or 1),
+                            compare_docs=compare_docs))
+                    review_tasks.append(_independent_review(
+                        db, project_id=project_id,
+                        project_name=project_name, chapter=fresh,
+                        text=new_text, title=fresh.get("title") or "",
+                        task_id=task_id, round_no=round_no,
+                        version_number=int(
+                            fresh.get("version_count") or 1) + 1,
+                        compare_docs=compare_docs))
+                    reviews = await asyncio.gather(*review_tasks)
+                    if before_review is None:
+                        before_review, after_review = reviews
+                        async with state_lock:
+                            cp["review_cache"][cache_key] = before_review
+                    else:
+                        after_review = reviews[0]
+                    decision = choose_better(before_review, after_review,
+                                             before_risk, after_risk)
+                    effect = {
+                        "ai_risk_before": before_risk,
+                        "ai_risk_after": after_risk,
+                        "ai_risk_delta": round(before_risk - after_risk, 1),
+                        "quality_before": before_review.get("quality_total"),
+                        "quality_after": after_review.get("quality_total"),
+                        "decision": "accept" if decision["accept"]
+                        else "keep_original",
+                        "decision_reasons": decision["reasons"],
+                        "before_composite": decision["before_composite"],
+                        "after_composite": decision["after_composite"]}
+                    result_row.update({
+                        "before_review": before_review,
+                        "after_review": after_review, "effect": effect})
+                    if not decision["accept"]:
+                        result_row["kept_original"] = True
                         raise ValueError(
-                            f"润色后AI味反而升高（{before_risk}→{after_risk}），保留原稿")
+                            "复审不如原稿，保留原稿："
+                            + "；".join(decision["reasons"]))
                     latest = await db.col("chapter_versions").find_one(
                         {"chapter_id": chapter["_id"]},
                         sort=[("version_number", -1)])
@@ -595,6 +842,10 @@ async def run_detemplate(db: Database, task: dict, *,
                                "opening_style": assign["opening_style"],
                                "ai_risk_before": before_risk,
                                "ai_risk_after": after_risk,
+                               "diagnosis": result_row["diagnosis"],
+                               "before_review": before_review,
+                               "after_review": after_review,
+                               "effect": effect,
                                "source_version": fresh.get("version_count"),
                                "model_attribution": out.get("model_attribution")})
                     if ver.get("content") != new_text:
@@ -685,15 +936,31 @@ async def run_detemplate(db: Database, task: dict, *,
     final = await publish_precheck(db, project_id)
     readiness = final["signing_readiness"]
     ok_rows = [r for r in cp["results"] if r.get("ok")]
+    kept_rows = [r for r in cp["results"] if r.get("kept_original")]
     result = {
         "scope": scope, "rounds_run": len(cp["after_rounds"]),
+        "score_kind": platform_precheck.SCORE_KIND,
+        "diagnosis_rounds": cp.get("diagnosis_rounds") or [],
+        "qualified_skipped_count": len(cp.get("qualified_skipped") or []),
+        "kept_original_count": len({r["chapter_id"] for r in kept_rows}
+                                   - {r["chapter_id"] for r in ok_rows}),
+        "reference_only": True,
+        "sample_validation": _sample_validation(cp, scope),
+        "per_chapter_effect": [
+            {"chapter_number": r.get("chapter_number"),
+             "round": r.get("round"), "ok": bool(r.get("ok")),
+             "kept_original": bool(r.get("kept_original")),
+             "diagnosis": r.get("diagnosis") or [],
+             "effect": r.get("effect"),
+             "error": r.get("error")} for r in cp["results"]],
         "before": cp["before"],
         "after": {"score": readiness["score"], "level": readiness["level"],
                   "label": readiness["label"]},
         "after_rounds": cp["after_rounds"],
         "polished_count": len({r["chapter_id"] for r in ok_rows}),
         "failed_count": len({r["chapter_id"] for r in cp["results"]
-                              if not r.get("ok")}
+                              if not r.get("ok")
+                              and not r.get("kept_original")}
                              - {r["chapter_id"] for r in ok_rows}),
         "recovered_count": len(
             {r["chapter_id"] for r in cp["results"] if not r.get("ok")}
@@ -706,7 +973,7 @@ async def run_detemplate(db: Database, task: dict, *,
         "spent": await _task_spent(db, task_id), "cost_cap": cost_cap,
         "cost_capped": cost_capped,
         "reached_green": readiness["level"] == "green",
-        "note": ("就绪度已绿灯（预检不承诺平台过审）"
+        "note": ("文本风险指标已绿灯（非官方评分，不承诺平台过审）"
                  if readiness["level"] == "green" else
                  "未达绿灯：已达轮次/费用上限，剩余问题见发布预检修改清单"
                  if cost_capped or len(cp["after_rounds"]) >= max_rounds else
@@ -730,6 +997,32 @@ async def run_detemplate(db: Database, task: dict, *,
             f"{readiness['score']}分（{readiness['label']}）",
             expect=expect or None)
     return result
+
+
+def _sample_validation(cp: dict, scope: str) -> dict | None:
+    """前三章样章验证报告：真提升才建议全书跑。
+
+    scope=first3 时生成：逐章诊断/复审/选优效果汇总，接受章数与
+    综合分变化为正才建议全书；就绪度未与真实拒签对标，只当参考。
+    """
+    if scope != "first3":
+        return None
+    rows = [r for r in cp.get("results") or [] if r.get("effect")]
+    accepted = [r for r in rows if r.get("ok")]
+    deltas = [r["effect"]["after_composite"]
+              - r["effect"]["before_composite"] for r in accepted]
+    improved = bool(accepted) and sum(deltas) > 0
+    return {"sample_chapters": sorted({r["chapter_number"] for r in rows}),
+            "accepted_count": len({r["chapter_id"] for r in accepted}),
+            "kept_original_count": len(
+                {r["chapter_id"] for r in rows if r.get("kept_original")}),
+            "composite_delta_total": round(sum(deltas), 1),
+            "recommend_full_book": improved,
+            "advice": ("样章复审综合分真提升，可全书跑（就绪度仅参考，"
+                       "未与真实拒签对标）" if improved else
+                       "样章未见真提升，先别全书跑：看逐章诊断/复审报告"
+                       "调整模型或改法再验"),
+            "reference_only": True}
 
 
 async def rollback_chapter_version(db: Database, chapter_id: str,

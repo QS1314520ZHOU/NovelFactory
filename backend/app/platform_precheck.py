@@ -489,6 +489,116 @@ def water_check(chapters: list[dict], full_text: str) -> dict:
                         f"{filler_density}/千字、短章占比 {short_ratio:.0%}"}
 
 
+ABSTRACT_WORDS = ["心中", "仿佛", "宛如", "似乎", "意味深长", "波澜",
+                  "命运", "悄然", "不禁", "深吸一口气"]
+
+
+def semantic_diagnosis(chapters: list[dict]) -> list[dict]:
+    """语义诊断：分类 + 原文证据句 + 解释，不只给分数。
+
+    确定性语义信号：梗概式推进（概括代替场景）、抽象抒情代替具体
+    细节、对白缺席（人物不出声）、套话堆叠。每条带逐字原文证据，
+    供润色定向修改与人工核对；不是平台官方判定。
+    """
+    out = []
+    for c in chapters:
+        text = c.get("content") or ""
+        if not text.strip():
+            continue
+        sents = _sentences(text)
+        findings = []
+        syn = synopsis_style_ratio(text)
+        if syn["ratio"] >= 0.25:
+            ev = next((x for x in sents if any(
+                w in x for w in ("随后他", "接着他", "随后她", "接着她",
+                                 "于是他", "于是她", "他决定", "她决定"))),
+                sents[0] if sents else "")
+            findings.append({"category": "梗概式推进", "evidence": ev[:120],
+                             "interpretation": f"概括句占比 {syn['ratio']:.0%}，"
+                             "在说发生了什么而非展示场景"})
+        flavor = analyze_ai_flavor(text)
+        if flavor["cliche_density_per_1000"] >= 3:
+            ev = next((x for x in sents if any(
+                w in x for w in CLICHE_WORDS)), "")
+            findings.append({"category": "套话堆叠", "evidence": ev[:120],
+                             "interpretation": "套话密度 "
+                             f"{flavor['cliche_density_per_1000']}/千字，"
+                             "高频：" + "、".join(
+                                 t["word"] for t in flavor["top_cliches"][:4])})
+        if flavor["dialogue_ratio"] < 0.08 and flavor["word_count"] >= 1200:
+            findings.append({"category": "对白缺席",
+                             "evidence": (sents[0][:120] if sents else ""),
+                             "interpretation": f"对话占比仅 "
+                             f"{flavor['dialogue_ratio']:.0%}，人物不出声、"
+                             "叙述堆叠"})
+        abstract_hits = sum(text.count(w) for w in ABSTRACT_WORDS)
+        if abstract_hits * 1000 / max(1, flavor["word_count"]) >= 4:
+            ev = next((x for x in sents if any(
+                w in x for w in ABSTRACT_WORDS)), "")
+            findings.append({"category": "抽象抒情代替细节",
+                             "evidence": ev[:120],
+                             "interpretation": "抽象词密度高，缺可核对的"
+                             "具体动作/数字/物件细节"})
+        if findings:
+            out.append({"chapter_number": c.get("chapter_number"),
+                        "findings": findings})
+    return out
+
+
+def _opening_metrics(text: str) -> dict:
+    flavor = analyze_ai_flavor(text)
+    first1000 = (text or "")[:1000]
+    return {"ai_risk": flavor["risk_score"],
+            "cliche_density": flavor["cliche_density_per_1000"],
+            "dialogue_ratio": flavor["dialogue_ratio"],
+            "conflict_hits_first1000": sum(
+                first1000.count(w) for w in CONFLICT_WORDS)}
+
+
+def opening_benchmark(chapters: list[dict],
+                      samples: list[dict] | None = None) -> dict:
+    """签约前同题材已签约/在架书开篇对照基准。
+
+    samples 带开篇原文时算文本指标中位数对照；只有榜单元数据时
+    如实标注无原文、不编造文本基准。基准只当参考，未与真实拒签对标。
+    """
+    usable = sorted([c for c in chapters if (c.get("content") or "").strip()],
+                    key=lambda c: c.get("chapter_number") or 0)
+    ours_text = "\n".join(c["content"] for c in usable[:3])
+    ours = _opening_metrics(ours_text) if ours_text else None
+    samples = samples or []
+    with_text = [x for x in samples
+                 if (x.get("opening_text") or x.get("content") or "").strip()]
+    result = {"ours_first3": ours, "sample_count": len(samples),
+              "sample_with_opening_text": len(with_text),
+              "sample_titles": [x.get("title") for x in samples[:10]],
+              "reference_only": True, "benchmark": None, "gaps": []}
+    if not with_text:
+        result["note"] = ("同题材样本只有榜单元数据、无开篇原文，"
+                          "不编造文本基准；导入已签约书开篇样本后可对照")
+        return result
+    metrics = [_opening_metrics(x.get("opening_text") or x["content"])
+               for x in with_text]
+    benchmark = {}
+    for key in metrics[0]:
+        vals = sorted(m[key] for m in metrics)
+        benchmark[key] = vals[len(vals) // 2]
+    result["benchmark"] = benchmark
+    if ours:
+        if ours["ai_risk"] > benchmark["ai_risk"] + 10:
+            result["gaps"].append(
+                f"开篇AI味风险 {ours['ai_risk']} 高于基准 {benchmark['ai_risk']}")
+        if ours["dialogue_ratio"] < benchmark["dialogue_ratio"] - 0.05:
+            result["gaps"].append(
+                f"开篇对话占比 {ours['dialogue_ratio']:.0%} 低于基准 "
+                f"{benchmark['dialogue_ratio']:.0%}")
+        if ours["conflict_hits_first1000"] < benchmark[
+                "conflict_hits_first1000"]:
+            result["gaps"].append("开篇前1000字冲突信号弱于基准")
+    result["note"] = "基准为同题材已签约/在架样本开篇指标中位数，只当参考"
+    return result
+
+
 def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
                       plot_repeat_pairs: int = 0,
                       is_finished: bool | None = None,
@@ -504,7 +614,9 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
         return {"level": "red", "label": "未就绪", "score": 0,
                 "advice": "没有可检查的正文，先生成章节再预检",
                 "ai_flavor": None, "opening": None, "structure": None,
-                "fixes": [], "disclaimer": _DISCLAIMER}
+                "fixes": [], "disclaimer": _DISCLAIMER,
+                "score_kind": SCORE_KIND, "reference_only": True,
+                "semantic_diagnosis": []}
     full_text = "\n\n".join(c["content"] for c in usable)
     flavor = analyze_ai_flavor(full_text)
     per_chapter = [{"chapter_number": c.get("chapter_number"),
@@ -644,6 +756,8 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
             "signing_mode": signing_mode, "innovation": innovation,
             "synopsis_style": synopsis,
             "fixes": fixes, "score_breakdown": breakdown,
+            "score_kind": SCORE_KIND, "reference_only": True,
+            "semantic_diagnosis": semantic_diagnosis(usable),
             "disclaimer": _DISCLAIMER}
 
 
@@ -664,6 +778,7 @@ def compare_readiness(before: dict, after: dict) -> list[dict]:
     rows.sort(key=lambda x: -abs(x["score_delta"]))
     return rows
 
-_DISCLAIMER = ("本预检为确定性文本信号检测（套话密度/句式重复/开篇钩子等），"
-               "平台审核标准不公开、不给具体拒绝原因；预检结果只提示风险，"
-               "不承诺过审。")
+SCORE_KIND = "文本风险指标（非官方评分）"
+_DISCLAIMER = ("本分数是文本风险指标（非官方评分）：确定性文本信号检测"
+               "（套话密度/句式重复/开篇钩子等），平台审核标准不公开、"
+               "不给具体拒绝原因；预检结果只提示风险，不承诺过审。")

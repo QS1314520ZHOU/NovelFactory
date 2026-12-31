@@ -449,6 +449,14 @@ async def publish_precheck(db: Database, project_id: str,
         all_chapters, duplicate_titles=len(groups),
         plot_repeat_pairs=len(hard_pairs), is_finished=is_finished,
         signing_mode=signing_mode)
+    # 同题材已签约/在架书开篇对照：榜单样本无原文时如实标注不编造
+    genre = str(project.get("genre") or "")
+    samples = []
+    if genre:
+        samples = [e async for e in db.col("market_entries").find(
+            {"genre": {"$regex": re.escape(genre)}}).limit(20)]
+    readiness["opening_benchmark"] = platform_precheck.opening_benchmark(
+        all_chapters, samples)
     # 签约项置顶：排在表格最后会被 max-height 滚动藏住，作者只看到硬伤全绿
     items.insert(0, {
         "key": "signing_readiness", "label": "签约就绪度（平台预检）",

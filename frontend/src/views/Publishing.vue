@@ -84,7 +84,7 @@
             <div class="section-head">
               <div>
                 <h3>存量去模板化批量润色</h3>
-                <p>逐章换结构与开场句式，保留剧情；已发布章落新版本，完成后去番茄后台替换。</p>
+                <p>先诊断分类、只改不合格章，改后六维/原创/合规独立复审选优，不如原稿保留。建议先跑前3章样章验证真提升再全书；就绪度是文本风险指标（非官方评分），只当参考。</p>
               </div>
               <el-tag v-if="detemplateTask?.paused" type="info" effect="plain">已暂停</el-tag>
               <el-tag v-else-if="detemplateRunning" type="warning" effect="plain">润色进行中</el-tag>
@@ -94,7 +94,7 @@
                 <span>润色范围</span>
                 <el-select v-model="detemplateScope">
                   <el-option label="全书全改（含已发布章）" value="all" />
-                  <el-option label="前3章" value="first3" />
+                  <el-option label="前3章样章验证（先验真提升再全书）" value="first3" />
                   <el-option label="前10章" value="first10" />
                   <el-option label="全部未发布章" value="unpublished" />
                 </el-select>
@@ -207,12 +207,12 @@
                 </svg>
                 <div class="score-center">
                   <strong>{{ readiness.score }}</strong>
-                  <span>就绪度</span>
+                  <span>文本风险指标</span>
                 </div>
               </div>
               <div class="readiness-main">
                 <div class="readiness-title-row">
-                  <h3>签约就绪度 · {{ readinessLamp }}</h3>
+                  <h3>签约就绪度（文本风险指标，非官方评分）· {{ readinessLamp }}</h3>
                   <el-tag :type="readiness.level === 'green' ? 'success' : readiness.level === 'yellow' ? 'warning' : 'danger'">
                     {{ readiness.label }}
                   </el-tag>

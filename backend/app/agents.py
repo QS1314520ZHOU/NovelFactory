@@ -581,12 +581,44 @@ async def _plan_novel_inner(db: Database, project_id: str, *, task_id: str | Non
 
 
 # ============ 场景计划 / 主笔 / 返工 ============
+STRUCTURE_ROTATION = [
+    ("冲突现场", "开场即冲突，中段反扑，结尾代价落地"),
+    ("对白交锋", "关键对白推进，叙述只补动作细节"),
+    ("证据链", "证据逐个出现逐个被质疑，最后闭环"),
+    ("日常经营", "日常细节埋线，小事滚成大事"),
+    ("代价抉择", "两难贯穿，抉择后代价兑现"),
+    ("险境脱困", "被逼入险境，靠细节人情脱困留新威胁"),
+    ("谈判博弈", "筹码交换推进，胜负在让步分寸"),
+    ("悬念揭露", "新信息改变旧判断，结尾再抛一问"),
+]
+
+
+def structure_rotation(chapter_number: int) -> dict:
+    """生成侧源头防同构：新书第一章起按章号确定性轮换结构。
+
+    相邻章不同构、8章一循环；只是优先参考，与本章计划逻辑冲突时
+    以计划为准，禁止为轮换强行倒叙/误会/注水。
+    """
+    n = max(1, int(chapter_number or 1))
+    idx = ((n - 1) * 3) % len(STRUCTURE_ROTATION)
+    name, desc = STRUCTURE_ROTATION[idx]
+    prev = STRUCTURE_ROTATION[((n - 2) * 3) % len(STRUCTURE_ROTATION)][0] \
+        if n > 1 else "无"
+    return {"chapter_number": n, "name": name, "description": desc,
+            "previous_name": prev,
+            "instruction": f"【本章结构轮换（源头防同构）】优先采用「{name}」："
+            f"{desc}；与上一章「{prev}」不同构。与本章计划逻辑冲突时"
+            "以计划为准换相邻结构，禁止为轮换强行倒叙/制造误会/注水。"}
+
+
 async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict:
     system = S("scene_plan", "主笔 Agent 的场景规划阶段，为本章设计 3-5 个有叙事作用的场景",
         '{"scenes":[{"index":int,"title":str,"location":str,"time":str,"characters":[str],"pov":str,'
         '"purpose":str,"conflict":str,"turning_point":str,"outcome":str}]}',
         "每个场景必须推进剧情、人物或信息；禁止无作用场景。")
-    user = context_as_prompt(ctx, profile="production") + "\n请为本章设计场景计划。"
+    user = (context_as_prompt(ctx, profile="production") + "\n"
+            + structure_rotation(ctx["chapter_number"])["instruction"]
+            + "\n请为本章设计场景计划。")
     res = await call_json(db, task_type="scene_plan", agent="writer", system=system, user=user,
                           project_id=ctx["project_id"], task_id=task_id, temperature=0.7, max_tokens=2000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="writer", status="success",
@@ -767,6 +799,7 @@ async def writer_agent(db: Database, ctx: dict, scene_plan: dict, task_id: str |
               "负责根据故事圣经与场景计划创作章节正文。所有内容必须原创，禁止照搬任何已有作品。"
               + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
     user = (context_as_prompt(ctx, profile="production") + "\n【场景计划】" + safe_json_dumps(scene_plan, ensure_ascii=False)[:2000]
+            + "\n" + structure_rotation(ctx['chapter_number'])["instruction"]
             + f"\n请创作第 {ctx['chapter_number']} 章完整正文。")
     title, content, res = await _call_plain_chapter(
         db, task_type="chapter_draft", system=system, user=user, ctx=ctx, task_id=task_id,
@@ -858,7 +891,8 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
                            task_id: str | None,
                            call_limit_override: int | None = None,
                            model_id: str | None = None,
-                           attempt: int = 1) -> dict:
+                           attempt: int = 1,
+                           diagnosis: list[dict] | None = None) -> dict:
     """存量去模板化结构重写：保留主线事实，换冲突推进与解决方式。
 
     2026-12-31 实证：只换措辞/句式的表面润色，83章2轮就绪度只涨2分。
@@ -869,40 +903,35 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
     word_max = int(settings.get("word_count_max", 6000) or 6000)
     orig_words = count_cjk_words(chapter.get("content") or "")
     word_min = max(800, int(orig_words * 0.75))
-    system = ("【任务:detemplate_polish】你是中文网络小说主笔，做存量章节去模板化润色。"
+    diag_lines = "；".join(
+        f"{d.get('category')}（证据：「{str(d.get('evidence') or '')[:60]}」）"
+        for d in (diagnosis or [])) or "无明确分类问题，只做克制润色"
+    system = ("【任务:detemplate_polish】你是中文网络小说主笔，做存量章节定向润色。"
               "铁律：主线事实、人物关系、伏笔、时间线、结局走向不变，"
-              "不新增关键设定、不删关键事件；但事件的推进方式必须重写——"
-              "换冲突如何爆发、如何升级、如何解决，换场景与出场顺序，"
-              "换叙述视角距离，换爽点落点位置。只换同义词、只改句式、"
-              "保留原事件顺序逐段对应改写，一律不合格。"
+              "不新增关键设定、不删关键事件；只针对诊断分类问题修改，"
+              "没有问题的地方不要为了显得改过而重写。"
+              "禁止为去模板强行倒叙、强行制造误会、强行注水拉长、"
+              "强行换场景/换视角——结构变体只是参考，与本章原有逻辑"
+              "不合时一律不用，顺着原有事件逻辑把问题改掉即可。"
               "所有内容必须原创。" + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
     forbidden = "；".join(f"「{o}」" for o in forbidden_openings[:12]) or "无"
     user = (
         f"第{chapter.get('chapter_number')}章《{chapter.get('title') or ''}》"
-        f"（去模板化第{round_no}轮）\n"
-        f"【本章指定结构变体】{variant['name']}：{variant['structure']}\n"
-        f"【爽点/兑现方式】{variant['payoff']}（与相邻章不同构，相邻章用的是："
-        f"{'、'.join(neighbor_variants) or '无'}，本章不得与相邻章同骨架）\n"
-        f"【章首切入】{opening_style}；章首句式全书不雷同，禁止与这些已有章首同句式：{forbidden}\n"
-        "【结构重写要求】以下五项至少改三项，并在正文中真实落地："
-        "①冲突推进方式（查证/谈判/对抗/误会/经营/抉择之间换一种推进）；"
-        "②场景与出场顺序（换地点、换谁先出场、结果前置或倒叙）；"
-        "③视角距离（贴身内心/旁观者/对手视角之间换）；"
-        "④爽点落点（提前到中段、延后到章末、或拆成两次小兑现）；"
-        "⑤解决方式（证据定局/妥协/险胜/情感兑现/收获/代价之间换）。"
-        "中段必须有一个原稿没有的转折动作（新信息、新阻力或新选择，"
-        "不得新增关键设定）。写完自检：把新稿与原稿逐段对照，"
-        "若每段都能一一对应，就是表面润色，必须推翻重排。\n"
-        + ("【重试加严】上一稿不合格（失败或骨架未变）：这次先在心里列出"
-           "原稿事件顺序，再明确换掉推进方式与解决方式后重写，"
-           "开场场景必须与原稿不同。\n" if attempt > 1 else "")
-        + "【语言要求】删套话（不禁/心中一震/嘴角微微上扬/眼中闪过一丝/深吸一口气/"
-        "就在这时/与此同时/仿佛/宛如等）；句长长短交错、段落长短不一，不要整齐划一；"
-        "对白口语化带人物口头禅；加具体生活细节与可核对的数字；"
-        "章末换一种收尾方式，不要总结式收尾。\n"
-        f"【原文】\n{chapter.get('content') or ''}\n"
+        f"（定向润色第{round_no}轮）\n"
+        f"【本章诊断分类（只改这些）】{diag_lines}\n"
+        f"【结构参考（可选，不合逻辑不用）】{variant['name']}：{variant['structure']}；"
+        f"相邻章参考：{'、'.join(neighbor_variants) or '无'}\n"
+        f"【章首】{opening_style}仅作参考；禁止与这些已有章首同句式：{forbidden}\n"
+        "【修改要求】逐项消除诊断问题：套话删改成具体动作/细节；"
+        "梗概式概括句改成场景展示（对白、动作、可核对数字）；"
+        "句长段长拉开差距；对白口语化带人物口头禅；章末不要总结式收尾。"
+        "不得注水：字数与原文接近（±25%），不新增无关情节凑字数；"
+        "不得强行倒叙或制造误会改变事件因果。\n"
+        + ("【重试加严】上一稿未通过复审或不如原稿：这次只改诊断问题，"
+           "其余段落尽量保留原稿表达，不要大面积重写。\n" if attempt > 1 else "")
+        + f"【原文】\n{chapter.get('content') or ''}\n"
         "输出润色后的完整正文（不要只给片段），标题保持原标题，"
-        "必须从第一句完整写起，字数与原文接近（±25%）。")
+        "必须从第一句完整写起。")
     ctx = {"project_id": project_id,
            "chapter_number": chapter.get("chapter_number")}
     title, content, res = await _call_plain_chapter(
