@@ -61,7 +61,7 @@
       <el-tab-pane label="发布预检" name="precheck">
         <div class="nf-card">
           <div class="toolbar">
-            <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px">
+            <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px" @change="loadChangedChapters">
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
             <el-select v-model="signingMode" style="width: 200px" aria-label="签约模式">
@@ -194,6 +194,59 @@
                     ? `。已发布章需去番茄后台替换：第${detemplateTask.result.needs_platform_replace.join('、')}章`
                     : '')" />
             </template>
+          </section>
+
+          <!-- 润色改动章清单：哪些章改过、怎么重新上传、替换进度 -->
+          <section v-if="changedReport?.total_changed" class="detemplate-box changed-box">
+            <div class="section-head">
+              <div>
+                <h3>润色改动章清单（共 {{ changedReport.total_changed }} 章）</h3>
+                <p>这些章已生成润色版。重新上传：导出改动章发布包后，到番茄作家后台逐章打开对应章节，粘贴同章号 txt 正文替换；或点单章「复制润色正文」逐章粘贴。替换完勾选「已替换」记进度。</p>
+              </div>
+              <el-tag type="success" effect="plain">
+                已替换 {{ changedReport.replaced_count }}/{{ changedReport.total_changed }}
+              </el-tag>
+            </div>
+            <el-progress :percentage="changedPercent" :stroke-width="10"
+              :format="() => `${changedReport.replaced_count}/${changedReport.total_changed} 已替换`" />
+            <div class="changed-actions">
+              <el-button type="primary" @click="downloadChanged(false)">导出改动章发布包</el-button>
+              <el-button @click="downloadChanged(true)">只导出未替换章</el-button>
+              <el-button @click="loadChangedChapters">刷新清单</el-button>
+            </div>
+            <el-table :data="changedReport.chapters" size="small" max-height="560">
+              <el-table-column label="已替换" width="76">
+                <template #default="{ row }">
+                  <el-checkbox :model-value="row.replaced"
+                    :aria-label="`第${row.chapter_number}章已在后台替换`"
+                    @change="(v: any) => toggleReplaced(row, !!v)" />
+                </template>
+              </el-table-column>
+              <el-table-column label="章节" min-width="220">
+                <template #default="{ row }">
+                  第{{ row.chapter_number }}章《{{ row.title }}》
+                </template>
+              </el-table-column>
+              <el-table-column label="润色版" width="90">
+                <template #default="{ row }">v{{ row.version_number }}</template>
+              </el-table-column>
+              <el-table-column label="效果" min-width="170">
+                <template #default="{ row }">{{ changedEffectText(row) }}</template>
+              </el-table-column>
+              <el-table-column label="后台替换" width="130">
+                <template #default="{ row }">
+                  <el-tag v-if="row.replaced" type="success" size="small">已替换</el-tag>
+                  <el-tag v-else-if="row.needs_platform_replace" type="warning" size="small">需去后台替换</el-tag>
+                  <el-tag v-else type="info" size="small">未标记已发布</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="140">
+                <template #default="{ row }">
+                  <el-button size="small" @click="copyPolished(row)">复制润色正文</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <p class="field-note">{{ changedReport.note }}</p>
           </section>
 
           <template v-if="precheck">
@@ -745,7 +798,7 @@ async function loadDetemplateLatest() {
       await loadDetemplateLatest()
       if (!detemplateRunning.value) {
         clearInterval(detemplateTimer); detemplateTimer = null
-        doPrecheck()
+        doPrecheck(); loadChangedChapters()
       }
     }, 3000)
   }
@@ -794,6 +847,52 @@ async function resumeDetemplate() {
     loadDetemplateLatest()
   } catch (e) { /* 拦截器已提示 */ loadDetemplateLatest() }
   finally { detemplateStarting.value = false }
+}
+// 润色改动章清单与重新上传
+const changedReport = ref<any>(null)
+const changedPercent = computed(() => {
+  const t = changedReport.value?.total_changed || 0
+  return t ? Math.round(1000 * (changedReport.value.replaced_count || 0) / t) / 10 : 0
+})
+async function loadChangedChapters() {
+  if (!precheckProjectId.value) return
+  try {
+    changedReport.value = await get(
+      `/api/publishing/projects/${precheckProjectId.value}/detemplate/changed`)
+  } catch (e) { /* 拦截器已提示 */ }
+}
+function changedEffectText(row: any) {
+  const e = row.effect || {}
+  if (e.before_composite != null) return `复审综合 ${e.before_composite}→${e.after_composite}`
+  if (row.ai_risk_before != null) return `AI味 ${row.ai_risk_before}→${row.ai_risk_after}`
+  return '—'
+}
+async function downloadChanged(onlyUnreplaced: boolean) {
+  if (!precheckProjectId.value) return
+  const q = onlyUnreplaced ? '?only_unreplaced=true' : ''
+  const ok = await downloadBlob(
+    `/api/publishing/projects/${precheckProjectId.value}/detemplate/changed/download${q}`,
+    undefined, 'detemplate-changed.zip')
+  if (ok) ElMessage.success('改动章发布包已下载，解压后按章号去番茄后台逐章替换')
+}
+async function copyPolished(row: any) {
+  try {
+    const data: any = await get(
+      `/api/publishing/chapters/${row.chapter_id}/detemplate/publish-text`)
+    await copyText(data.publish_text,
+      `第${row.chapter_number}章润色正文已复制，去番茄后台打开该章粘贴替换`)
+  } catch (e) { /* 拦截器已提示 */ }
+}
+async function toggleReplaced(row: any, replaced: boolean) {
+  try {
+    const r: any = await post(
+      `/api/publishing/chapters/${row.chapter_id}/detemplate/mark-replaced`,
+      { replaced })
+    ElMessage.success(replaced
+      ? `第${row.chapter_number}章已标记替换（${r.replaced_count}/${r.total_changed}）`
+      : `第${row.chapter_number}章已取消替换标记`)
+    await loadChangedChapters()
+  } catch (e) { /* 拦截器已提示 */ loadChangedChapters() }
 }
 function recordUrl(row: any): string {
   return String(row?.external_url || row?.url || '')
@@ -899,7 +998,7 @@ function loadTab() {
   else if (tab.value === 'precheck') {
     if (!precheckProjectId.value) precheckProjectId.value = store.currentProjectId
     loadDetemplateModels()
-    if (precheckProjectId.value) { doPrecheck(); loadDetemplateLatest() }
+    if (precheckProjectId.value) { doPrecheck(); loadDetemplateLatest(); loadChangedChapters() }
   } else loadRecords()
 }
 
@@ -1099,6 +1198,8 @@ onMounted(() => {
 .field > span { font-size:13px; color:#5b6478; font-weight:600; }
 .field :deep(.el-select), .field :deep(.el-input-number) { width:100%; }
 .detemplate-actions { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:8px; }
+.changed-box { border-color:#b7e4c7; background:#f6fef9; }
+.changed-actions { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
 .detemplate-actions :deep(.el-button) { margin-left:0; }
 .field-note { margin:10px 0 0; font-size:12px; color:#8a93a6; }
 .estimate-strip { display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:12px; padding:10px 12px; border-radius:8px; background:#eef5ff; color:#41506b; font-size:13px; }

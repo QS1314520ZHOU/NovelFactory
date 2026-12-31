@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from .. import config
@@ -16,7 +16,9 @@ from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
                           prepare_publish_job, publish_precheck,
                           precheck_report_markdown, rename_chapter_title,
                           zip_package)
-from ..detemplate import (estimate_detemplate, latest_detemplate,
+from ..detemplate import (changed_chapters, chapter_polish_publish_text,
+                          estimate_detemplate, export_changed_package,
+                          latest_detemplate, mark_chapter_replaced,
                           resume_detemplate, rollback_chapter_version,
                           start_detemplate)
 from ..netguard import validate_http_url
@@ -58,6 +60,10 @@ class DetemplateIn(BaseModel):
 
 class RollbackVersionIn(BaseModel):
     version_number: int
+
+
+class MarkReplacedIn(BaseModel):
+    replaced: bool = True
 
 
 @router.get("/projects/{project_id}/precheck")
@@ -150,6 +156,55 @@ async def detemplate_resume(project_id: str, payload: DetemplateIn,
 async def detemplate_latest(project_id: str, db: Database = Depends(get_db)):
     task = await latest_detemplate(db, project_id)
     return ok(serialize(task) if task else None)
+
+
+@router.get("/projects/{project_id}/detemplate/changed")
+async def detemplate_changed(project_id: str,
+                             db: Database = Depends(get_db)):
+    """润色改动章清单：章号/标题/版本/效果/是否需后台替换/已替换进度。"""
+    try:
+        return ok(serialize(await changed_chapters(db, project_id)))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/detemplate/changed/download")
+async def detemplate_changed_download(project_id: str,
+                                      only_unreplaced: bool = False,
+                                      db: Database = Depends(get_db)):
+    """一键导出仅改动章发布包（按章号 txt + 改动清单），人工去后台替换。"""
+    try:
+        data, filename = await export_changed_package(
+            db, project_id, only_unreplaced=only_unreplaced)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition":
+                             f"attachment; filename={filename}"})
+
+
+@router.get("/chapters/{chapter_id}/detemplate/publish-text")
+async def detemplate_publish_text(chapter_id: str,
+                                  db: Database = Depends(get_db)):
+    """单章润色正文，复制后粘贴到平台后台替换。"""
+    try:
+        return ok(await chapter_polish_publish_text(db, chapter_id))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/chapters/{chapter_id}/detemplate/mark-replaced")
+async def detemplate_mark_replaced(chapter_id: str,
+                                   payload: MarkReplacedIn,
+                                   db: Database = Depends(get_db)):
+    """勾选已在平台后台替换，返回已替换进度。"""
+    try:
+        result = await mark_chapter_replaced(
+            db, chapter_id, payload.replaced)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok(serialize(result),
+              "已标记后台替换完成" if payload.replaced else "已取消替换标记")
 
 
 @router.post("/chapters/{chapter_id}/rollback-version")

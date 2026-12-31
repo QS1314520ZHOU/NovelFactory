@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
+import json
 import logging
+import re
 import time
+import zipfile
 
 from . import checks, platform_precheck
 from .agents import (compliance_review_agent, detemplate_agent,
@@ -20,7 +24,7 @@ from .db import Database
 from .llm import resolve_chain
 from .production import LeaseLost, TaskCancelled, TaskPaused, _add_version, enqueue_task
 from .publishing import publish_precheck
-from .utils import count_cjk_words, now
+from .utils import count_cjk_words, format_publish_text, now
 
 logger = logging.getLogger("novelfactory.detemplate")
 
@@ -1049,3 +1053,197 @@ async def rollback_chapter_version(db: Database, chapter_id: str,
                  f"第{chapter.get('chapter_number')}章回滚到 v{version_number}",
                  project_id=chapter.get("project_id"))
     return await db.col("chapters").find_one({"_id": chapter_id})
+
+
+async def changed_chapters(db: Database, project_id: str) -> dict:
+    """润色改动章清单：哪些章改过、改成哪版、要不要去后台替换。
+
+    数据源是 chapter_versions 里 source=detemplate_polish 的版本记录
+    （含历史批次，Qin 83 章那批也查得到），每章取最新润色版。
+    已替换状态存章节 platform_replaced_version，勾选后进度可查。
+    """
+    project = await db.col("projects").find_one({"_id": project_id})
+    if not project:
+        raise ValueError("项目不存在")
+    versions = [v async for v in db.col("chapter_versions").find(
+        {"project_id": project_id, "source": "detemplate_polish"})
+        .sort([("chapter_number", 1), ("version_number", 1)])]
+    latest: dict[str, dict] = {}
+    rounds: dict[str, int] = {}
+    for v in versions:
+        latest[v["chapter_id"]] = v
+        rounds[v["chapter_id"]] = rounds.get(v["chapter_id"], 0) + 1
+    chapters = {c["_id"]: c for c in await _project_chapters(db, project_id)}
+    rows = []
+    for cid, v in latest.items():
+        c = chapters.get(cid)
+        if not c:
+            continue
+        ver_no = int(v.get("version_number") or 0)
+        # _add_version 把 extra 合并到版本文档顶层
+        effect = v.get("effect") or {}
+        replaced = int(c.get("platform_replaced_version") or 0) >= ver_no \
+            and ver_no > 0
+        published = c.get("status") == "PUBLISHED"
+        needs = bool(c.get("platform_replace_pending")) or (
+            published and not replaced)
+        rows.append({
+            "chapter_id": cid,
+            "chapter_number": c.get("chapter_number"),
+            "title": c.get("title") or v.get("title") or "",
+            "version_number": ver_no,
+            "current_version": c.get("version_count"),
+            "is_current": int(c.get("version_count") or 0) == ver_no,
+            "polish_rounds": rounds.get(cid, 1),
+            "published": published,
+            "needs_platform_replace": needs and not replaced,
+            "replaced": replaced,
+            "replaced_at": c.get("platform_replaced_at"),
+            "ai_risk_before": v.get("ai_risk_before"),
+            "ai_risk_after": v.get("ai_risk_after"),
+            "effect": {
+                "quality_before": effect.get("quality_before"),
+                "quality_after": effect.get("quality_after"),
+                "before_composite": effect.get("before_composite"),
+                "after_composite": effect.get("after_composite"),
+                "decision": effect.get("decision"),
+            } if effect else None,
+            "polished_at": v.get("created_at"),
+        })
+    rows.sort(key=lambda r: r["chapter_number"] or 0)
+    return {
+        "project_id": project_id,
+        "project_name": project.get("name") or "",
+        "total_changed": len(rows),
+        "needs_replace_count": sum(1 for r in rows
+                                    if r["needs_platform_replace"]),
+        "replaced_count": sum(1 for r in rows if r["replaced"]),
+        "chapters": rows,
+        "note": ("改动章以润色版本记录为准（含历史批次）；已发布章需去"
+                 "番茄后台逐章替换正文，替换完在清单里勾选。系统内"
+                 "未标记已发布的章也列出，是否需替换以你后台实际为准。"),
+    }
+
+
+async def mark_chapter_replaced(db: Database, chapter_id: str,
+                                replaced: bool) -> dict:
+    """勾选/取消「已在平台后台替换」，进度落章节字段可查。"""
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    if not chapter:
+        raise ValueError("章节不存在")
+    latest = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id, "source": "detemplate_polish"},
+        sort=[("version_number", -1)])
+    if not latest:
+        raise ValueError("该章没有润色版本，无需标记替换")
+    ver_no = int(latest.get("version_number") or 0)
+    if replaced:
+        update = {"platform_replaced_version": ver_no,
+                  "platform_replaced_at": now(),
+                  "platform_replace_pending": False,
+                  "updated_at": now()}
+    else:
+        update = {"platform_replaced_version": 0,
+                  "platform_replaced_at": None,
+                  "platform_replace_pending":
+                      chapter.get("status") == "PUBLISHED",
+                  "updated_at": now()}
+    await db.col("chapters").update_one({"_id": chapter_id},
+                                        {"$set": update})
+    await db.log("去模板化润色",
+                 f"第{chapter.get('chapter_number')}章"
+                 f"{'已标记后台替换完成' if replaced else '取消已替换标记'}"
+                 f"（润色版 v{ver_no}）",
+                 project_id=chapter.get("project_id"))
+    report = await changed_chapters(db, chapter.get("project_id"))
+    row = next((r for r in report["chapters"]
+                if r["chapter_id"] == chapter_id), None)
+    return {"chapter": row, "replaced_count": report["replaced_count"],
+            "total_changed": report["total_changed"],
+            "needs_replace_count": report["needs_replace_count"]}
+
+
+async def chapter_polish_publish_text(db: Database,
+                                      chapter_id: str) -> dict:
+    """单章润色正文（可直接粘贴后台，段间空行，不含模型名）。"""
+    chapter = await db.col("chapters").find_one({"_id": chapter_id})
+    if not chapter:
+        raise ValueError("章节不存在")
+    latest = await db.col("chapter_versions").find_one(
+        {"chapter_id": chapter_id, "source": "detemplate_polish"},
+        sort=[("version_number", -1)])
+    if not latest:
+        raise ValueError("该章没有润色版本")
+    # 当前正文若已是润色版或更新版本，以当前正文为准；否则用润色版
+    if int(chapter.get("version_count") or 0) >= int(
+            latest.get("version_number") or 0):
+        title, content = chapter.get("title"), chapter.get("content")
+        ver_no = chapter.get("version_count")
+    else:
+        title, content = latest.get("title"), latest.get("content")
+        ver_no = latest.get("version_number")
+    return {"chapter_id": chapter_id,
+            "chapter_number": chapter.get("chapter_number"),
+            "title": title or "", "version_number": ver_no,
+            "publish_text": format_publish_text(
+                title or "", content or "",
+                chapter.get("chapter_number"))}
+
+
+async def export_changed_package(db: Database, project_id: str,
+                                 only_unreplaced: bool = False) -> tuple:
+    """一键导出仅改动章发布包：按章号 txt + 改动清单 + manifest。
+
+    返回 (zip_bytes, filename)。正文为可粘贴格式，不含模型归属。
+    """
+    report = await changed_chapters(db, project_id)
+    rows = [r for r in report["chapters"]
+            if not only_unreplaced or not r["replaced"]]
+    if not rows:
+        raise ValueError("没有可导出的改动章（可能已全部标记替换）")
+    buf = io.BytesIO()
+    manifest = []
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for r in rows:
+            text = await chapter_polish_publish_text(db, r["chapter_id"])
+            safe = re.sub(r'[\\/:*?"<>|\s]+', "_",
+                          r["title"] or "untitled")[:30]
+            fname = (f"chapters/chapter_{int(r['chapter_number']):04d}"
+                     f"_{safe}.txt")
+            zf.writestr(fname, text["publish_text"])
+            manifest.append({**{k: r[k] for k in (
+                "chapter_id", "chapter_number", "title", "version_number",
+                "published", "needs_platform_replace", "replaced")},
+                "file": fname})
+        lines = [f"# 润色改动章清单 · {report['project_name']}", "",
+                 f"共 {len(rows)} 章"
+                 + ("（仅未替换）" if only_unreplaced else "")
+                 + f"，已替换 {report['replaced_count']}/"
+                   f"{report['total_changed']}。", "",
+                 "用法：到番茄作家后台逐章打开对应章节，粘贴 chapters/ "
+                 "里同章号 txt 的正文替换；替换完回系统发布预检页"
+                 "改动清单勾选「已替换」。", ""]
+        for r in rows:
+            eff = r.get("effect") or {}
+            eff_text = ""
+            if eff.get("before_composite") is not None:
+                eff_text = (f" · 复审综合 {eff['before_composite']}"
+                            f"→{eff['after_composite']}")
+            elif r.get("ai_risk_before") is not None:
+                eff_text = (f" · AI味 {r['ai_risk_before']}"
+                            f"→{r['ai_risk_after']}")
+            lines.append(
+                f"- 第{r['chapter_number']}章《{r['title']}》"
+                f" 润色版 v{r['version_number']}"
+                f"{' · 已发布需后台替换' if r['needs_platform_replace'] else ''}"
+                f"{' · 已替换' if r['replaced'] else ''}{eff_text}")
+        zf.writestr("改动清单.md", "\n".join(lines) + "\n")
+        zf.writestr("manifest.json", json.dumps(
+            {"project_id": project_id,
+             "project_name": report["project_name"],
+             "only_unreplaced": only_unreplaced,
+             "total_changed": report["total_changed"],
+             "replaced_count": report["replaced_count"],
+             "chapters": manifest}, ensure_ascii=False, indent=2))
+    stamp = now().strftime("%Y%m%d%H%M")
+    return buf.getvalue(), f"detemplate-changed-{stamp}.zip"
