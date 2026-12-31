@@ -128,6 +128,8 @@ async def list_short_stories(page: int = 1, page_size: int = 12,
     q: dict = {}
     if status:
         q["status"] = status
+    else:
+        q["status"] = {"$ne": "archived"}  # 清理归档默认不进列表
     if genre:
         q["genre"] = genre
     if submission_status:
@@ -239,6 +241,108 @@ async def create_short_story(payload: ShortStoryCreate,
                  f"创建短故事《{title}》（{ss.TIER_LABELS[tier]}，目标{words}字）",
                  project_id=story_id)
     return ok(ss.serialize_story(doc, detail=True), "短故事已创建")
+
+
+
+_TOUTIAO_TITLE_RE = re.compile(r"^【(微头条观点|资讯解读|短故事素材|长篇题材)】")
+
+
+async def _miscreated_toutiao_stories(db: Database) -> list[dict]:
+    """存量误建短故事：头条选题被自动建成短故事且未投稿。
+
+    识别：来源标记 auto_create/头条快照、候选来源为头条热点、
+    或标题带头条类型前缀。已投稿/已签约绝不进清理清单。
+    """
+    rows = [s async for s in db.col("short_stories").find(
+        {"submission_status": {"$in": ["not_submitted", None, ""]},
+         "status": {"$ne": "archived"}}).sort("created_at", -1)]
+    cand_ids = [s["topic_candidate_id"] for s in rows
+                if s.get("topic_candidate_id")]
+    cands = {}
+    if cand_ids:
+        cands = {c["_id"]: c async for c in db.col("topic_candidates").find(
+            {"_id": {"$in": cand_ids}})}
+    out = []
+    for s in rows:
+        cand = cands.get(s.get("topic_candidate_id")) or {}
+        snap = s.get("topic_snapshot") or {}
+        reason = ""
+        if cand.get("source") == "头条热点" or snap.get("source") == "头条热点":
+            reason = "头条选题自动创建"
+        elif _TOUTIAO_TITLE_RE.match(s.get("title") or ""):
+            reason = "标题带头条选题类型前缀"
+        elif s.get("source") == "auto_create" and cand.get("toutiao_type"):
+            reason = "头条选题自动创建"
+        if not reason:
+            continue
+        out.append({
+            "id": s["_id"], "title": s.get("title") or "",
+            "status": s.get("status") or "",
+            "submission_status": s.get("submission_status") or "not_submitted",
+            "toutiao_type": cand.get("toutiao_type") or "",
+            "reason": reason,
+            "created_at": serialize(s.get("created_at"))})
+    return out
+
+
+class CleanupIn(BaseModel):
+    story_ids: list[str] = Field(default_factory=list, max_length=200)
+    action: str = "delete"  # delete | archive
+    confirm: bool = False
+
+
+@router.get("/auto-created-toutiao")
+async def list_miscreated_toutiao(db: Database = Depends(get_db)):
+    """存量误建清理清单（删除前确认清单，未投稿才可清理）。"""
+    items = await _miscreated_toutiao_stories(db)
+    return ok({"items": items, "count": len(items)})
+
+
+@router.post("/auto-created-toutiao/cleanup")
+async def cleanup_miscreated_toutiao(payload: CleanupIn,
+                                     db: Database = Depends(get_db)):
+    """批量清理误建短故事：须 confirm 且只处理清单内未投稿稿。
+
+    生成中的先取消任务再删；归档则置 archived 默认列表不再显示。
+    """
+    if not payload.confirm:
+        raise HTTPException(status_code=400,
+                            detail="批量清理须先看清单并确认")
+    if payload.action not in ("delete", "archive"):
+        raise HTTPException(status_code=400, detail="清理方式只能是删除或归档")
+    eligible = {i["id"]: i for i in await _miscreated_toutiao_stories(db)}
+    done, skipped = [], []
+    for sid in payload.story_ids:
+        if sid not in eligible:
+            skipped.append(sid)
+            continue
+        # 取消活跃生成任务，防删后 worker 继续写
+        await db.col("agent_tasks").update_many(
+            {"task_type": "write_short_story", "payload.story_id": sid,
+             "status": {"$in": ACTIVE_TASK_STATUSES}},
+            {"$set": {"cancel_requested": True, "updated_at": now()}})
+        if payload.action == "archive":
+            await db.col("short_stories").update_one(
+                {"_id": sid},
+                {"$set": {"status": "archived", "active_task_id": None,
+                          "updated_at": now()}})
+        else:
+            await db.col("short_story_versions").delete_many(
+                {"story_id": sid})
+            for col in ("agent_tasks", "task_logs", "agent_runs"):
+                await db.col(col).delete_many({"project_id": sid})
+            await db.col("short_stories").delete_one({"_id": sid})
+            await db.col("topic_candidates").update_many(
+                {"short_story_id": sid},
+                {"$unset": {"short_story_id": "", "short_story_at": ""},
+                 "$set": {"status": "candidate", "updated_at": now()}})
+        done.append(sid)
+    await db.log("short_story",
+                 f"批量清理头条误建短故事 {len(done)} 篇"
+                 f"（{'删除' if payload.action == 'delete' else '归档'}）",
+                 level="WARNING")
+    return ok({"done": done, "skipped": skipped,
+               "action": payload.action}, "清理完成")
 
 
 @router.get("/{story_id}")

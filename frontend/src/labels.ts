@@ -102,6 +102,7 @@ export const SHORT_STORY_STATUS_LABELS: LabelMap = {
   ready: '已就绪',
   failed: '失败',
   eliminated: '已淘汰',
+  archived: '已归档',
 }
 
 /** 番茄短故事投稿状态（rejected 在此语境为退稿，不同于选题未入选） */

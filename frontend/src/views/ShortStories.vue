@@ -5,6 +5,7 @@
       description="番茄短故事：选题梗概生成完整短篇，审查修订后导出投稿包，人工投稿并回填状态"
     >
       <template #actions>
+        <el-button @click="openCleanup">清理头条误建</el-button>
         <el-button type="primary" @click="openCreate">新建短故事</el-button>
         <el-button :loading="loading" @click="load()">刷新</el-button>
       </template>
@@ -697,6 +698,23 @@
         <EmptyHint v-else-if="!detailLoading" text="详情加载失败，请关闭后重试" />
       </div>
     </el-drawer>
+    <el-dialog v-model="cleanupVisible" title="清理头条误建短故事" width="min(720px, 94vw)">
+      <p class="text-muted">以下为头条选题被自动建成短故事且未投稿的存量稿。勾选后批量删除或归档；已投稿稿不在清单内。</p>
+      <el-table :data="cleanupItems" v-loading="cleanupLoading" @selection-change="(rows: any[]) => cleanupSelected = rows">
+        <el-table-column type="selection" width="45" />
+        <el-table-column label="标题" min-width="240" prop="title" show-overflow-tooltip />
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">{{ labelOf(SHORT_STORY_STATUS_LABELS, row.status) }}</template>
+        </el-table-column>
+        <el-table-column label="来源" min-width="160" prop="reason" />
+      </el-table>
+      <EmptyHint v-if="!cleanupLoading && !cleanupItems.length" text="没有头条误建的短故事" />
+      <template #footer>
+        <el-button @click="cleanupVisible = false">取消</el-button>
+        <el-button :disabled="!cleanupSelected.length" @click="doCleanup('archive')">批量归档</el-button>
+        <el-button type="danger" :disabled="!cleanupSelected.length" @click="doCleanup('delete')">批量删除</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -760,6 +778,32 @@ const DIMENSION_LABELS: Record<string, string> = {
   unlock: '30%解锁点', reversal: '反转合理性', water: '重复注水', tier: '字数档位',
 }
 
+const cleanupVisible = ref(false)
+const cleanupLoading = ref(false)
+const cleanupItems = ref<any[]>([])
+const cleanupSelected = ref<any[]>([])
+async function openCleanup() {
+  cleanupVisible.value = true
+  cleanupLoading.value = true
+  try {
+    const r: any = await get('/api/short-stories/auto-created-toutiao')
+    cleanupItems.value = r?.items || []
+    cleanupSelected.value = []
+  } finally { cleanupLoading.value = false }
+}
+async function doCleanup(action: string) {
+  const n = cleanupSelected.value.length
+  try {
+    await ElMessageBox.confirm(
+      `确认${action === 'delete' ? '删除' : '归档'}选中的 ${n} 篇头条误建短故事？`,
+      '批量清理', { type: 'warning', confirmButtonText: '确认清理', cancelButtonText: '取消' })
+  } catch { return }
+  const r: any = await post('/api/short-stories/auto-created-toutiao/cleanup', {
+    story_ids: cleanupSelected.value.map((x: any) => x.id), action, confirm: true })
+  ElMessage.success(`已清理 ${(r?.done || []).length} 篇`)
+  cleanupVisible.value = false
+  await load()
+}
 const loading = ref(false)
 const items = ref<any[]>([])
 const total = ref(0)

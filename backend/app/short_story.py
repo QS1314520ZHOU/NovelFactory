@@ -33,7 +33,8 @@ from .utils import (chapter_heading, count_cjk_words, new_id, normalize_paragrap
 logger = logging.getLogger("novelfactory.short_story")
 
 STATUSES = ("draft", "queued", "generating", "reviewing", "revising",
-            "ready", "failed", "eliminated")  # eliminated=投稿质量淘汰/不建议投稿
+            "ready", "failed", "eliminated", "archived")
+# eliminated=投稿质量淘汰/不建议投稿；archived=清理归档（默认列表不显示）
 ACTIVE_STATUSES = ("queued", "generating", "reviewing", "revising")
 SUBMISSION_STATUSES = ("not_submitted", "submitted", "signed", "rejected")
 TARGET_TIERS = ("ultra_short", "mid_short")
