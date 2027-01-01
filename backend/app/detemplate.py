@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import re
 import time
 import zipfile
@@ -22,7 +23,8 @@ from .agents import (compliance_review_agent, detemplate_agent,
                      originality_review_agent, quality_review_agent)
 from .db import Database
 from .attribution import attribution_from_result
-from .llm import call_json, resolve_chain
+from .llm import (BudgetExceeded, CallLimitExceeded, call_json,
+                  resolve_chain)
 from .production import LeaseLost, TaskCancelled, TaskPaused, _add_version, enqueue_task
 from .publishing import publish_precheck
 from .utils import count_cjk_words, format_publish_text, now
@@ -64,6 +66,49 @@ EFFECT_COMPOSITE_THRESHOLD = 2.0
 EFFECT_AI_RISK_THRESHOLD = 1.5
 EFFECT_GRADE_LABELS = {"improved": "明显改善", "unchanged": "无变化",
                        "worse": "变差", "unknown": "效果未知"}
+
+# 每章每轮名义调用数：1 次改写 + 原稿三路复审 + 新稿三路复审
+# + 1 次逐问题语义复审 = 8 次。整批预算必须按 >=8 次/章/轮重算
+# 并覆盖全部调用（改写/三路复审/语义复审），否则默认单任务上限
+# 60 次跑十几章就被复审调用截断、整批跑不完。
+CALLS_PER_CHAPTER_ROUND = 8
+
+
+def detemplate_call_budget(chapter_count: int, max_rounds: int) -> int:
+    """整批调用预算：每章每轮 >=8 次 + 失败重试轮 8 次/章 +
+    解析重试/续写余量。预算是防失控上限，不是预计消耗。"""
+    n = max(1, int(chapter_count or 1))
+    rounds = max(1, int(max_rounds or 1))
+    return max(120, n * CALLS_PER_CHAPTER_ROUND * (rounds + 1) + 20)
+
+
+def _validate_cost_cap(value) -> float:
+    """cost_cap 校验：NaN/Infinity/负数/布尔一律拒绝。
+
+    NaN 与任何数比较都为 False，旧写法 max(0.0, float(nan)) 会让
+    费用上限静默失效（cost_cap > 0 恒假），必须显式拦截。
+    """
+    if isinstance(value, bool):
+        raise ValueError("费用上限 cost_cap 必须是有限非负数")
+    try:
+        cap = float(value or 0)
+    except (TypeError, ValueError):
+        raise ValueError("费用上限 cost_cap 必须是有限非负数") from None
+    if not math.isfinite(cap) or cap < 0:
+        raise ValueError("费用上限 cost_cap 必须是有限非负数")
+    return cap
+
+
+async def _gather_cancel_orphans(coros) -> list:
+    """gather 但任一失败/取消时取消其余在途任务，不留孤儿继续烧调用。"""
+    tasks = [asyncio.create_task(c) for c in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def grade_polish_effect(ai_risk_before, ai_risk_after,
@@ -381,6 +426,7 @@ def _problem_status(category: str, after_text: str, after_risk: float,
             any(k in f"{i.get('type') or ''}{i.get('evidence') or ''}"
                 f"{i.get('suggestion') or ''}" for k in keywords)
             and i.get("severity") in ("critical", "major")
+            and i.get("evidence_verified") is not False
             for i in issues):
         return "unresolved"
     entry = (verified or {}).get(category)
@@ -454,6 +500,8 @@ def choose_better(before: dict, after: dict, before_risk: float,
     for i in after.get("issues") or []:
         if i.get("severity") not in ("critical", "major"):
             continue
+        if i.get("evidence_verified") is False:
+            continue  # 证据验真失败不作拒绝依据（防编造证据误杀）
         blob = f"{i.get('type') or ''}{i.get('evidence') or ''}"
         if any(k in blob for k in _CAUSAL_KEYWORDS) and (
                 str(i.get("type") or ""), str(i.get("severity"))) \
@@ -467,16 +515,21 @@ def choose_better(before: dict, after: dict, before_risk: float,
             targeted = False
             reasons.append("润色稿与原稿无实质改动")
         else:
+            # targeted 只对套话/梗概：这两类证据是问题句本身，保留即
+            # 未针对。其余分类（AI味/结构同构/章首雷同/开篇专项等）
+            # 证据多为章首样本句，保留首句不等于没改，不得误拒。
+            targeted_problems = [
+                d for d in problems
+                if str(d.get("category") or "").split("·")[0]
+                in ("套话堆叠", "梗概式推进")]
             evidences = [str(d.get("evidence") or "").strip()
-                         for d in problems]
+                         for d in targeted_problems]
             evidences = [e for e in evidences if len(e) >= 8]
             if evidences:
-                # 每条证据逐项核对：任一诊断证据原样保留即未针对该问题
-                untouched = [problems[i]["category"]
-                             for i, e in enumerate(
-                                 [str(d.get("evidence") or "").strip()
-                                  for d in problems])
-                             if len(e) >= 8 and e in after_text]
+                untouched = [d["category"] for d in targeted_problems
+                             if len(str(d.get("evidence") or "").strip()) >= 8
+                             and str(d.get("evidence") or "").strip()
+                             in after_text]
                 targeted = not untouched
                 if untouched:
                     reasons.append("诊断证据句未被改动（未针对）："
@@ -569,20 +622,33 @@ def choose_better(before: dict, after: dict, before_risk: float,
 def _review_summary(q: dict, o: dict, c: dict) -> dict:
     issues = (q.get("issues") or []) + (o.get("issues") or []) \
         + (c.get("violations") or [])
+    # 计数只算证据验真通过（或未标注）的条目：evidence_verified=False
+    # 是模型编造/对不上原文的证据，计数会误杀润色稿（与生产管线
+    # _evidenced 口径一致）；条目本身保留在 issues 里留痕。
+    evidenced = [i for i in issues
+                 if i.get("evidence_verified") is not False]
+    compliance_passed = bool(c.get("passed"))
+    if not compliance_passed and c.get("risk_level") != "高" and not any(
+            v.get("severity") in ("critical", "major")
+            and v.get("evidence_verified") is not False
+            for v in (c.get("violations") or [])):
+        # 合规未通过仅由证据验真失败的 critical/major 触发时不误杀
+        compliance_passed = True
     return {"quality_scores": q.get("scores") or {},
             "quality_total": q.get("llm_total"),
             "quality_summary": q.get("summary") or "",
             "originality_risk": o.get("risk_level"),
             "originality_summary": o.get("summary") or "",
-            "compliance_passed": bool(c.get("passed")),
+            "compliance_passed": compliance_passed,
             "compliance_risk": c.get("risk_level"),
             "compliance_summary": c.get("summary") or "",
-            "critical_count": sum(1 for i in issues
+            "critical_count": sum(1 for i in evidenced
                                   if i.get("severity") == "critical"),
-            "major_count": sum(1 for i in issues
+            "major_count": sum(1 for i in evidenced
                                if i.get("severity") == "major"),
             "issues": [{"type": i.get("type"), "severity": i.get("severity"),
                         "evidence": str(i.get("evidence") or "")[:160],
+                        "evidence_verified": i.get("evidence_verified"),
                         "suggestion": str(i.get("suggestion") or "")[:160]}
                        for i in issues[:12]]}
 
@@ -621,7 +687,8 @@ def diagnosis_review_prompt(diagnosis: list[dict], before_text: str,
 async def _diagnosis_semantic_review(db: Database, *, project_id: str,
                                      task_id: str, diagnosis: list[dict],
                                      before_text: str,
-                                     after_text: str) -> dict:
+                                     after_text: str,
+                                     call_limit_override: int | None = None) -> dict:
     """逐问题语义复审生产者：resolved_diagnoses 的唯一来源。
 
     输出经结构校验（证据逐字核对）；校验失败带错误重试一次，仍失败
@@ -638,7 +705,10 @@ async def _diagnosis_semantic_review(db: Database, *, project_id: str,
             res = await call_json(
                 db, task_type="quality_review", agent="quality_reviewer",
                 system=system, user=user, project_id=project_id,
-                task_id=task_id, temperature=0.1, max_tokens=4000)
+                task_id=task_id, temperature=0.1, max_tokens=4000,
+                call_limit_override=call_limit_override)
+        except (BudgetExceeded, CallLimitExceeded):
+            raise  # 预算类异常上抛停批，绝不吞成待复审继续烧下一章
         except Exception as e:  # 模型不可用：如实记录，不编造语义解决
             return {"resolved_diagnoses": [],
                     "validation_errors": [f"逐问题复审调用失败：{e}"],
@@ -669,24 +739,28 @@ async def _independent_review(db: Database, *, project_id: str,
                               project_name: str, chapter: dict, text: str,
                               title: str, task_id: str, round_no: int,
                               version_number: int,
-                              compare_docs: list[dict]) -> dict:
+                              compare_docs: list[dict],
+                              call_limit_override: int | None = None) -> dict:
     """独立复审：六维质量 + 原创 + 合规三路并行（复用现有审查 Agent）。"""
     ctx = {"project_id": project_id, "project_name": project_name,
            "chapter_number": chapter.get("chapter_number"),
            "bible": {}, "characters": [], "chapter_plan": {}}
     sim = checks.originality_similarity(text, compare_docs)
-    q, o, c = await asyncio.gather(
+    q, o, c = await _gather_cancel_orphans([
         quality_review_agent(db, ctx, text, title, task_id=task_id,
                              round_no=round_no,
-                             version_number=version_number),
+                             version_number=version_number,
+                             call_limit_override=call_limit_override),
         originality_review_agent(db, ctx, text, task_id=task_id,
                                  round_no=round_no,
                                  version_number=version_number,
-                                 compare_docs=sim["top"]),
+                                 compare_docs=sim["top"],
+                                 call_limit_override=call_limit_override),
         compliance_review_agent(
             db, ctx, text, task_id=task_id, round_no=round_no,
             version_number=version_number,
-            prefilter_hits=checks.compliance_prefilter(text)))
+            prefilter_hits=checks.compliance_prefilter(text),
+            call_limit_override=call_limit_override)])
     summary = _review_summary(q, o, c)
     summary["model_attribution"] = {
         "quality": q.get("model_attribution"),
@@ -800,7 +874,8 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
     concurrency = max(1, min(6, int(settings.get("worker_concurrency") or 2)))
     avg_seconds = (await _avg_latency_seconds(db, picked["model_id"])
                    if picked else None)
-    eta_seconds = (round(avg_seconds * len(unqualified) * 4
+    eta_seconds = (round(avg_seconds * len(unqualified)
+                         * CALLS_PER_CHAPTER_ROUND
                          * (1 + 0.5 * max(0, max_rounds - 1)) / concurrency)
                    if avg_seconds else None)
     return {"scope": scope, "chapter_count": len(chapters),
@@ -813,7 +888,8 @@ async def estimate_detemplate(db: Database, project_id: str, scope: str = "all",
             "published_count": sum(1 for c in chapters
                                    if c.get("status") == "PUBLISHED"),
             "total_chars": total_chars, "max_rounds": max_rounds,
-            "estimated_calls": int(len(unqualified) * 7 * (1 + 0.5 * max(0, max_rounds - 1))),
+            "estimated_calls": int(len(unqualified) * CALLS_PER_CHAPTER_ROUND
+                                   * (1 + 0.5 * max(0, max_rounds - 1))),
             "estimated_cost": est_cost, "priced": priced,
             "model_name": model_name,
             "note": ("只改诊断不合格章（合格章跳过）；每章含改写+原稿/新稿"
@@ -831,7 +907,7 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
     if scope not in SCOPES:
         raise ValueError(f"润色范围不合法：{scope}")
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
-    cost_cap = max(0.0, float(cost_cap or 0))
+    cost_cap = _validate_cost_cap(cost_cap)
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
         raise ValueError("项目不存在")
@@ -852,7 +928,7 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
     est = await estimate_detemplate(db, project_id, scope, max_rounds,
                                     model_id=model_id,
                                     chapter_ids=chapter_ids)
-    task, _created = await enqueue_task(
+    task, created = await enqueue_task(
         db, project_id, "detemplate_polish",
         {"scope": scope, "max_rounds": max_rounds, "cost_cap": cost_cap,
          "model_id": est.get("model_id"), "model_name": est.get("model_name"),
@@ -860,6 +936,12 @@ async def start_detemplate(db: Database, project_id: str, scope: str = "all",
          "estimate": est, "signing_mode": signing_mode,
          "chapter_ids": [c["_id"] for c in chapters]},
         agent="writer")
+    if not created:
+        # 并发启动撞唯一索引复用了胜者任务：按当前设置续跑应用设置，
+        # 不静默返回旧任务让用户以为本次设置已生效。
+        return await resume_detemplate(
+            db, project_id, scope, max_rounds, cost_cap, model_id=model_id,
+            chapter_ids=chapter_ids, signing_mode=signing_mode)
     return task
 
 
@@ -883,7 +965,7 @@ async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
     if scope not in SCOPES:
         raise ValueError(f"润色范围不合法：{scope}")
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(max_rounds or 2)))
-    cost_cap = max(0.0, float(cost_cap or 0))
+    cost_cap = _validate_cost_cap(cost_cap)
     task = await db.col("agent_tasks").find_one(
         {"project_id": project_id, "task_type": "detemplate_polish",
          "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING",
@@ -923,8 +1005,15 @@ async def resume_detemplate(db: Database, project_id: str, scope: str = "all",
             detail["active_chapters"] = []
             detail["current_chapter_number"] = None
             update["checkpoint.progress_detail"] = detail
+    # CAS 补租约快照：读任务与写回之间若已被 worker 重新领取
+    # （locked_by/execution_token/lease 变化），绝不能清掉新执行体
+    # 的锁或覆盖其 payload；快照不符返回最新状态让前端刷新。
     res = await db.col("agent_tasks").update_one(
-        {"_id": task["_id"], "status": task["status"]}, {"$set": update})
+        {"_id": task["_id"], "status": task["status"],
+         "locked_by": task.get("locked_by"),
+         "execution_token": task.get("execution_token"),
+         "lease_expires_at": task.get("lease_expires_at")},
+        {"$set": update})
     if res.matched_count == 0:  # 状态刚变化，返回最新让前端刷新
         return await latest_detemplate(db, project_id)
     await db.log("去模板化润色",
@@ -1026,7 +1115,7 @@ async def run_detemplate(db: Database, task: dict, *,
     payload = task.get("payload") or {}
     scope = payload.get("scope") or "all"
     max_rounds = max(1, min(MAX_ROUNDS_LIMIT, int(payload.get("max_rounds") or 2)))
-    cost_cap = max(0.0, float(payload.get("cost_cap") or 0))
+    cost_cap = _validate_cost_cap(payload.get("cost_cap"))
     signing_mode = payload.get("signing_mode") or "semi_serial"
     cp = dict(task.get("checkpoint") or {})
     cp.setdefault("stage", "detemplate")
@@ -1048,7 +1137,13 @@ async def run_detemplate(db: Database, task: dict, *,
                             "opening") or {}).get("score"),
                         "score_breakdown": pre["signing_readiness"].get(
                             "score_breakdown") or []}
-    call_budget = max(120, len(payload.get("chapter_ids") or []) * max_rounds * 8 + 20)
+    _budget_chapters = len(payload.get("chapter_ids") or [])
+    if not _budget_chapters:
+        _budget_chapters = len(_filter_chapter_ids(
+            select_scope(await _project_chapters(db, project_id), scope),
+            payload.get("chapter_ids")))
+    # 整批预算覆盖改写+三路复审+语义复审全部调用（>=8次/章/轮）
+    call_budget = detemplate_call_budget(_budget_chapters, max_rounds)
     cost_capped = False
     _proj = await db.col("projects").find_one({"_id": project_id}) or {}
     project_name = _proj.get("name") or ""
@@ -1125,7 +1220,8 @@ async def run_detemplate(db: Database, task: dict, *,
         semaphore = asyncio.Semaphore(concurrency)
         state_lock = asyncio.Lock()
         active: dict[str, dict] = {}
-        stop_new = {"cost": False, "pause": False}
+        stop_new = {"cost": False, "pause": False, "budget": False}
+        budget_error: dict = {"error": None}
 
         async def _pause_requested() -> bool:
             fresh = await db.col("agent_tasks").find_one(
@@ -1187,14 +1283,14 @@ async def run_detemplate(db: Database, task: dict, *,
             # 优雅暂停：不再在 gather 里抛 TaskPaused 取消在途 6 章，
             # 等待章直接返回、在途章跑完落版本，然后整批停在断点。
             if chapter["_id"] in done_ids or stop_new["cost"] \
-                    or stop_new["pause"]:
+                    or stop_new["pause"] or stop_new["budget"]:
                 return
             if await _pause_requested():
                 stop_new["pause"] = True
                 return
             async with semaphore:
                 if chapter["_id"] in done_ids or stop_new["cost"] \
-                        or stop_new["pause"]:
+                        or stop_new["pause"] or stop_new["budget"]:
                     return
                 if await _pause_requested():
                     stop_new["pause"] = True
@@ -1296,7 +1392,8 @@ async def run_detemplate(db: Database, task: dict, *,
                             task_id=task_id, round_no=round_no,
                             version_number=int(
                                 fresh.get("version_count") or 1),
-                            compare_docs=compare_docs))
+                            compare_docs=compare_docs,
+                            call_limit_override=call_budget))
                     review_tasks.append(_independent_review(
                         db, project_id=project_id,
                         project_name=project_name, chapter=fresh,
@@ -1304,8 +1401,9 @@ async def run_detemplate(db: Database, task: dict, *,
                         task_id=task_id, round_no=round_no,
                         version_number=int(
                             fresh.get("version_count") or 1) + 1,
-                        compare_docs=compare_docs))
-                    reviews = await asyncio.gather(*review_tasks)
+                        compare_docs=compare_docs,
+                        call_limit_override=call_budget))
+                    reviews = await _gather_cancel_orphans(review_tasks)
                     if before_review is None:
                         before_review, after_review = reviews
                         async with state_lock:
@@ -1318,7 +1416,8 @@ async def run_detemplate(db: Database, task: dict, *,
                         db, project_id=project_id, task_id=task_id,
                         diagnosis=result_row["diagnosis"],
                         before_text=fresh.get("content") or "",
-                        after_text=new_text)
+                        after_text=new_text,
+                        call_limit_override=call_budget)
                     after_review = {**after_review,
                                     "resolved_diagnoses":
                                         semantic["resolved_diagnoses"],
@@ -1374,6 +1473,9 @@ async def run_detemplate(db: Database, task: dict, *,
                              if decision["pending_semantic_review"]
                              else "复审不如原稿，保留原稿：")
                             + "；".join(decision["reasons"]))
+                    # 落库前 fencing：租约已转移/用户取消立即中止，
+                    # 旧执行体不得写版本或覆盖章节（暂停不拦在途章）。
+                    await _pause_requested()
                     latest = await db.col("chapter_versions").find_one(
                         {"chapter_id": chapter["_id"]},
                         sort=[("version_number", -1)])
@@ -1394,7 +1496,9 @@ async def run_detemplate(db: Database, task: dict, *,
                                "after_review": after_review,
                                "effect": effect,
                                "source_version": fresh.get("version_count"),
-                               "model_attribution": out.get("model_attribution")})
+                               "model_attribution": out.get("model_attribution")},
+                        fencing={"locked_by": worker_id,
+                                 "execution_token": execution_token})
                     if ver.get("content") != new_text:
                         raise ValueError("版本号被占用，润色稿未落库，保留原稿")
                     update = {"content": new_text, "word_count": new_words,
@@ -1405,14 +1509,34 @@ async def run_detemplate(db: Database, task: dict, *,
                         update["platform_replace_pending"] = True
                         update["platform_replace_version"] = new_ver_no
                         result_row["needs_platform_replace"] = True
-                    await db.col("chapters").update_one(
-                        {"_id": chapter["_id"]}, {"$set": update})
+                    # CAS 写回：章节在润色期间被并发修改（正文/版本
+                    # 已变）时绝不覆盖最新稿，本章跳过留痕。
+                    cas = await db.col("chapters").update_one(
+                        {"_id": chapter["_id"],
+                         "content": fresh.get("content"),
+                         "version_count": fresh.get("version_count")},
+                        {"$set": update})
+                    if cas.matched_count == 0:
+                        raise ValueError(
+                            "章节在润色期间已被并发修改，保留最新稿，"
+                            "润色稿未覆盖")
                     result_row.update({"ok": True,
                                        "version_number": new_ver_no,
                                        "ai_risk_before": before_risk,
                                        "ai_risk_after": after_risk})
                 except (TaskPaused, TaskCancelled, LeaseLost):
                     raise
+                except (BudgetExceeded, CallLimitExceeded) as e:
+                    # 预算类异常停批不吞：不再启动新章、不记为单章
+                    # 失败跳过、不标 done（调高上限后从断点续跑本章），
+                    # 在途章落定后整批上抛，任务置 FAILED 可续跑。
+                    logger.warning("detemplate budget stop at chapter %s: %s",
+                                   chapter.get("chapter_number"), e)
+                    stop_new["budget"] = True
+                    if budget_error["error"] is None:
+                        budget_error["error"] = e
+                    result_row.update({"ok": False, "budget_exceeded": True,
+                                       "error": str(e)[:300]})
                 except Exception as e:  # 单章失败跳过不停批
                     logger.warning("detemplate chapter %s failed: %s",
                                    chapter.get("chapter_number"), e)
@@ -1428,13 +1552,14 @@ async def run_detemplate(db: Database, task: dict, *,
                 async with state_lock:
                     active.pop(chapter["_id"], None)
                     cp["results"].append(result_row)
-                    done_ids.add(chapter["_id"])
-                    cp["done"][str(round_no)] = sorted(done_ids)
+                    if not result_row.get("budget_exceeded"):
+                        done_ids.add(chapter["_id"])
+                        cp["done"][str(round_no)] = sorted(done_ids)
                     await _save_progress(last=result_row)
 
         while True:
             pending = [c for c in chapters if c["_id"] not in done_ids]
-            if not pending or stop_new["cost"]:
+            if not pending or stop_new["cost"] or stop_new["budget"]:
                 break
             stop_new["pause"] = False
             tasks = [asyncio.create_task(_one(chapters.index(c), c))
@@ -1446,6 +1571,8 @@ async def run_detemplate(db: Database, task: dict, *,
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+            if stop_new["budget"]:
+                break
             if not stop_new["pause"]:
                 break
             if await _pause_requested():
@@ -1455,6 +1582,12 @@ async def run_detemplate(db: Database, task: dict, *,
                 raise TaskPaused("用户暂停任务")
             # 暂停期间已被续跑解开：继续跑剩余章，不退出执行体
         cost_capped = cost_capped or stop_new["cost"]
+        if budget_error["error"] is not None:
+            # 预算停批：先落 checkpoint 断点再上抛，任务 FAILED 后
+            # 调高费用/调用上限续跑从未完成章继续，不重烧已完成章。
+            active.clear()
+            await _save_progress()
+            raise budget_error["error"]
         # 本轮结束重跑预检对比
         pre = await publish_precheck(db, project_id, signing_mode=signing_mode)
         readiness = pre["signing_readiness"]

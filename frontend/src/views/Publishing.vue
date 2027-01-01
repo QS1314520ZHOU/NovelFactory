@@ -61,7 +61,7 @@
       <el-tab-pane label="发布预检" name="precheck">
         <div class="nf-card">
           <div class="toolbar">
-            <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px" @change="loadChangedChapters">
+            <el-select v-model="precheckProjectId" placeholder="选择项目" filterable style="width: 260px" @change="onPrecheckProjectChange">
               <el-option v-for="p in store.projects" :key="p._id" :label="p.name" :value="p._id" />
             </el-select>
             <el-select v-model="signingMode" style="width: 200px" aria-label="签约模式">
@@ -924,20 +924,70 @@ async function estimateDetemplate() {
   } catch (e) { /* 拦截器已提示 */ }
   finally { detemplateEstimating.value = false }
 }
-async function loadDetemplateLatest() {
-  if (!precheckProjectId.value) return
+// 润色进度轮询守卫：silent 不弹窗、防重入（上一请求未回不发下一轮）、
+// 连续失败达上限停轮询并提示一次、序号+项目双校验丢弃切项目后的旧响应
+const DETEMPLATE_POLL_MAX_FAILURES = 5
+let detemplateInFlight = false
+let detemplateFailures = 0
+let detemplateSeq = 0
+function stopDetemplatePoll() {
+  if (detemplateTimer) { clearInterval(detemplateTimer); detemplateTimer = null }
+}
+function startDetemplatePoll() {
+  if (detemplateTimer) return
+  detemplateTimer = setInterval(() => { void pollDetemplate() }, 3000)
+}
+async function pollDetemplate() {
+  if (detemplateInFlight) return
+  const ok = await loadDetemplateLatest({ silent: true })
+  if (!ok) {
+    detemplateFailures += 1
+    if (detemplateFailures >= DETEMPLATE_POLL_MAX_FAILURES) {
+      stopDetemplatePoll()
+      ElMessage.warning('润色进度自动刷新连续失败，已停止轮询，请检查后端后刷新页面重试')
+    }
+    return
+  }
+  detemplateFailures = 0
+  if (!detemplateRunning.value) {
+    stopDetemplatePoll()
+    doPrecheck(); loadChangedChapters()
+  }
+}
+async function loadDetemplateLatest(opts: { silent?: boolean } = {}): Promise<boolean> {
+  const pid = precheckProjectId.value
+  if (!pid) return false
+  const seq = ++detemplateSeq
+  detemplateInFlight = true
   try {
-    detemplateTask.value = await get(
-      `/api/publishing/projects/${precheckProjectId.value}/detemplate/latest`)
-  } catch (e) { /* 拦截器已提示 */ }
-  if (detemplateRunning.value && !detemplateTimer) {
-    detemplateTimer = setInterval(async () => {
-      await loadDetemplateLatest()
-      if (!detemplateRunning.value) {
-        clearInterval(detemplateTimer); detemplateTimer = null
-        doPrecheck(); loadChangedChapters()
-      }
-    }, 3000)
+    const data: any = await get(
+      `/api/publishing/projects/${pid}/detemplate/latest`,
+      undefined, { silent: !!opts.silent })
+    if (seq !== detemplateSeq || pid !== precheckProjectId.value) return true
+    detemplateTask.value = data
+    if (detemplateRunning.value) startDetemplatePoll()
+    return true
+  } catch (e) {
+    return false // 非 silent 时拦截器已提示；轮询 silent 靠失败上限收尾
+  } finally {
+    if (seq === detemplateSeq) detemplateInFlight = false
+  }
+}
+function clearDetemplateState() {
+  stopDetemplatePoll()
+  detemplateSeq += 1 // 在途旧项目响应回来即丢弃
+  detemplateInFlight = false
+  detemplateFailures = 0
+  detemplateTask.value = null
+  detemplateEstimate.value = null
+  changedReport.value = null
+}
+function onPrecheckProjectChange() {
+  clearDetemplateState()
+  precheck.value = null
+  if (precheckProjectId.value) {
+    loadDetemplateLatest()
+    loadChangedChapters()
   }
 }
 async function startDetemplate() {
@@ -1390,15 +1440,24 @@ watch(
   (id) => {
     jobFilter.project_id = id || ''
     recordFilter.project_id = id || ''
-    precheckProjectId.value = id || ''
-    precheck.value = null
+    if ((id || '') !== precheckProjectId.value) {
+      // 切项目清润色/预检/改动清单状态并停旧轮询，防旧项目进度串显
+      clearDetemplateState()
+      precheckProjectId.value = id || ''
+      precheck.value = null
+      if (tab.value === 'precheck' && precheckProjectId.value) {
+        loadDetemplateLatest()
+        loadChangedChapters()
+      }
+    }
     reloadJobs()
     reloadRecords()
   },
 )
 
 onUnmounted(() => {
-  if (detemplateTimer) clearInterval(detemplateTimer)
+  detemplateSeq += 1
+  stopDetemplatePoll()
   if (tickTimer) clearInterval(tickTimer)
 })
 onMounted(() => {

@@ -780,7 +780,11 @@ async def test_backup_manifest_restore_and_retention(api, tmp_path, monkeypatch)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["format"] == "novel_factory_backup_v2"
-    assert "unknown_collection_xyz" in payload["manifest"]["collections"]
+    # 白名单：未知集合不进备份内容，仅在 manifest 列名留痕
+    assert "unknown_collection_xyz" not in payload["collections"]
+    assert "unknown_collection_xyz" not in payload["manifest"]["collections"]
+    assert "unknown_collection_xyz" in \
+        payload["manifest"]["excluded_unknown_collections"]
     assert payload["manifest"]["collections"]["projects"]["count"] >= 1
     assert payload["manifest"]["collections"]["projects"]["sha256"]
     assert "gAAAAABsecret" not in path.read_text(encoding="utf-8")

@@ -319,7 +319,14 @@ function reset() {
   reload()
 }
 
+// 轮询守卫：silent 轮询在途时不重发；序号校验丢弃筛选/切项目后
+// 才回来的旧响应，防旧列表覆盖新筛选结果
+let loadSeq = 0
+let loadInFlight = false
 async function load(silent = false) {
+  if (silent && loadInFlight) return
+  const seq = ++loadSeq
+  loadInFlight = true
   loading.value = true
   try {
     const data: any = await get('/api/tasks', {
@@ -330,14 +337,18 @@ async function load(silent = false) {
       task_type: taskType.value,
       status: status.value,
     }, { silent })
+    if (seq !== loadSeq) return
     items.value = itemsOf(data)
     total.value = data?.total ?? items.value.length
     statusCounts.value = data?.status_counts || {}
     if (data?.states?.length) states.value = data.states
   } catch (e) {
-    /* 拦截器已提示 */
+    /* 拦截器已提示（silent 轮询不弹窗） */
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loadInFlight = false
+      loading.value = false
+    }
   }
 }
 

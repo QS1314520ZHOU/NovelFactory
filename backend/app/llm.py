@@ -601,15 +601,22 @@ async def call_json(db: Database, *, task_type: str, agent: str, system: str, us
                     project_id: str | None = None, task_id: str | None = None,
                     temperature: float | None = None, max_tokens: int | None = None,
                     model_id: str | None = None, expect: type | None = dict,
-                    max_parse_retries: int = 1, tools: list[dict] | None = None) -> dict:
-    """要求模型输出 JSON 并解析。解析失败时在同一模型链上重试（附带修复提示）。"""
+                    max_parse_retries: int = 1, tools: list[dict] | None = None,
+                    call_limit_override: int | None = None) -> dict:
+    """要求模型输出 JSON 并解析。解析失败时在同一模型链上重试（附带修复提示）。
+
+    call_limit_override 透传 call_llm：批量任务（如去模板化整批润色）
+    的整批调用预算必须覆盖 JSON 复审调用，否则复审会被单任务默认
+    上限（如 60 次）截断，整批跑不完。
+    """
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     last_err: Exception | None = None
     cur_max = max_tokens
     for i in range(max_parse_retries + 1):
         res = await call_llm(db, task_type=task_type, agent=agent, messages=messages, project_id=project_id,
                              task_id=task_id, json_mode=True, temperature=temperature,
-                             max_tokens=cur_max, model_id=model_id, tools=tools)
+                             max_tokens=cur_max, model_id=model_id, tools=tools,
+                             call_limit_override=call_limit_override)
         try:
             parsed = parse_json_loose(res["content"])
             if expect is not None and not isinstance(parsed, expect):

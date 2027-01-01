@@ -2,10 +2,10 @@
 
 - 基础地址：`http://127.0.0.1:8010/api`（Swagger 文档：`/docs`，OpenAPI JSON：`/openapi.json`）
 - 访问控制：CORS 仅白名单来源（本机 5173/8010，可用 `NF_CORS_ORIGINS` 扩展）；带非白名单 `Origin` 的请求 403；写请求（POST/PUT/DELETE 等）必须带自定义头 `X-NovelFactory-Client`（任意值，前端与脚本已同步），否则 403；设置环境变量 `NF_API_TOKEN` 后，所有 `/api` 请求还须带 `X-API-Token: <令牌>` 或 `Authorization: Bearer <令牌>`，否则 401（前端在「系统配置」页保存令牌）。
-- 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 FastAPI 标准 `{"detail": "..."}`（422 校验错误时 `detail` 为数组）。
+- 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 `{"detail": "..."}`（422 校验错误已中文化为字符串且不回显输入）。备份/恢复维护期间写请求返回 409。
 - 分页参数：`page` / `page_size`（上限 100），分页响应：`{items, total, page, page_size, pages}`。
 - 所有项目级数据都以 `project_id` 过滤；所有写操作都会记录系统日志（任务状态流转另写 `task_logs`）。
-- 共 126 个接口（由应用 OpenAPI 自动导出核对，含番茄短故事 8 个；以下是按资源分组的完整清单）。
+- 共 170 个接口、142 条路径（由应用 OpenAPI 自动导出核对：`sum(len(ops) for ops in openapi['paths'].values())`；以下是按资源分组的完整清单）。
 
 
 ## 根路径（1）
@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | GET | `/api` | Api Root |
 
-## 项目与策划/生产/导出（28）
+## 项目与策划/生产/导出（29）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
@@ -40,6 +40,7 @@
 | POST | `/api/projects/{project_id}/foreshadows` | Create Foreshadow |
 | GET | `/api/projects/{project_id}/memories` | List Memories |
 | GET | `/api/projects/{project_id}/overview` | Project Overview |
+| GET | `/api/projects/{project_id}/score-guard` | 分数趋势守卫状态/诊断/分数趋势 |
 | POST | `/api/projects/{project_id}/produce` | Produce |
 | GET | `/api/projects/{project_id}/relations` | List Relations |
 | GET | `/api/projects/{project_id}/volumes` | List Volumes |
@@ -176,7 +177,7 @@
 | GET | `/api/compliance-checks/{check_id}` | Get Compliance |
 | POST | `/api/compliance-checks/{check_id}/resolve` | Resolve Compliance |
 
-## 发布管理（10）
+## 发布管理（26）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
@@ -190,6 +191,22 @@
 | POST | `/api/publishing/records/{record_id}/attempt-auto` | Attempt Auto Publish |
 | POST | `/api/publishing/records/{record_id}/mark-failed` | Mark Record Failed |
 | POST | `/api/publishing/records/{record_id}/mark-published` | Mark Record Published |
+| GET | `/api/publishing/projects/{project_id}/precheck` | 发布预检/签约就绪度扫描 |
+| GET | `/api/publishing/projects/{project_id}/precheck/report.md` | 预检报告下载 |
+| GET | `/api/publishing/projects/{project_id}/signing-checklist` | 签约前清单 |
+| POST | `/api/publishing/projects/{project_id}/meta-candidates` | 书名/简介候选与封面提示词 |
+| POST | `/api/publishing/projects/{project_id}/fix-duplicate-titles` | 重复标题一键改名 |
+| POST | `/api/publishing/chapters/{chapter_id}/rename-title` | 单章改名 |
+| POST | `/api/publishing/projects/{project_id}/detemplate/estimate` | 去模板润色预估 |
+| POST | `/api/publishing/projects/{project_id}/detemplate/start` | 启动去模板批量润色 |
+| POST | `/api/publishing/projects/{project_id}/detemplate/resume` | 润色续跑（应用当前模型） |
+| GET | `/api/publishing/projects/{project_id}/detemplate/latest` | 最新润色任务进度 |
+| GET | `/api/publishing/projects/{project_id}/detemplate/changed` | 润色改动章清单/效果分级 |
+| GET | `/api/publishing/projects/{project_id}/detemplate/changed/download` | 改动章发布包下载 |
+| GET | `/api/publishing/chapters/{chapter_id}/detemplate/publish-text` | 单章润色后发布文本 |
+| POST | `/api/publishing/chapters/{chapter_id}/detemplate/mark-replaced` | 标记已在后台替换 |
+| POST | `/api/publishing/chapters/{chapter_id}/detemplate/rollback-original` | 润色变差一键回滚原版 |
+| POST | `/api/publishing/chapters/{chapter_id}/rollback-version` | 章节回滚到历史版本 |
 
 ## 运营分析（5）
 
@@ -256,7 +273,7 @@
 | --- | --- | --- |
 | GET | `/api/health` | Health |
 
-## 番茄短故事（8）
+## 番茄短故事（10）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
@@ -268,8 +285,10 @@
 | POST | `/api/short-stories/{story_id}/generate` | Generate Short Story |
 | POST | `/api/short-stories/{story_id}/submission-status` | Submission Status |
 | GET | `/api/short-stories/{story_id}/submission-package` | Submission Package |
+| GET | `/api/short-stories/auto-created-toutiao` | 头条素材误建短故事清单 |
+| POST | `/api/short-stories/auto-created-toutiao/cleanup` | 批量清理误建短故事 |
 
-## 海外创作（10）
+## 海外创作（11）
 
 | 方法 | 路径 | 摘要 |
 | --- | --- | --- |
@@ -283,3 +302,28 @@
 | POST | `/api/overseas/works/{work_id}/chapters` | 生成英文正文章节并审稿 |
 | GET | `/api/overseas/works/{work_id}/package` | KDP/Webnovel/Dreame 发布包 |
 | POST | `/api/overseas/works/{work_id}/performance` | 回填销量/阅读/收益复盘 |
+| POST | `/api/overseas/works/{work_id}/summary-cn` | 海外作品中文摘要 |
+
+## 头条创作（6）
+
+| 方法 | 路径 | 摘要 |
+| --- | --- | --- |
+| GET | `/api/toutiao/overview` | 头条总览（热榜/领域热度/选题/作品） |
+| POST | `/api/toutiao/collect` | 主动采集热榜 |
+| PUT | `/api/toutiao/sources/{source_id}` | 更新热榜来源 |
+| PUT | `/api/toutiao/focus` | 关注领域设置 |
+| POST | `/api/toutiao/topics` | 选题落池 |
+| POST | `/api/toutiao/works` | 新建头条作品/发布包 |
+
+## 真实数据闭环（8）
+
+| 方法 | 路径 | 摘要 |
+| --- | --- | --- |
+| GET | `/api/feedback/works` | 四线作品清单 |
+| GET | `/api/feedback/overview` | 校准分析总览 |
+| POST | `/api/feedback/snapshots` | 回填真实表现快照 |
+| POST | `/api/feedback/import/preview` | 批量导入预览 |
+| POST | `/api/feedback/import/confirm` | 批量导入确认（不静默覆盖） |
+| POST | `/api/feedback/weights/refresh` | 题材权重反哺刷新 |
+| POST | `/api/feedback/threshold/confirm` | 审稿阈值建议确认生效 |
+| POST | `/api/feedback/adjustments/{adjustment_id}/rollback` | 权重/阈值调整回滚 |

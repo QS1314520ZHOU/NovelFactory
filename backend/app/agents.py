@@ -9,12 +9,14 @@ from typing import Any
 from pymongo.errors import DuplicateKeyError
 
 from .checks import (ReviewValidationError, merge_issues, normalize_bool,
-                     normalize_issues, normalize_risk, strict_risk,
+                     normalize_issues, normalize_risk,
+                     short_story_originality, strict_risk,
                      validate_review_issues, verify_evidence)
 from .context import context_as_prompt
 from .db import Database
 from .attribution import attribution_from_result, merge_attributions
-from .llm import LLMJsonError, call_json, call_llm
+from .llm import (BudgetExceeded, CallLimitExceeded, LLMJsonError,
+                  call_json, call_llm)
 from .utils import count_cjk_words, new_id, now, parse_json_loose, safe_json_dumps
 from .volumes import default_volumes, sync_volumes_from_plan
 
@@ -793,6 +795,8 @@ async def _call_plain_chapter(db: Database, *, task_type: str, system: str, user
                                  max_tokens=min(8192, max(1024, remaining * 2)))
             calls.append(res)
             _t, more = parse_plain_chapter(res["content"], title, allow_title=False)
+        except (BudgetExceeded, CallLimitExceeded):
+            raise  # 预算类异常必须上抛停批，不能吞掉当续写失败继续烧
         except Exception:
             break  # 续写失败保留已有草稿，交审查判定字数/完整性
         more = _strip_overlap(content.rstrip(), more.strip())
@@ -1026,7 +1030,8 @@ def _max_risk(risks: list[str]) -> str:
 
 
 async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *, task_id: str | None,
-                               round_no: int, version_number: int) -> dict:
+                               round_no: int, version_number: int,
+                               call_limit_override: int | None = None) -> dict:
     system = S("quality_review", "质量审查 Agent，独立审稿人，六维度评分并给出原文证据",
         '{"scores":{"plot_advance":0-100,"character":0-100,"language":0-100,"scene_detail":0-100,'
         '"readability":0-100,"coherence":0-100},'
@@ -1069,7 +1074,8 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
         for attempt in range(2):
             res = await call_json(db, task_type="quality_review", agent="quality_reviewer",
                                   system=system, user=user, project_id=ctx["project_id"],
-                                  task_id=task_id, temperature=0.2, max_tokens=6000)
+                                  task_id=task_id, temperature=0.2, max_tokens=6000,
+                                  call_limit_override=call_limit_override)
             last_res = res
             candidate = res["parsed"]
             raw_scores = candidate.get("scores") if isinstance(candidate, dict) else None
@@ -1131,11 +1137,20 @@ async def quality_review_agent(db: Database, ctx: dict, text: str, title: str, *
 
 async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
                                    round_no: int, version_number: int, compare_docs: list[dict],
-                                   sources: list[dict] | None = None) -> dict:
+                                   sources: list[dict] | None = None,
+                                   call_limit_override: int | None = None) -> dict:
     system = S("originality_review", "原创性审查 Agent，检查项目内章节重复、跨项目相似、引用来源与过度借鉴",
         '{"risk_level":"低|中|高","similarities":[{"source":str,"evidence":str,"similarity":str}],'
         '"issues":[{"type":str,"severity":"critical|major|minor","evidence":str,"suggestion":str}],"summary":str}',
         "检测结果不是绝对原创证明，不得声称绝对原创；不得以规避平台 AI 检测为目标。")
+    # 长篇原创性补短故事候选：调用方 compare_docs 只有长篇章节，
+    # 这里再与短故事库比对，确定性 major 随审查结果返回由判定层
+    # 硬阻断（短故事查长篇在 short_story 侧已有，两边对齐）。
+    settings = await db.get_settings()
+    short_orig = await short_story_originality(
+        db, text,
+        threshold=float(settings.get("originality_cross_threshold", 0.55)))
+    compare_docs = list(compare_docs or []) + short_orig["compare_docs"]
     chunks = _text_chunks(text, 8000)
     risks: list[str] = []
     similarities: list = []
@@ -1152,7 +1167,8 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
         chunk_issues: list[dict] = []
         for attempt in range(2):
             res = await call_json(db, task_type="originality_review", agent="originality_reviewer", system=system,
-                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000)
+                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.2, max_tokens=5000,
+                                  call_limit_override=call_limit_override)
             last_res = res
             candidate = res["parsed"] if isinstance(res["parsed"], dict) else {}
             try:
@@ -1182,13 +1198,24 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
         if parsed.get("summary"):
             summaries.append(str(parsed["summary"]))
     risk = _max_risk(risks)
-    issues = merge_issues(all_issues)
+    issues = merge_issues(all_issues, short_orig["issues"])
+    if short_orig["issues"]:
+        summaries.append("与短故事库存在确定性高度相似，须改写后复审")
+    for s_ in short_orig["compare_docs"][:2]:
+        if s_["score"] > 0:
+            similarities.append({
+                "source": f"短故事《{s_['title']}》",
+                "evidence": f"8-gram 重合度 {s_['score']}",
+                "similarity": str(s_["score"])})
     coverage = _coverage(text, chunks, 8000)
     await log_agent_run(db, project_id=ctx["project_id"], task_id=task_id, agent="originality_reviewer",
                         status="success", input_summary=f"第{ctx['chapter_number']}章 v{version_number} 原创性审查",
-                        output={"risk_level": risk, "issues": issues, "coverage": coverage}, llm=last_res)
+                        output={"risk_level": risk, "issues": issues, "coverage": coverage,
+                                "short_story_similarity": short_orig["similarity"]},
+                        llm=last_res)
     return {"risk_level": risk, "similarities": similarities,
             "issues": issues, "summary": "；".join(summaries), "coverage": coverage, "llm": last_res,
+            "short_story_similarity": short_orig["similarity"],
             "model_attribution": merge_attributions(
                 [attribution_from_result(c, agent="originality_reviewer",
                                          task_type="originality_review")
@@ -1198,7 +1225,8 @@ async def originality_review_agent(db: Database, ctx: dict, text: str, *, task_i
 
 async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id: str | None,
                                   round_no: int, version_number: int,
-                                  prefilter_hits: list[dict] | None = None) -> dict:
+                                  prefilter_hits: list[dict] | None = None,
+                                  call_limit_override: int | None = None) -> dict:
     system = S("compliance_review", "合规审查 Agent，独立执行且一票否决：法律法规、平台内容要求、未成年人保护、版权与人物侵权",
         '{"passed":bool,"risk_level":"无|低|中|高",'
         '"violations":[{"category":"法律法规|平台内容要求|未成年人保护|版权侵权|人物侵权|其他",'
@@ -1222,7 +1250,8 @@ async def compliance_review_agent(db: Database, ctx: dict, text: str, *, task_id
         passed = None
         for attempt in range(2):
             res = await call_json(db, task_type="compliance_review", agent="compliance_reviewer", system=system,
-                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000)
+                                  user=user, project_id=ctx["project_id"], task_id=task_id, temperature=0.1, max_tokens=5000,
+                                  call_limit_override=call_limit_override)
             last_res = res
             candidate = res["parsed"] if isinstance(res["parsed"], dict) else {}
             # passed 归一化：字符串 "false" 不得被 bool() 判为 True；无法判定重试

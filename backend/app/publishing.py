@@ -880,7 +880,9 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
                     "genre": project.get("genre", ""), "platform": "番茄小说", "publish_mode": "manual_export",
                     "note": NO_AUTO_PUBLISH_NOTE, "chapters": manifest_chapters,
                     "checks": checks_result, "generated_at": iso(now())}
-    (work_dir / "meta.json").write_text(safe_json_dumps(publish_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 模型归属只留系统内展示（job meta），不进发布包文件（Qin 定版）
+    file_meta = {k: v for k, v in publish_meta.items() if k != "meta_attribution"}
+    (work_dir / "meta.json").write_text(safe_json_dumps(file_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     info_md = [f"# 《{book_title}》发布包", "", f"- 题材：{project.get('genre', '')}", f"- 标签：{'、'.join(meta.get('tags', []))}",
                f"- 平台：番茄小说（人工发布）", f"- 生成时间：{iso(now())}", "", "## 简介", "", book_desc, "",
                "## 书名候选（选一个填后台）", "",
@@ -914,7 +916,6 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
         info_md.append("")
     (work_dir / "publish_info.md").write_text("\n".join(info_md), encoding="utf-8")
     manifest = {"job_id": job_id, "project_id": project_id, "project_name": project.get("name"),
-                "meta_attribution": meta_attribution,
                 "book_title": book_title, "created_at": iso(now()), "volumes": volumes_summary,
                 "chapters": manifest_chapters,
                 "checks": checks_result, "mode": "manual_export"}

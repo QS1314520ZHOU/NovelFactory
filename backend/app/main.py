@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pymongo.errors import DuplicateKeyError
 
 from . import config
-from .db import Database, backup_database
+from .db import Database, backup_database, maintenance_write_blocked
 from .market_auto import ensure_preset_sources
 from .routers import (chapters, market, operations, projects, publishing,
                       feedback, overseas, short_stories, story, system, tasks, topics, toutiao)
@@ -161,6 +161,24 @@ app.add_middleware(
     CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-NovelFactory-Client", "X-API-Token", "Authorization"])
+
+
+@app.middleware("http")
+async def maintenance_write_guard(request: Request, call_next):
+    """备份/恢复期写隔离：维护锁 block_writes 期间，/api 写请求（及有
+    写盘副作用的 GET 导出/下载）统一 409，读请求放行。与 worker 不
+    领取、入队拒绝同一标记，保证备份快照一致、恢复换名不被并发写
+    穿透。维护操作自身请求在拿锁前已通过本中间件，不受影响。"""
+    path = request.url.path
+    if path.startswith("/api"):
+        side_effect_get = path.endswith(("/export", "/download",
+                                         "/report.md"))
+        if request.method not in ("GET", "HEAD", "OPTIONS") or side_effect_get:
+            db = getattr(request.app.state, "db", None)
+            if db is not None and await maintenance_write_blocked(db):
+                return JSONResponse(status_code=409, content={
+                    "detail": "系统备份/恢复维护中，暂时不能写入，请稍后再试"})
+    return await call_next(request)
 
 
 @app.middleware("http")

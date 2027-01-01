@@ -620,11 +620,91 @@ def originality_similarity(text: str, compare_docs: list[dict],
             j = containment(other, sh)
         results.append({"chapter_id": d.get("chapter_id"), "project_id": d.get("project_id"),
                         "chapter_number": d.get("chapter_number"), "title": d.get("title", ""),
+                        "source_type": d.get("source_type") or "chapter",
+                        "source_id": d.get("source_id") or d.get("chapter_id"),
+                        "story_id": d.get("story_id"),
                         "overlap": round(c, 3), "contained_in_other": round(j, 3),
                         "score": round(max(c, j), 3)})
     results.sort(key=lambda r: r["score"], reverse=True)
     return {"compared": len(compare_docs), "top": results[:5],
             "max_score": results[0]["score"] if results else 0.0}
+
+
+async def short_story_originality(db, text: str, *,
+                                  threshold: float = 0.55,
+                                  exclude_story_id: str | None = None) -> dict:
+    """长篇原创性补短故事候选：与短故事库比对（短故事查长篇已有，
+    长篇查短故事此前缺失，照抄短故事进长篇查不出）。
+
+    按 shingle_hashes 索引取重合候选（聚合只回交集大小），存量无
+    哈希短故事有限回退现算（最多 20 篇，不全量拉正文）；相似度超
+    跨作品阈值或局部整段重合记确定性 major（类型与
+    production.evaluate_originality 的硬阻断清单对齐）。
+    返回 {similarity, compare_docs, issues, max_score}。
+    """
+    current_hashes = shingle_hashes(text)
+    docs: list[dict] = []
+    if current_hashes:
+        match: dict = {"shingle_hashes": {"$in": current_hashes}}
+        if exclude_story_id:
+            match["_id"] = {"$ne": exclude_story_id}
+        pipeline = [
+            {"$match": match},
+            {"$project": {"title": 1,
+                          "overlap_count": {"$size": {"$setIntersection": [
+                              "$shingle_hashes", current_hashes]}},
+                          "hash_count": {"$size": {"$ifNull": [
+                              "$shingle_hashes", []]}}}}]
+        async for d in db.col("short_stories").aggregate(pipeline):
+            docs.append({
+                "chapter_id": d["_id"], "story_id": d["_id"],
+                "source_type": "short_story", "source_id": d["_id"],
+                "project_id": d["_id"], "chapter_number": None,
+                "title": d.get("title") or "",
+                "overlap_count": d.get("overlap_count", 0),
+                "hash_count": d.get("hash_count", 0)})
+        fallback_q: dict = {
+            "content": {"$ne": ""},
+            "$or": [{"shingle_hashes": {"$exists": False}},
+                    {"shingle_hashes": []}, {"shingle_hashes": None}]}
+        if exclude_story_id:
+            fallback_q["_id"] = {"$ne": exclude_story_id}
+        async for d in db.col("short_stories").find(
+                fallback_q, {"title": 1, "content": 1}).limit(20):
+            docs.append({
+                "chapter_id": d["_id"], "story_id": d["_id"],
+                "source_type": "short_story", "source_id": d["_id"],
+                "project_id": d["_id"], "chapter_number": None,
+                "title": d.get("title") or "",
+                "shingle_hashes": shingle_hashes(d.get("content") or "")})
+    sim = originality_similarity(text, docs, current_hashes)
+    issues: list[dict] = []
+    for s_ in sim["top"][:2]:
+        if s_["score"] >= threshold:
+            issues.append({
+                "type": "短故事相似", "severity": "major",
+                "evidence": f"与短故事《{s_['title']}》8-gram 重合度 {s_['score']}",
+                "evidence_verified": True, "source": "deterministic",
+                "suggestion": "改写与短故事高度相似的片段，避免重复发表"})
+    for cand in sorted(docs, key=lambda d: -(d.get("overlap_count") or 0))[:3]:
+        if not cand.get("overlap_count"):
+            continue
+        other = await db.col("short_stories").find_one(
+            {"_id": cand.get("source_id")}, {"content": 1, "title": 1})
+        if not other or not other.get("content"):
+            continue
+        loc = local_similarity(text, other["content"])
+        if loc["longest_run"] >= 120 or loc["window_peak"] >= 0.8:
+            issues.append({
+                "type": "短故事局部相似", "severity": "major",
+                "evidence": (f"与短故事《{other.get('title') or ''}》局部高度相似："
+                             f"最长连续重合 {loc['longest_run']} 字，"
+                             f"滑窗峰值 {loc['window_peak']}"),
+                "location": "局部段落", "evidence_verified": True,
+                "source": "deterministic",
+                "suggestion": "改写局部照抄/高度相似段落"})
+    return {"similarity": sim, "compare_docs": sim["top"],
+            "issues": issues, "max_score": sim["max_score"]}
 
 
 def merge_issues(*lists: list[dict]) -> list[dict]:

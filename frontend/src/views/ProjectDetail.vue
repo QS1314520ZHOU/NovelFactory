@@ -726,15 +726,26 @@ function hasActiveTasks(): boolean {
   return ['PENDING', 'RUNNING', 'REVIEWING', 'REVISING'].some((s) => Number(ts[s] || 0) > 0)
 }
 
+// 轮询守卫：silent 不弹窗、在途不重发、捕获项目 id 校验，
+// 切项目后旧项目响应回来直接丢弃不串显
+let pollInFlight = false
 function startPoll() {
   stopPoll()
   timer = setInterval(async () => {
-    if (!pollOn.value || !hasActiveTasks()) return
+    if (!pollOn.value || !hasActiveTasks() || pollInFlight) return
+    const pid = projectId.value
+    pollInFlight = true
     try {
-      overview.value = await get(`/api/projects/${projectId.value}/overview`, undefined, { silent: true })
-      scoreGuard.value = await get(`/api/projects/${projectId.value}/score-guard`, undefined, { silent: true })
+      const ov: any = await get(`/api/projects/${pid}/overview`, undefined, { silent: true })
+      if (pid !== projectId.value) return
+      overview.value = ov
+      const sg: any = await get(`/api/projects/${pid}/score-guard`, undefined, { silent: true })
+      if (pid !== projectId.value) return
+      scoreGuard.value = sg
     } catch (e) {
-      /* 忽略轮询错误，拦截器已提示 */
+      /* silent 轮询忽略错误，不弹窗 */
+    } finally {
+      pollInFlight = false
     }
   }, 3000)
 }

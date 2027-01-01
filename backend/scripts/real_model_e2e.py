@@ -71,7 +71,12 @@ def main() -> int:
     parser.add_argument("--api", default="http://127.0.0.1:8010/api")
     parser.add_argument("--timeout", type=int, default=1500)
     parser.add_argument("--name", default="")
+    parser.add_argument("--confirm-real-model-cost", action="store_true",
+                        help="确认将调用真实模型并产生费用；不加此开关直接退出（防 CI/误跑）")
     args = parser.parse_args()
+    if not args.confirm_real_model_cost:
+        print("未加 --confirm-real-model-cost：本脚本会调用真实模型产生费用，已退出，未发起任何请求。")
+        return 2
     api = args.api.rstrip("/")
     started_at = datetime.now(timezone.utc)
     project_name = args.name or f"真实模型端到端验证-{started_at.strftime('%Y%m%d-%H%M%S')}"

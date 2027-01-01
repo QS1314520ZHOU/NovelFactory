@@ -94,14 +94,16 @@ def validate_task_payload(task_type: str, payload) -> dict:
                 raise ValueError("publish_prepare 载荷 chapter_ids 必须是章节 ID 字符串列表")
             out["chapter_ids"] = list(dict.fromkeys(ids))
     elif task_type == "detemplate_polish":
-        if out.get("scope", "all") not in ("all", "first3", "first10", "unpublished"):
+        if out.get("scope", "all") not in ("all", "first3", "opening3",
+                                           "first10", "unpublished"):
             raise ValueError("detemplate_polish 载荷 scope 不合法")
         mr = out.get("max_rounds", 2)
         if isinstance(mr, bool) or not isinstance(mr, int) or not 1 <= mr <= 3:
             raise ValueError("detemplate_polish 载荷 max_rounds 必须是 1-3 的整数")
         cap = out.get("cost_cap", 0)
-        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap < 0:
-            raise ValueError("detemplate_polish 载荷 cost_cap 必须是非负数")
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) \
+                or not math.isfinite(float(cap)) or cap < 0:
+            raise ValueError("detemplate_polish 载荷 cost_cap 必须是有限非负数")
     return out
 
 
@@ -145,6 +147,15 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
         if active:
             active["_deduplicated"] = True
             return active, False
+    # 同项目去模板化润色防重复：已有活跃任务直接复用（与部分唯一索引
+    # uq_task_active_detemplate 配套，冲突回查见下方 DuplicateKeyError）。
+    if task_type == "detemplate_polish" and project_id:
+        active = await db.col("agent_tasks").find_one({
+            "project_id": project_id, "task_type": "detemplate_polish",
+            "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
+        if active:
+            active["_deduplicated"] = True
+            return active, False
     settings = await db.get_settings()
     doc = {
         "_id": new_id("task_"), "project_id": project_id, "task_type": task_type, "status": "PENDING",
@@ -176,6 +187,11 @@ async def enqueue_task(db: Database, project_id: str | None, task_type: str, pay
             existing = await db.col("agent_tasks").find_one({
                 "project_id": project_id, "task_type": "plan_novel",
                 "status": {"$in": ["PENDING", "RUNNING", "REVIEWING", "REVISING"]}})
+        if not existing and task_type == "detemplate_polish" and project_id:
+            existing = await db.col("agent_tasks").find_one({
+                "project_id": project_id, "task_type": "detemplate_polish",
+                "status": {"$in": ["PENDING", "RUNNING",
+                                   "REVIEWING", "REVISING"]}})
         if not existing and task_type == "write_short_story":
             existing = await db.col("agent_tasks").find_one({
                 "task_type": "write_short_story",

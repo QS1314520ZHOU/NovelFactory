@@ -219,6 +219,9 @@ async def test_publish_package_grouped_by_volume(api):
     assert manifest["volumes"][1]["chapter_numbers"] == [2]
     assert manifest["chapters"][0]["volume_number"] == 1
     assert manifest["chapters"][1]["volume_number"] == 2
+    # 模型归属不进发布包文件
+    assert "meta_attribution" not in manifest
+    assert "meta_attribution" not in json.loads((pkg / "meta.json").read_text(encoding="utf-8"))
     info = (pkg / "publish_info.md").read_text(encoding="utf-8")
     assert "按卷分组" in info and "外门账房" in info and "食堂烂账" in info
     assert "卷名（番茄后台建卷填）：外门账房" in info

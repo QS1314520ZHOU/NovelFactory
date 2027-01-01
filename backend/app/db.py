@@ -174,27 +174,44 @@ class Database:
                     pass
         names = set(await self.db.list_collection_names())
         if all(n in names for n in journal.get("collections") or []):
+            if journal.get("phase") == "indexing":
+                # 换名已全部完成、崩在索引/删 rollback 前：正式集合即恢复
+                # 结果，清掉 rollback 残留与 journal，不回滚已完成的恢复。
+                for name in journal.get("collections") or []:
+                    try:
+                        await self.db.drop_collection(f"__rollback_{name}")
+                    except Exception:
+                        pass
             await self.db["system_settings"].delete_one(
                 {"_id": "__restore_journal__"})
         if recovered:
             logger.error("recovered %d collections from interrupted restore", recovered)
         return recovered
 
-    async def init_indexes(self) -> None:
-        await self.recover_interrupted_restore()
-        # 确保集合存在（不删除任何已有数据）
-        existing = set(await self.db.list_collection_names())
-        for name in COLLECTIONS:
-            if name not in existing:
-                try:
-                    await self.db.create_collection(name)
-                except Exception:
-                    pass
+    async def init_indexes(self, _collection_map: dict | None = None,
+                           _skip_recover: bool = False) -> None:
+        """建全部业务索引。_collection_map 非空时为恢复 staging 预检：
+        在 __restore_* 集合上按同一规格建索引（硬唯一建不出即抛错，
+        恢复在换名前中止、正式集合不动），不做启动恢复/去重/建集合。
+        _skip_recover 供恢复换名后复核用：此时 journal/rollback 仍在，
+        不能让启动恢复提前清掉回滚保护。"""
+        staging = _collection_map is not None
+        if not staging and not _skip_recover:
+            await self.recover_interrupted_restore()
+            # 确保集合存在（不删除任何已有数据）
+            existing = set(await self.db.list_collection_names())
+            for name in COLLECTIONS:
+                if name not in existing:
+                    try:
+                        await self.db.create_collection(name)
+                    except Exception:
+                        pass
 
         async def idx(col: str, keys: list[tuple[str, int]], **kw):
             soft = kw.pop("soft_unique", False)
+            target = (_collection_map or {}).get(col, col)
             try:
-                await self.db[col].create_index(keys, **kw)
+                await self.db[target].create_index(keys, **kw)
             except Exception as e:
                 if kw.get("unique") and soft:
                     # 新增活跃唯一索引：存量重复已先安全处理；仍建不出（如多个
@@ -203,11 +220,12 @@ class Database:
                     self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
                     logger.error("soft unique index %s.%s failed (startup continues): %s",
                                  col, kw.get("name"), e)
-                    try:
-                        await self.log("index", f"活跃唯一索引创建失败（存量重复待人工清理）："
-                                       f"{col}.{kw.get('name')}：{e}", level="ERROR")
-                    except Exception:
-                        pass
+                    if not staging:  # 预检不写正式库日志，换名后 init 再留痕
+                        try:
+                            await self.log("index", f"活跃唯一索引创建失败（存量重复待人工清理）："
+                                           f"{col}.{kw.get('name')}：{e}", level="ERROR")
+                        except Exception:
+                            pass
                     return
                 if kw.get("unique"):
                     # 唯一约束建不出来 = 防重复不变量不成立，必须显式失败而非静默降级
@@ -218,7 +236,8 @@ class Database:
                 logger.warning("create_index %s %s failed: %s", col, keys, e)
                 self.index_errors.append(f"{col}.{kw.get('name')}: {e}")
 
-        await self._dedupe_active_records()
+        if not staging:
+            await self._dedupe_active_records()
         await idx("projects", [("name", ASCENDING)], unique=True, name="uq_project_name")
         await idx("projects", [("status", ASCENDING), ("updated_at", DESCENDING)], name="ix_project_status")
         await idx("market_sources", [("name", ASCENDING)], unique=True, name="uq_market_source_name")
@@ -271,6 +290,11 @@ class Database:
         await idx("agent_tasks", [("payload.story_id", ASCENDING)],
                   unique=True, soft_unique=True, name="uq_task_active_short_story",
                   partialFilterExpression={"task_type": "write_short_story",
+                                           "status": {"$in": ["PENDING", "RUNNING",
+                                                              "REVIEWING", "REVISING"]}})
+        await idx("agent_tasks", [("project_id", ASCENDING)],
+                  unique=True, soft_unique=True, name="uq_task_active_detemplate",
+                  partialFilterExpression={"task_type": "detemplate_polish",
                                            "status": {"$in": ["PENDING", "RUNNING",
                                                               "REVIEWING", "REVISING"]}})
         await idx("agent_runs", [("task_id", ASCENDING), ("created_at", ASCENDING)], name="ix_run_task")
@@ -378,6 +402,11 @@ class Database:
                         continue
                 elif tt == "plan_novel":
                     if t.get("status") not in ("PENDING", "RUNNING", "REVIEWING", "REVISING"):
+                        continue
+                    key = (tt, t.get("project_id"), None)
+                elif tt == "detemplate_polish":
+                    if t.get("status") not in ("PENDING", "RUNNING",
+                                               "REVIEWING", "REVISING"):
                         continue
                     key = (tt, t.get("project_id"), None)
                 elif tt == "write_short_story":
@@ -655,6 +684,13 @@ class _Maintenance:
         return False
 BACKUP_FORMAT = "novel_factory_backup_v2"
 BACKUP_KEEP_DEFAULT = 10
+# 备份/恢复集合白名单：只备份、只恢复业务集合。未知集合（system.*、
+# __restore_*/__rollback_* 残留、外部塞入的集合）一律不进备份、恢复时
+# 出现即拒绝，防借备份覆盖系统集合或把残留集合换成正式集合。
+BACKUP_COLLECTIONS = tuple(COLLECTIONS)
+# system_settings 内的瞬态内部文档不进备份、恢复时剔除：维护锁与恢复
+# journal 若随备份复活，会误锁写隔离或误触发启动恢复。
+_BACKUP_EXCLUDED_SETTING_IDS = frozenset({_MAINT_ID, "__restore_journal__"})
 
 
 def _fsync_dir(path) -> None:
@@ -669,10 +705,14 @@ def _fsync_dir(path) -> None:
 
 
 async def backup_database(db: Database, keep: int | None = None) -> dict:
-    """流式备份全部集合（含未知集合）为 BSON Extended JSON（无损）。
+    """流式备份白名单业务集合为 BSON Extended JSON（无损）。
 
+    - 只备份 BACKUP_COLLECTIONS，未知集合仅在 manifest 中列名留痕；
+    - 备份期间 block_writes 写隔离（API 写 409、worker 不领取、入队
+      拒绝），保证跨集合快照一致，不备份到写一半的状态；
     - manifest 记录每集合文档数与 SHA-256，恢复时逐集合校验；
-    - model_configs 不含 api_key_enc（密钥不进备份文件）；
+    - model_configs 不含 api_key_enc（密钥不进备份文件，恢复时保留
+      现库同 id 模型的加密密钥）；维护锁/journal 等瞬态文档不进备份；
     - 临时文件写入后 fsync + 原子 rename，文件权限 0600；
     - 只保留最近 keep 份（默认 NF_BACKUP_KEEP 或 10），旧备份自动清理。
     """
@@ -686,11 +726,12 @@ async def backup_database(db: Database, keep: int | None = None) -> dict:
         except ValueError:
             keep = BACKUP_KEEP_DEFAULT
     keep = max(1, keep)
-    async with _Maintenance(db, "backup"):
+    async with _Maintenance(db, "backup", block_writes=True):
         existing = await db.db.list_collection_names()
         unknown = sorted(n for n in existing
-                         if n not in COLLECTIONS and not n.startswith("system."))
-        names = list(COLLECTIONS) + unknown
+                         if n not in BACKUP_COLLECTIONS
+                         and not n.startswith("system."))
+        names = list(BACKUP_COLLECTIONS)
         stamp = now().strftime("%Y%m%d_%H%M%S")
         path = config.BACKUP_DIR / f"novel_factory_{stamp}_{new_id()[:8]}.json"
         tmp = path.with_suffix(f".json.tmp{new_id()[:6]}")
@@ -714,6 +755,9 @@ async def backup_database(db: Database, keep: int | None = None) -> dict:
                     count = 0
                     first = True
                     async for doc in db.db[name].find({}):
+                        if name == "system_settings" \
+                                and doc.get("_id") in _BACKUP_EXCLUDED_SETTING_IDS:
+                            continue
                         if name == "model_configs":
                             doc.pop("api_key_enc", None)
                         line = json_util.dumps(doc, ensure_ascii=False)
@@ -728,7 +772,9 @@ async def backup_database(db: Database, keep: int | None = None) -> dict:
                     write("]")
                     manifest[name] = {"count": count, "sha256": h.hexdigest()}
                 write('}, "manifest": ' + json.dumps(
-                    {"collections": manifest, "unknown_collections": unknown,
+                    {"collections": manifest,
+                     "unknown_collections": unknown,
+                     "excluded_unknown_collections": unknown,
                      "documents": total}, ensure_ascii=False) + "}")
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -756,13 +802,21 @@ async def backup_database(db: Database, keep: int | None = None) -> dict:
         return {"file": str(path), "collections": len(names), "documents": total,
                 "size_bytes": path.stat().st_size, "created_at": iso(now()),
                 "manifest": manifest, "unknown_collections": unknown,
+                "excluded_unknown_collections": unknown,
                 "pruned": removed, "keep": keep}
 
 
 async def restore_database(db: Database, backup_path) -> dict:
-    """正式恢复：整库替换（校验 manifest 哈希 -> staging -> 原子换名 -> 回滚保护）。
+    """正式恢复：整库替换（完整性校验 -> staging+索引预检 -> 原子换名
+    -> 索引复核 -> 删 rollback，回滚保护贯穿换名与索引阶段）。
 
-    校验失败不触碰现库；换名中途失败尝试把旧集合换回。
+    完整性校验（任一不过即拒绝、不触碰现库）：format 为 v2；集合集合
+    与白名单 BACKUP_COLLECTIONS 精确相等（多未知集合、少业务集合都
+    拒绝，防残留旧数据冒充整库替换）；manifest 集合与 collections
+    精确对齐、总文档数一致；每集合 count/sha256 与内容一致；文档为
+    对象、带 _id 且集合内 _id 不重复。备份内若混入 api_key_enc 或
+    维护锁/journal 文档一律剔除；恢复保留现库同 id 模型的
+    api_key_enc（备份不含密钥，恢复不应把已配密钥清掉）。
     仅允许恢复 BACKUP_DIR 内的非符号链接备份文件。
     """
     import hashlib
@@ -783,31 +837,88 @@ async def restore_database(db: Database, backup_path) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("collections"), dict):
         raise ValueError("备份文件结构无效")
     collections = data["collections"]
-    manifest = (data.get("manifest") or {}).get("collections") or {}
+    manifest_root = data.get("manifest")
+    manifest = (manifest_root or {}).get("collections") \
+        if isinstance(manifest_root, dict) else None
     # 校验 manifest（v2 必查；旧格式无 manifest 拒绝整库替换，防无校验恢复）
-    if data.get("format") != BACKUP_FORMAT or not manifest:
+    if data.get("format") != BACKUP_FORMAT or not isinstance(manifest, dict) \
+            or not manifest:
         raise ValueError("备份文件缺少 manifest 校验信息（旧格式），拒绝整库恢复")
+    # 集合白名单 + 完整性：与白名单精确相等，多/少都拒绝
+    whitelist = set(BACKUP_COLLECTIONS)
+    extra = sorted(set(collections) - whitelist)
+    if extra:
+        raise ValueError(
+            f"备份含白名单外集合 {extra}，拒绝恢复（只恢复业务集合）")
+    missing = sorted(whitelist - set(collections))
+    if missing:
+        raise ValueError(
+            f"备份缺少业务集合 {missing}，不完整，拒绝整库恢复")
+    if set(manifest) != set(collections):
+        raise ValueError("备份 manifest 集合与 collections 不一致，拒绝恢复")
     parsed: dict[str, list] = {}
-    for name, docs in collections.items():
+    total_docs = 0
+    for name in BACKUP_COLLECTIONS:
+        docs = collections[name]
         if not isinstance(docs, list):
             raise ValueError(f"备份集合 {name} 不是列表")
         info = manifest.get(name)
-        if not info or info.get("count") != len(docs):
+        if not isinstance(info, dict) \
+                or isinstance(info.get("count"), bool) \
+                or not isinstance(info.get("count"), int) \
+                or info.get("count") != len(docs):
             raise ValueError(f"备份集合 {name} 文档数与 manifest 不一致，拒绝恢复")
+        sha = info.get("sha256")
+        if not isinstance(sha, str) or len(sha) != 64 \
+                or any(c not in "0123456789abcdef" for c in sha):
+            raise ValueError(f"备份集合 {name} manifest 哈希格式无效，拒绝恢复")
         h = hashlib.sha256()
         restored_docs = []
+        seen_ids: set[str] = set()
         for doc in docs:
+            if not isinstance(doc, dict) or "_id" not in doc:
+                raise ValueError(f"备份集合 {name} 含无 _id 的文档，拒绝恢复")
             line = json_util.dumps(doc, ensure_ascii=False)
             # manifest 哈希按备份写入时的 BSON Extended JSON 行计算；
             # 这里用解析后重序列化比对（键序由 json.loads 保持）
             h.update(line.encode("utf-8"))
             h.update(b"\n")
-            restored_docs.append(json_util.loads(line))
-        if h.hexdigest() != info.get("sha256"):
+            restored = json_util.loads(line)
+            id_key = json_util.dumps(restored.get("_id"), ensure_ascii=False)
+            if id_key in seen_ids:
+                raise ValueError(f"备份集合 {name} 含重复 _id，拒绝恢复")
+            seen_ids.add(id_key)
+            if name == "model_configs":
+                restored.pop("api_key_enc", None)  # 备份不带密钥，混入也剔除
+            if name == "system_settings" \
+                    and restored.get("_id") in _BACKUP_EXCLUDED_SETTING_IDS:
+                continue  # 瞬态锁/journal 不复活（计数/哈希已按文件校验）
+            restored_docs.append(restored)
+        if h.hexdigest() != sha:
             raise ValueError(f"备份集合 {name} 哈希校验失败，拒绝恢复")
         parsed[name] = restored_docs
+        total_docs += len(docs)
+    manifest_total = manifest_root.get("documents")
+    if isinstance(manifest_total, bool) \
+            or not isinstance(manifest_total, int) \
+            or manifest_total != total_docs:
+        raise ValueError("备份 manifest 总文档数与内容不一致，拒绝恢复")
     async with _Maintenance(db, "restore", block_writes=True):
-        # staging 写入 + 计数校验
+        # 保留现库模型加密密钥：备份不含 api_key_enc，按同 _id 回填，
+        # 恢复后已配模型不丢密钥（备份里没有的模型随整库替换消失）。
+        preserved_keys = 0
+        current_keys = {}
+        async for m in db.db["model_configs"].find(
+                {"api_key_enc": {"$nin": [None, ""]}},
+                {"_id": 1, "api_key_enc": 1}):
+            current_keys[m["_id"]] = m["api_key_enc"]
+        for doc in parsed.get("model_configs") or []:
+            enc = current_keys.get(doc.get("_id"))
+            if enc:
+                doc["api_key_enc"] = enc
+                preserved_keys += 1
+        # staging 写入 + 计数校验 + 索引预检（硬唯一建不出在换名前
+        # 中止，正式集合不动；预检建好的索引随 rename 进入正式集合）
         staging: dict[str, str] = {}
         try:
             for name, docs in parsed.items():
@@ -815,15 +926,24 @@ async def restore_database(db: Database, backup_path) -> dict:
                 await db.db.drop_collection(stage)
                 # 空集合也要建 staging，否则换名时源集合不存在
                 await db.db.create_collection(stage)
+                staging[name] = stage
                 if docs:
                     await db.db[stage].insert_many(docs)
                 count = await db.db[stage].count_documents({})
                 if count != len(docs):
                     raise ValueError(f"恢复 staging 集合 {name} 计数不一致")
-                staging[name] = stage
+            try:
+                await db.init_indexes(_collection_map=staging)
+            except Exception as e:
+                raise ValueError(
+                    f"恢复索引预检失败（备份数据违反唯一约束），"
+                    f"已中止且未触碰现库：{e}") from e
         except BaseException:
             for stage in staging.values():
-                await db.db.drop_collection(stage)
+                try:
+                    await db.db.drop_collection(stage)
+                except Exception:
+                    pass
             raise
         # 回滚记录先行：换名前先落维护记录（集合清单+阶段），进程崩溃后
         # init_indexes 可据此把缺失的正式集合从 rollback 换回（见
@@ -861,6 +981,13 @@ async def restore_database(db: Database, backup_path) -> dict:
                                   "phase": "swapping",
                                   "backup_file": str(path), "updated_at": now()}},
                         upsert=True)
+            # 换名完成先标 indexing 并复核索引（去重活跃记录/补软索引），
+            # 成功后才删 rollback；索引阶段失败仍可整库回滚，不留半成品。
+            await db.db["system_settings"].update_one(
+                {"_id": "__restore_journal__"},
+                {"$set": {"phase": "indexing", "updated_at": now()}},
+                upsert=True)
+            await db.init_indexes(_skip_recover=True)
         except BaseException:
             # 回滚：含「正在换的集合」——其正式名可能已改走、staging 未改入，
             # 必须把 rollback 换回正式名，不能只回滚已完成者。
@@ -882,22 +1009,29 @@ async def restore_database(db: Database, backup_path) -> dict:
                     await db.db.drop_collection(stage)
                 except Exception:
                     pass
-            # 回滚成功（正式集合齐全）才清 journal；仍有缺失保留供启动恢复
+            # 回滚成功（正式集合齐全）才清 journal；仍有缺失保留供启动恢复。
+            # system_settings 已回滚时 journal 在旧集合里，同样清掉。
             names_now = await db.db.list_collection_names()
             if all(n in names_now for n in staging):
-                await db.db["system_settings"].delete_one(
-                    {"_id": "__restore_journal__"})
+                try:
+                    await db.db["system_settings"].delete_one(
+                        {"_id": "__restore_journal__"})
+                except Exception:
+                    pass
             raise
         for name in swapped:
             await db.db.drop_collection(f"__rollback_{name}")
         await db.db["system_settings"].delete_one({"_id": "__restore_journal__"})
-        await db.init_indexes()
+        db._settings_cache = None  # 设置已整库替换，旧缓存（含版本号）作废
+        db._settings_cache_at = 0.0
+        db._settings_cache_version = None
         total = sum(len(v) for v in parsed.values())
         return {"file": str(path), "collections": len(parsed),
-                "documents": total, "restored_at": iso(now())}
+                "documents": total, "restored_at": iso(now()),
+                "preserved_api_keys": preserved_keys}
 
 
-__all__ = ["Database", "COLLECTIONS", "TASK_STATES", "backup_database",
-           "restore_database", "DuplicateKeyError", "timedelta",
-           "acquire_maintenance", "release_maintenance",
+__all__ = ["Database", "COLLECTIONS", "BACKUP_COLLECTIONS", "TASK_STATES",
+           "backup_database", "restore_database", "DuplicateKeyError",
+           "timedelta", "acquire_maintenance", "release_maintenance",
            "maintenance_write_blocked"]
