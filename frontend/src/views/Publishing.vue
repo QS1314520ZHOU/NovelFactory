@@ -207,7 +207,7 @@
                   剩余：{{ (detemplateTask.result.opening_validation.remaining_fixes || []).join('；') || '无' }}
                 </p>
                 <p v-for="e in (detemplateTask.result.per_chapter_effect || [])" :key="`${e.chapter_number}-${e.round}`">
-                  第{{ e.chapter_number }}章：{{ e.ok ? '已接受新稿' : e.kept_original ? '保留原稿' : '失败跳过' }}
+                  第{{ e.chapter_number }}章：{{ e.ok ? '已正式采用新稿' : e.pending_semantic_review ? '待语义复审（未覆盖原稿）' : e.kept_original ? '保留原稿' : '失败跳过' }}
                   <template v-if="e.effect">· 诊断{{ (e.effect.diagnosed_categories || []).join('、') || '无' }}，
                   语义已解决{{ (e.effect.resolved_categories || []).join('、') || '无' }}，
                   信号已消失未语义验证{{ (e.effect.signal_removed_categories || []).join('、') || '无' }}，
@@ -414,7 +414,7 @@
             <section v-if="(readiness?.book_diagnosis?.items || []).length" class="precheck-section">
               <div class="section-head compact">
                 <h3>全书质量诊断（A–H）</h3>
-                <span>文本信号代理，非官方判定</span>
+                <span>确定性文本风险指标，非语义判定、非官方评分</span>
               </div>
               <p class="readiness-advice">{{ readiness.book_diagnosis.ai_flavor_note }}；外部原创性：{{ readiness.book_diagnosis.external_originality?.status }}——{{ readiness.book_diagnosis.external_originality?.note }}</p>
               <p v-if="readiness.opening_benchmark" class="readiness-advice">

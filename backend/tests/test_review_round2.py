@@ -22,6 +22,17 @@ BASE = {"quality_total": 80, "originality_risk": "低",
         "issues": []}
 
 
+def resolved_entry(category, before_evidence="他不禁心中一震，嘴角微微上扬",
+                   after_evidence="账房门被踹开时，林知遥正把欠条按在算盘上",
+                   status="semantically_resolved", confidence=0.9):
+    """逐问题复审协议条目（第四轮：纯字符串名单不再算语义解决）。"""
+    return {"category": category, "status": status,
+            "before_evidence": before_evidence,
+            "after_evidence": after_evidence,
+            "reasoning": "原稿套话句已改为具体场景动作，问题语义消失",
+            "confidence": confidence}
+
+
 def _ch(i, content=CLICHE):
     return {"_id": f"c{i}", "chapter_number": i, "title": f"第{i}章",
             "content": content, "status": "ARCHIVED", "version_count": 1}
@@ -75,10 +86,19 @@ def test_resolved_and_improved_accepted():
     d = detemplate.choose_better(BASE, {**BASE, "quality_total": 88},
                                  60, 10, diagnosis=DIAG,
                                  before_text=CLICHE, after_text=CLEAN)
-    # 第三轮：信号消失≠语义解决，resolved 为空、signal_removed 有值
-    assert d["accept"] and d["resolved_categories"] == []
+    # 第四轮：major 仅信号消失进待复审，不正式采用、不覆盖原稿
+    assert not d["accept"] and d["pending_semantic_review"]
+    assert d["adoption_status"] == "pending_semantic_review"
+    assert d["resolved_categories"] == []
     assert d["signal_removed_categories"] == ["套话堆叠"]
-    assert d["substantive_improvement"]
+    assert not d["substantive_improvement"]
+    # 逐问题复审按协议判语义解决后才正式采用
+    after = {**BASE, "quality_total": 88,
+             "resolved_diagnoses": [resolved_entry("套话堆叠")]}
+    d2 = detemplate.choose_better(BASE, after, 60, 10, diagnosis=DIAG,
+                                  before_text=CLICHE, after_text=CLEAN)
+    assert d2["accept"] and d2["resolved_categories"] == ["套话堆叠"]
+    assert d2["substantive_improvement"]
 
 
 def test_untargeted_rewrite_rejected():

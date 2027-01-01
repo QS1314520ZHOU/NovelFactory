@@ -159,7 +159,7 @@ async def test_only_unqualified_modified_and_effect_traceable(api):
     assert result["qualified_skipped_count"] == 1
     effects = [e for e in result["per_chapter_effect"] if e["ok"]]
     assert effects and effects[0]["diagnosis"]
-    assert effects[0]["effect"]["decision"] == "accept"
+    assert effects[0]["effect"]["decision"] == "accepted"
     latest = await detemplate.latest_detemplate(db, pid)
     row = [r for r in latest["checkpoint"]["results"] if r.get("ok")][0]
     assert row["before_review"]["quality_scores"]

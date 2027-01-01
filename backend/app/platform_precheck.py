@@ -604,16 +604,18 @@ def book_quality_diagnosis(chapters: list[dict], *,
                            signing_mode: str = "unknown",
                            is_finished: bool | None = None,
                            characters: list[str] | None = None) -> dict:
-    """全书质量诊断 A–H（第二轮复核规格）：不只给总分。
+    """全书质量诊断 A–H：确定性文本风险指标（第四轮复核标注）。
 
     每项等级+涉及章节+原文证据+影响+建议，并区分自动可改/须人工。
-    确定性文本信号代理，不是平台官方判定；AI味≠签约质量；
+    全部为确定性文本信号代理（关键词/占比/指纹），不是语义判定、
+    不是平台官方评分、不等于签约质量；AI味≠签约质量；
     内部重复≠外部原创性——无外部样本时外部原创性标无法验证。
     """
     usable = sorted([c for c in chapters if (c.get("content") or "").strip()],
                     key=lambda c: c.get("chapter_number") or 0)
     if not usable:
-        return {"items": [], "external_originality": {
+        return {"items": [], "indicator_kind": "确定性文本风险指标",
+                "external_originality": {
                     "status": "无法验证",
                     "note": "无正文且无外部样本，外部原创性无法验证"},
                 "note": "没有可诊断的正文"}
@@ -671,6 +673,7 @@ def book_quality_diagnosis(chapters: list[dict], *,
                       "method": method, "limitations": limitation,
                       "needs_model": need_model, "needs_human": need_human,
                       "sufficient": sufficient,
+                      "indicator_kind": "确定性文本风险指标",
                       "sufficiency": "可判断（信号代理）" if sufficient
                       else "无法充分判断"})
 
@@ -801,6 +804,10 @@ def book_quality_diagnosis(chapters: list[dict], *,
         "ending": [p["n"] for p in per[-3:]],
     }
     return {"items": items, "samples": samples,
+            "indicator_kind": "确定性文本风险指标",
+            "indicator_note": "A–H 均为确定性文本风险指标（信号代理），"
+                              "非语义判定、非官方评分、不等于签约质量；"
+                              "等级只提示复查范围",
             "external_originality": {
                 "status": "无法验证",
                 "note": "内部重复检测不等于外部原创性；无外部已签约/"

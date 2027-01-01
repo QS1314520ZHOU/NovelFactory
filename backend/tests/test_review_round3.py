@@ -3,7 +3,8 @@
 不改真实正文、不推送；合成文本验证判定逻辑。
 """
 from app import detemplate, platform_precheck, short_story
-from tests.test_review_round2 import BASE, CLEAN, CLICHE, _ch
+from tests.test_review_round2 import (BASE, CLEAN, CLICHE, _ch,
+                                      resolved_entry)
 
 DIAG2 = [
     {"category": "套话堆叠", "severity": "major",
@@ -31,10 +32,11 @@ def test_multi_problem_only_one_addressed_rejected():
 
 
 def test_all_problems_signal_removed_accepted_not_semantic():
+    # 第四轮改判：major 全信号消失也只进待复审，不正式采用
     d = detemplate.choose_better(
         BASE, {**BASE, "quality_total": 82}, 60, 10, diagnosis=DIAG2,
         before_text=CLICHE, after_text=CLEAN)
-    assert d["accept"]
+    assert not d["accept"] and d["pending_semantic_review"]
     # 信号消失≠语义解决：resolved 必须为空
     assert d["resolved_categories"] == []
     assert set(d["signal_removed_categories"]) == {"套话堆叠", "梗概式推进"}
@@ -44,7 +46,8 @@ def test_all_problems_signal_removed_accepted_not_semantic():
 
 def test_semantically_resolved_requires_explicit_verification():
     after = {**BASE, "quality_total": 82,
-             "resolved_diagnoses": ["套话堆叠", "梗概式推进"]}
+             "resolved_diagnoses": [resolved_entry("套话堆叠"),
+                                    resolved_entry("梗概式推进")]}
     d = detemplate.choose_better(BASE, after, 60, 10, diagnosis=DIAG2,
                                  before_text=CLICHE, after_text=CLEAN)
     assert d["accept"]
@@ -74,7 +77,7 @@ def test_critical_signal_removed_only_rejected():
     assert d["problem_states"][0]["status"] == "signal_removed"
     assert not d["accept"]  # critical 须全部语义解决
     after = {**BASE, "quality_total": 82,
-             "resolved_diagnoses": ["套话堆叠"]}
+             "resolved_diagnoses": [resolved_entry("套话堆叠")]}
     d2 = detemplate.choose_better(BASE, after, 60, 10, diagnosis=diag,
                                   before_text=CLICHE, after_text=CLEAN)
     assert d2["accept"] and d2["resolved_categories"] == ["套话堆叠"]

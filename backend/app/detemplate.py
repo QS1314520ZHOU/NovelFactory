@@ -21,7 +21,8 @@ from . import checks, platform_precheck
 from .agents import (compliance_review_agent, detemplate_agent,
                      originality_review_agent, quality_review_agent)
 from .db import Database
-from .llm import resolve_chain
+from .attribution import attribution_from_result
+from .llm import call_json, resolve_chain
 from .production import LeaseLost, TaskCancelled, TaskPaused, _add_version, enqueue_task
 from .publishing import publish_precheck
 from .utils import count_cjk_words, format_publish_text, now
@@ -88,25 +89,25 @@ def grade_polish_effect(ai_risk_before, ai_risk_after,
                 "export_recommended": False}
     grade = ("improved" if delta >= threshold
              else "worse" if delta <= -threshold else "unchanged")
-    # 明显改善不凭综合分（第三轮复核）：须逐问题状态支撑——
-    # critical 全部语义解决、无 unresolved、major/critical 无
-    # unverified，且至少一项 signal_removed/semantically_resolved。
-    # 信号消失≠语义解决；无法验证≠已解决；保留原稿不标改善。
+    # 明显改善不凭综合分（第四轮复核）：major/critical 必须全部
+    # semantically_resolved，signal_removed 只算待复审、不标改善；
+    # minor 可凭 signal_removed 标确定性改善。保留原稿/待复审不标改善。
     if grade == "improved" and effect:
         states = effect.get("problem_states") or []
-        if effect.get("decision") == "keep_original":
+        if effect.get("decision") in ("keep_original",
+                                      "pending_semantic_review"):
             grade = "unchanged"
         elif states:
             def _st(s):
                 return s.get("status")
             def _sev(s):
                 return s.get("severity") or "major"
-            addressed = [s for s in states if _st(s) in (
-                "signal_removed", "semantically_resolved")]
+            addressed = [s for s in states
+                         if _st(s) == "semantically_resolved"
+                         or (_sev(s) == "minor"
+                             and _st(s) == "signal_removed")]
             blocked = [s for s in states if _st(s) == "unresolved"
-                       or (_st(s) == "unverified"
-                           and _sev(s) in ("critical", "major"))
-                       or (_sev(s) == "critical"
+                       or (_sev(s) in ("critical", "major")
                            and _st(s) != "semantically_resolved")]
             if blocked or not addressed:
                 grade = "unchanged"
@@ -285,13 +286,92 @@ _CATEGORY_KEYWORDS = {
 }
 
 
-def _problem_status(category: str, after_text: str, after_risk: float,
-                    after: dict) -> str:
-    """单问题四状态：信号与语义严格区分，禁止等同（第三轮复核）。
+# resolved_diagnoses 输出协议（第四轮复核）：逐问题语义复审的结构化
+# 输出。全仓核实（4162998）：此前只有 choose_better 消费端与测试夹具，
+# 无任何生产者——复审 Agent 从不输出该字段，semantically_resolved
+# 实际不可达。现由 _diagnosis_semantic_review（复用 quality_reviewer，
+# 不新增 Agent）逐问题输出，结构校验不过一律不算语义解决（fail-closed）。
+RESOLVED_DIAGNOSIS_STATUSES = ("semantically_resolved", "unresolved",
+                               "unverified")
+RESOLVED_CONFIDENCE_MIN = 0.6
 
-    - unresolved：确定性信号仍触发，或复审仍报同类 major/critical。
-    - semantically_resolved：复审/人工在 resolved_diagnoses 中明确
-      判定该问题解决，且确定性信号不在。信号消失本身不算语义解决。
+
+def validate_resolved_diagnoses(raw, diagnosis: list[dict] | None,
+                                before_text: str = "",
+                                after_text: str = "") -> tuple[list[dict], list[str]]:
+    """校验逐问题复审输出协议，返回 (有效条目, 校验错误)。
+
+    每条须含 category/status/before_evidence/after_evidence/reasoning/
+    confidence；category 须在诊断名单内且不重复；before_evidence 须逐字
+    出自原稿（或诊断证据），after_evidence 须逐字出自新稿；reasoning
+    非空；confidence 为 0-1 数值，判 semantically_resolved 须 >=0.6。
+    纯字符串名单（旧夹具格式）不再构成语义解决证据。
+    """
+    errors: list[str] = []
+    valid: list[dict] = []
+    diagnosed = {str(d.get("category")): d for d in (diagnosis or [])
+                 if d.get("category")}
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], ["resolved_diagnoses 不是数组"]
+    seen: set[str] = set()
+    for i, entry in enumerate(raw):
+        where = f"resolved_diagnoses[{i}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{where} 不是对象（纯字符串不构成语义解决证据）")
+            continue
+        category = str(entry.get("category") or "")
+        status = str(entry.get("status") or "")
+        before_ev = str(entry.get("before_evidence") or "").strip()
+        after_ev = str(entry.get("after_evidence") or "").strip()
+        reasoning = str(entry.get("reasoning") or "").strip()
+        confidence = entry.get("confidence")
+        problems = []
+        if category not in diagnosed:
+            problems.append(f"category「{category}」不在诊断名单内")
+        elif category in seen:
+            problems.append(f"category「{category}」重复")
+        if status not in RESOLVED_DIAGNOSIS_STATUSES:
+            problems.append(f"status「{status}」不合法")
+        diag_ev = str((diagnosed.get(category) or {}).get("evidence")
+                      or "").strip()
+        if not before_ev or (before_text and before_ev not in before_text
+                             and before_ev != diag_ev):
+            problems.append("before_evidence 未逐字出自原稿/诊断证据")
+        if not after_ev or (after_text and after_ev not in after_text):
+            problems.append("after_evidence 未逐字出自新稿")
+        if not reasoning:
+            problems.append("reasoning 为空")
+        if isinstance(confidence, bool) or not isinstance(
+                confidence, (int, float)) or not 0 <= float(confidence) <= 1:
+            problems.append("confidence 不是 0-1 数值")
+        elif status == "semantically_resolved" and float(
+                confidence) < RESOLVED_CONFIDENCE_MIN:
+            problems.append(
+                f"confidence {confidence} 低于语义解决门槛 "
+                f"{RESOLVED_CONFIDENCE_MIN}")
+        if problems:
+            errors.append(f"{where}（{category or '无分类'}）："
+                          + "；".join(problems))
+            continue
+        seen.add(category)
+        valid.append({"category": category, "status": status,
+                      "before_evidence": before_ev,
+                      "after_evidence": after_ev,
+                      "reasoning": reasoning,
+                      "confidence": float(confidence)})
+    return valid, errors
+
+
+def _problem_status(category: str, after_text: str, after_risk: float,
+                    after: dict, verified: dict | None = None) -> str:
+    """单问题四状态：信号与语义严格区分，禁止等同。
+
+    - unresolved：确定性信号仍触发、复审仍报同类 major/critical，
+      或逐问题复审明确判 unresolved。
+    - semantically_resolved：逐问题复审按协议（证据逐字核对通过）
+      明确判定解决，且确定性信号不在。
     - signal_removed：确定性信号消失，但无语义验证。
     - unverified：无确定性判定路径且无语义验证，不标已解决。
     """
@@ -302,6 +382,9 @@ def _problem_status(category: str, after_text: str, after_risk: float,
                 f"{i.get('suggestion') or ''}" for k in keywords)
             and i.get("severity") in ("critical", "major")
             for i in issues):
+        return "unresolved"
+    entry = (verified or {}).get(category)
+    if entry and entry.get("status") == "unresolved":
         return "unresolved"
     signal_gone = None
     if after_text:
@@ -317,9 +400,11 @@ def _problem_status(category: str, after_text: str, after_risk: float,
             if after_risk >= 40:
                 return "unresolved"
             signal_gone = True
-    verified = {str(x) for x in (after.get("resolved_diagnoses") or [])}
-    if category in verified and signal_gone is not False:
+    if entry and entry.get("status") == "semantically_resolved" \
+            and signal_gone is not False:
         return "semantically_resolved"
+    if entry and entry.get("status") == "unverified":
+        return "unverified"
     if signal_gone:
         return "signal_removed"
     return "unverified"
@@ -333,13 +418,15 @@ _CAUSAL_KEYWORDS = ("因果", "逻辑", "人物", "连续性", "前后矛盾", "
 def choose_better(before: dict, after: dict, before_risk: float,
                   after_risk: float, diagnosis: list[dict] | None = None,
                   before_text: str = "", after_text: str = "") -> dict:
-    """对比选优（第三轮复核：修误放，不凭综合分）。
+    """对比选优（第四轮复核：major 信号消失不算解决）。
 
-    每问题独立四状态。采用新稿须同时满足：原稿有诊断；修改针对
-    诊断证据；critical 全部 semantically_resolved；无 unresolved；
-    major/critical 无 unverified；至少一项 signal_removed 或
-    semantically_resolved；不新增严重/合规问题、不破坏因果人物；
-    综合分只作破坏性护栏（明显下降拒绝），涨分本身不构成采用理由。
+    每问题独立四状态。正式采用须同时满足：原稿有诊断；修改针对
+    诊断证据；major/critical 全部 semantically_resolved（仅
+    signal_removed 进待复审、不覆盖原稿）；无 unresolved/unverified
+    的 major/critical；minor 可凭 signal_removed 标确定性改善；
+    不新增严重/合规问题、不破坏因果人物；综合分只作破坏性护栏。
+    adoption_status: accepted / pending_semantic_review / keep_original，
+    全程可追溯，不为测试降标准。
     """
     reasons: list[str] = []
     problems = [d for d in (diagnosis or []) if d.get("category")]
@@ -396,15 +483,25 @@ def choose_better(before: dict, after: dict, before_risk: float,
                                    + "、".join(map(str, untouched)))
             else:
                 targeted = True
+    verified_entries, validation_errors = validate_resolved_diagnoses(
+        after.get("resolved_diagnoses"), problems, before_text, after_text)
+    verified = {e["category"]: e for e in verified_entries}
     states = []
     for d in problems:
         category = str(d["category"])
         severity = str(d.get("severity") or CATEGORY_SEVERITY.get(
             category.split("·")[0], "major"))
-        status = _problem_status(category, after_text, after_risk, after)
+        status = _problem_status(category, after_text, after_risk, after,
+                                 verified)
+        entry = verified.get(category) or {}
         states.append({"category": category, "severity": severity,
                        "status": status,
-                       "status_label": PROBLEM_STATUS_LABELS[status]})
+                       "status_label": PROBLEM_STATUS_LABELS[status],
+                       "before_evidence": entry.get("before_evidence")
+                       or str(d.get("evidence") or ""),
+                       "after_evidence": entry.get("after_evidence") or "",
+                       "reasoning": entry.get("reasoning") or "",
+                       "confidence": entry.get("confidence")})
     resolved = [s["category"] for s in states
                 if s["status"] == "semantically_resolved"]
     signal_removed = [s["category"] for s in states
@@ -415,28 +512,44 @@ def choose_better(before: dict, after: dict, before_risk: float,
                     if s["status"] == "unverified"]
     if unresolved:
         reasons.append("诊断问题未解决：" + "、".join(unresolved))
-    crit_not_semantic = [s["category"] for s in states
-                         if s["severity"] == "critical"
-                         and s["status"] != "semantically_resolved"]
-    if crit_not_semantic:
-        reasons.append("critical 问题未全部语义解决（信号消失不算）："
-                       + "、".join(crit_not_semantic))
+    # major/critical 仅 signal_removed：待语义复审，不正式采用、
+    # 不覆盖原稿（与 unresolved/新增问题等硬拒绝区分，可追溯）
+    pending = [s["category"] for s in states
+               if s["severity"] in ("critical", "major")
+               and s["status"] == "signal_removed"]
+    pending_reasons = []
+    if pending:
+        pending_reasons.append(
+            "major/critical 仅信号消失、未经语义复审，进待复审不覆盖"
+            "原稿：" + "、".join(pending))
     major_unverified = [s["category"] for s in states
                         if s["status"] == "unverified"
                         and s["severity"] in ("critical", "major")]
     if major_unverified:
         reasons.append("major/critical 问题无法验证，不标已解决、保留原稿："
                        + "、".join(major_unverified))
-    addressed = resolved + signal_removed
-    if diagnosed and not addressed:
-        reasons.append("无任一诊断问题信号消失或语义解决，保留原稿")
+    deterministic = [s["category"] for s in states
+                     if s["severity"] == "minor"
+                     and s["status"] == "signal_removed"]
+    addressed = resolved + deterministic
+    if diagnosed and not addressed and not pending:
+        reasons.append("无任一诊断问题语义解决或 minor 确定性改善，保留原稿")
     if delta <= -EFFECT_COMPOSITE_THRESHOLD:
         reasons.append(f"综合分 {b}→{a} 明显下降，疑似破坏原稿，保留原稿")
-    accept = not reasons
+    accept = not reasons and not pending_reasons
+    adoption_status = ("accepted" if accept
+                       else "pending_semantic_review"
+                       if pending and not reasons else "keep_original")
     substantive = bool(accept and addressed and not unresolved
-                       and not major_unverified
-                       and not crit_not_semantic)
-    return {"accept": accept, "before_composite": b,
+                       and not major_unverified and not pending)
+    return {"accept": accept, "adoption_status": adoption_status,
+            "pending_semantic_review": adoption_status
+            == "pending_semantic_review",
+            "pending_categories": pending,
+            "deterministic_improvement_categories": deterministic,
+            "resolved_diagnoses": verified_entries,
+            "resolved_validation_errors": validation_errors,
+            "before_composite": b,
             "after_composite": a, "composite_delta": delta,
             "diagnosed_categories": diagnosed,
             "problem_states": states,
@@ -446,7 +559,7 @@ def choose_better(before: dict, after: dict, before_risk: float,
             "unverifiable_categories": unverifiable,
             "targeted": targeted,
             "substantive_improvement": substantive,
-            "reasons": reasons or [
+            "reasons": reasons + pending_reasons or [
                 "逐问题状态：" + "；".join(
                     f"{s['category']}={s['status_label']}" for s in states)
                 + f"；综合分 {b}→{a}（仅护栏，非采用依据），"
@@ -472,6 +585,84 @@ def _review_summary(q: dict, o: dict, c: dict) -> dict:
                         "evidence": str(i.get("evidence") or "")[:160],
                         "suggestion": str(i.get("suggestion") or "")[:160]}
                        for i in issues[:12]]}
+
+
+def diagnosis_review_prompt(diagnosis: list[dict], before_text: str,
+                            after_text: str) -> tuple[str, str]:
+    """逐问题语义复审提示词（复用 quality_reviewer，不新增 Agent）。
+
+    每个诊断问题单独判定，输出协议与 validate_resolved_diagnoses 对齐；
+    信号词消失不等于问题解决，必须看语义是否真改。
+    """
+    system = (
+        "【任务:quality_review】你是独立审稿人，逐条复审润色稿是否真"
+        "解决了原稿的诊断问题。"
+        "只输出合法 JSON，不要 Markdown 围栏。判定标准：问题在语义上"
+        "消失才算 semantically_resolved；只是换词、删信号词但同类问题"
+        "仍在，判 unresolved；证据不足判 unverified。不得因为分数或"
+        "措辞变顺就判解决。before_evidence 必须逐字引用原稿，"
+        "after_evidence 必须逐字引用润色稿对应位置。")
+    items = "\n".join(
+        f"- category={d.get('category')} severity="
+        f"{d.get('severity') or 'major'} 诊断证据：「"
+        f"{d.get('evidence') or ''}」 说明：{d.get('interpretation') or ''}"
+        for d in diagnosis if d.get("category"))
+    user = (
+        f"【待复审诊断问题（逐条判定，不得遗漏或新增 category）】\n{items}\n"
+        f"【原稿】\n{before_text[:9000]}\n【润色稿】\n{after_text[:9000]}\n"
+        "严格输出 JSON：{\"resolved_diagnoses\":[{\"category\":str,"
+        "\"status\":\"semantically_resolved|unresolved|unverified\","
+        "\"before_evidence\":\"逐字引用原稿\","
+        "\"after_evidence\":\"逐字引用润色稿\","
+        "\"reasoning\":\"判定理由\",\"confidence\":0-1数字}]}")
+    return system, user
+
+
+async def _diagnosis_semantic_review(db: Database, *, project_id: str,
+                                     task_id: str, diagnosis: list[dict],
+                                     before_text: str,
+                                     after_text: str) -> dict:
+    """逐问题语义复审生产者：resolved_diagnoses 的唯一来源。
+
+    输出经结构校验（证据逐字核对）；校验失败带错误重试一次，仍失败
+    返回空名单+错误记录，选优按待复审/保留原稿处理（fail-closed）。
+    """
+    problems = [d for d in (diagnosis or []) if d.get("category")]
+    if not problems:
+        return {"resolved_diagnoses": [], "validation_errors": [],
+                "model_attribution": None}
+    system, user = diagnosis_review_prompt(problems, before_text, after_text)
+    errors: list[str] = []
+    for attempt in range(2):
+        try:
+            res = await call_json(
+                db, task_type="quality_review", agent="quality_reviewer",
+                system=system, user=user, project_id=project_id,
+                task_id=task_id, temperature=0.1, max_tokens=4000)
+        except Exception as e:  # 模型不可用：如实记录，不编造语义解决
+            return {"resolved_diagnoses": [],
+                    "validation_errors": [f"逐问题复审调用失败：{e}"],
+                    "model_attribution": None}
+        parsed = res.get("parsed") if isinstance(res, dict) else None
+        raw = parsed.get("resolved_diagnoses")             if isinstance(parsed, dict) else None
+        valid, errors = validate_resolved_diagnoses(
+            raw, problems, before_text, after_text)
+        covered = {e["category"] for e in valid}
+        missing = [str(d["category"]) for d in problems
+                   if str(d["category"]) not in covered]
+        if valid and not missing and not errors:
+            return {"resolved_diagnoses": valid, "validation_errors": [],
+                    "model_attribution": attribution_from_result(
+                        res, agent="quality_reviewer",
+                        task_type="quality_review")}
+        if attempt == 0:
+            user += ("\n上一次输出未通过协议校验："
+                     + "；".join(errors + [f"遗漏 {m}" for m in missing])
+                     + "。请逐条补齐 category/status/before_evidence/"
+                     "after_evidence/reasoning/confidence，证据逐字引用。")
+    return {"resolved_diagnoses": valid, "validation_errors": errors,
+            "model_attribution": attribution_from_result(
+                res, agent="quality_reviewer", task_type="quality_review")}
 
 
 async def _independent_review(db: Database, *, project_id: str,
@@ -1121,6 +1312,20 @@ async def run_detemplate(db: Database, task: dict, *,
                             cp["review_cache"][cache_key] = before_review
                     else:
                         after_review = reviews[0]
+                    # 逐问题语义复审：resolved_diagnoses 唯一生产者；
+                    # 无此步 major 信号消失只能待复审、永不正式采用
+                    semantic = await _diagnosis_semantic_review(
+                        db, project_id=project_id, task_id=task_id,
+                        diagnosis=result_row["diagnosis"],
+                        before_text=fresh.get("content") or "",
+                        after_text=new_text)
+                    after_review = {**after_review,
+                                    "resolved_diagnoses":
+                                        semantic["resolved_diagnoses"],
+                                    "resolved_validation_errors":
+                                        semantic["validation_errors"],
+                                    "diagnosis_review_attribution":
+                                        semantic["model_attribution"]}
                     decision = choose_better(
                         before_review, after_review, before_risk,
                         after_risk, diagnosis=result_row["diagnosis"],
@@ -1132,8 +1337,15 @@ async def run_detemplate(db: Database, task: dict, *,
                         "ai_risk_delta": round(before_risk - after_risk, 1),
                         "quality_before": before_review.get("quality_total"),
                         "quality_after": after_review.get("quality_total"),
-                        "decision": "accept" if decision["accept"]
-                        else "keep_original",
+                        "decision": decision["adoption_status"],
+                        "pending_categories":
+                            decision["pending_categories"],
+                        "deterministic_improvement_categories":
+                            decision["deterministic_improvement_categories"],
+                        "resolved_diagnoses":
+                            decision["resolved_diagnoses"],
+                        "resolved_validation_errors":
+                            decision["resolved_validation_errors"],
                         "decision_reasons": decision["reasons"],
                         "diagnosed_categories":
                             decision["diagnosed_categories"],
@@ -1155,8 +1367,12 @@ async def run_detemplate(db: Database, task: dict, *,
                         "after_review": after_review, "effect": effect})
                     if not decision["accept"]:
                         result_row["kept_original"] = True
+                        if decision["pending_semantic_review"]:
+                            result_row["pending_semantic_review"] = True
                         raise ValueError(
-                            "复审不如原稿，保留原稿："
+                            ("待语义复审，不覆盖原稿："
+                             if decision["pending_semantic_review"]
+                             else "复审不如原稿，保留原稿：")
                             + "；".join(decision["reasons"]))
                     latest = await db.col("chapter_versions").find_one(
                         {"chapter_id": chapter["_id"]},
@@ -1276,6 +1492,10 @@ async def run_detemplate(db: Database, task: dict, *,
         "qualified_skipped_count": len(cp.get("qualified_skipped") or []),
         "kept_original_count": len({r["chapter_id"] for r in kept_rows}
                                    - {r["chapter_id"] for r in ok_rows}),
+        "pending_semantic_review_count": len(
+            {r["chapter_id"] for r in cp["results"]
+             if r.get("pending_semantic_review")}
+            - {r["chapter_id"] for r in ok_rows}),
         "reference_only": True,
         "sample_validation": _sample_validation(cp, scope),
         "opening_validation": (
@@ -1291,6 +1511,8 @@ async def run_detemplate(db: Database, task: dict, *,
             {"chapter_number": r.get("chapter_number"),
              "round": r.get("round"), "ok": bool(r.get("ok")),
              "kept_original": bool(r.get("kept_original")),
+             "pending_semantic_review": bool(
+                 r.get("pending_semantic_review")),
              "diagnosis": r.get("diagnosis") or [],
              "effect": r.get("effect"),
              "error": r.get("error")} for r in cp["results"]],

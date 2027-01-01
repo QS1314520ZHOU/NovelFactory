@@ -418,6 +418,17 @@ def _build_answer(marker: str, user: str, system: str) -> Any:
         content = queue.pop(0) if queue else clean_content(ch)
         return f"标题：第{ch}章 旧井灯火\n\n{content}"
     if marker == "quality_review":
+        if "待复审诊断问题" in user:
+            # 逐问题语义复审协议：按提示词名单逐条回，证据逐字引用
+            cats = re.findall(r"category=(\S+) severity=\S+ 诊断证据："
+                              r"「([^」]*)」", user)
+            after = user.split("【润色稿】", 1)[-1].strip()
+            after_ev = re.split(r"[。！？]", after)[0][:60]
+            return {"resolved_diagnoses": [
+                {"category": c, "status": "semantically_resolved",
+                 "before_evidence": ev, "after_evidence": after_ev,
+                 "reasoning": "润色稿对应位置已改为具体场景，问题语义消失",
+                 "confidence": 0.9} for c, ev in cats]}
         if STATE.quality_queue:
             return STATE.quality_queue.pop(0)
         if "矛盾测试" in user:
