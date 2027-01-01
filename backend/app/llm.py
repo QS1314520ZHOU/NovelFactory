@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -19,6 +20,23 @@ from .security import decrypt_secret, redact
 from .utils import cost_match, iso, money, new_id, now, parse_json_loose
 
 logger = logging.getLogger("novelfactory.llm")
+
+DEFAULT_GLOBAL_COST_LIMIT = 100.0
+
+
+def effective_global_cost_limit(settings: dict) -> float:
+    """全局费用上限：未配/存量0/非法值一律按默认100元生效，
+    不再有「0=不限制」；要放宽须显式填更大正数。"""
+    try:
+        v = float((settings or {}).get("global_cost_limit") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    return v if math.isfinite(v) and v > 0 else DEFAULT_GLOBAL_COST_LIMIT
+
+
+def model_priced(cfg: dict) -> bool:
+    return bool(float(cfg.get("input_cost_per_1k") or 0)
+                or float(cfg.get("output_cost_per_1k") or 0))
 
 
 class LLMError(Exception):
@@ -185,34 +203,112 @@ async def resolve_chain(db: Database, task_type: str, project_id: str | None = N
     return chain
 
 
-async def _check_budget(db: Database, project_id: str | None, estimate_cost: float = 0.0) -> None:
-    """调用前预算检查：已花费 + 本次预估（按提示长度与 max_tokens 粗估）。
+async def _spent(db: Database, match: dict) -> float:
+    agg = await db.col("model_usage").aggregate([
+        {"$match": cost_match(match)},
+        {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
+    return float(agg[0]["cost"]) if agg else 0.0
 
-    并发下仍可能有小幅超支（多个调用同时通过检查），任务级
-    max_llm_calls_per_task 是兜底；单价未配置（0）时金额上限不生效。
-    """
+
+async def _reserved(db: Database, match: dict) -> float:
+    from datetime import timedelta as _td
+    q = {"expires_at": {"$gt": now()}}
+    q.update(match)
+    agg = await db.col("budget_reservations").aggregate([
+        {"$match": q},
+        {"$group": {"_id": None, "cost": {"$sum": "$amount"}}}]).to_list(1)
+    return float(agg[0]["cost"]) if agg else 0.0
+
+
+async def _budget_mutex(db: Database):
+    """跨进程预算检查互斥（CAS锁文档+过期）：只串行化
+    「查已花+预留」临界区，不串行化模型调用本身。"""
+    from datetime import timedelta as _td
+    owner = new_id("budgetlock_")
+    for _ in range(100):
+        res = await db.col("system_settings").find_one_and_update(
+            {"_id": "budget_reservation_lock",
+             "$or": [{"owner": None}, {"owner": {"$exists": False}},
+                     {"expires_at": {"$lt": now()}}]},
+            {"$set": {"owner": owner,
+                      "expires_at": now() + _td(seconds=30)}},
+            upsert=False)
+        if res is not None:
+            return owner
+        exists = await db.col("system_settings").find_one(
+            {"_id": "budget_reservation_lock"}, {"_id": 1})
+        if exists is None:
+            try:
+                await db.col("system_settings").insert_one(
+                    {"_id": "budget_reservation_lock", "owner": owner,
+                     "expires_at": now() + _td(seconds=30)})
+                return owner
+            except Exception:
+                pass
+        await asyncio.sleep(0.05)
+    raise BudgetExceeded("费用预算检查繁忙，请稍后重试")
+
+
+async def _release_budget_mutex(db: Database, owner: str) -> None:
+    await db.col("system_settings").update_one(
+        {"_id": "budget_reservation_lock", "owner": owner},
+        {"$set": {"owner": None, "expires_at": now()}})
+
+
+async def reserve_budget(db: Database, project_id: str | None,
+                         estimate_cost: float,
+                         ttl_seconds: float = 900) -> str | None:
+    """调用前原子预留预估费用：已花+在途预留+本次预估超上限即拒绝，
+    并发下不超支。预估为0（单价未配）时不预留、成本记未知。"""
+    if not estimate_cost or estimate_cost <= 0:
+        return None
+    from datetime import timedelta as _td
     settings = await db.get_settings()
-    global_limit = float(settings.get("global_cost_limit") or 0)
-    if global_limit > 0:
-        agg = await db.col("model_usage").aggregate([
-            {"$match": cost_match()},
-            {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
-        spent = agg[0]["cost"] if agg else 0.0
-        if spent + estimate_cost > global_limit:
-            raise BudgetExceeded(
-                f"已达到全局费用上限（已花费 {spent:.4f} + 本次预估 {estimate_cost:.4f} / 上限 {global_limit}）")
+    global_limit = effective_global_cost_limit(settings)
+    proj_limit = 0.0
     if project_id:
-        proj = await db.col("projects").find_one({"_id": project_id}, {"cost_limit": 1})
-        limit = float((proj or {}).get("cost_limit") or 0)
-        if limit > 0:
-            agg = await db.col("model_usage").aggregate([
-                {"$match": cost_match({"project_id": project_id})},
-                {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
-            spent = agg[0]["cost"] if agg else 0.0
-            if spent + estimate_cost > limit:
+        proj = await db.col("projects").find_one(
+            {"_id": project_id}, {"cost_limit": 1})
+        proj_limit = float((proj or {}).get("cost_limit") or 0)
+    owner = await _budget_mutex(db)
+    try:
+        spent = await _spent(db, {})
+        reserved = await _reserved(db, {})
+        if spent + reserved + estimate_cost > global_limit:
+            raise BudgetExceeded(
+                f"已达到全局费用上限（已花费 {spent:.4f} + 在途预留 "
+                f"{reserved:.4f} + 本次预估 {estimate_cost:.4f} / "
+                f"上限 {global_limit:g} 元；可在系统配置调高全局费用上限）")
+        if project_id and proj_limit > 0:
+            p_spent = await _spent(db, {"project_id": project_id})
+            p_res = await _reserved(db, {"project_id": project_id})
+            if p_spent + p_res + estimate_cost > proj_limit:
                 raise BudgetExceeded(
-                    f"项目已达到费用上限（已花费 {spent:.4f} + 本次预估 {estimate_cost:.4f} / 上限 {limit}）")
+                    f"项目已达到费用上限（已花费 {p_spent:.4f} + 在途预留 "
+                    f"{p_res:.4f} + 本次预估 {estimate_cost:.4f} / "
+                    f"上限 {proj_limit:g} 元）")
+        rid = new_id("budget_")
+        await db.col("budget_reservations").insert_one(
+            {"_id": rid, "project_id": project_id,
+             "amount": float(estimate_cost),
+             "expires_at": now() + _td(seconds=max(60, ttl_seconds)),
+             "created_at": now()})
+        return rid
+    finally:
+        await _release_budget_mutex(db, owner)
 
+
+async def release_budget(db: Database, reservation_id: str | None) -> None:
+    if reservation_id:
+        await db.col("budget_reservations").delete_one(
+            {"_id": reservation_id})
+
+
+async def _check_budget(db: Database, project_id: str | None,
+                        estimate_cost: float = 0.0) -> None:
+    """兼容旧调用（probe等）：走同一预留校验后立即释放。"""
+    rid = await reserve_budget(db, project_id, estimate_cost)
+    await release_budget(db, rid)
 
 MAX_LLM_RESPONSE_BYTES = 16 * 1024 * 1024
 
@@ -358,6 +454,8 @@ async def _log_usage(db: Database, *, call_id: str, project_id: str | None, task
         "total_tokens": prompt_tokens + completion_tokens, "cost": cost, "latency_ms": latency_ms,
         # estimated=true 表示失败调用拿不到真实 usage、token 为估算值（成本页如实标注「估算」）
         "estimated": bool(estimated),
+        # 单价未配：cost=0 不是免费，是成本未知，汇总须明示
+        "cost_unknown": not model_priced(cfg),
         "cancelled": bool(cancelled),
         "thinking_downgraded": bool(thinking_downgraded),
         "error": redact(error or "") or None, "fallback_from": fallback_from,
@@ -496,11 +594,13 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
         model_max = int(cfg.get("max_output_tokens") or 0)
         use_max_tokens = min(int(max_tokens), model_max) if model_max > 0 else int(max_tokens)
         for attempt in range(max_retries + 1):
-            # 预算每 attempt 复查：重试/切备用模型前已花费可能已达上限
-            await _check_budget(
+            # 预算每 attempt 原子预留：并发不超支；落账后释放预留
+            reservation_id = await reserve_budget(
                 db, project_id,
-                estimate_cost=_cost(cfg, prompt_chars, use_max_tokens))
+                _cost(cfg, prompt_chars, use_max_tokens),
+                ttl_seconds=timeout + 120)
             if not await _reserve_call(task_id, call_limit, db):
+                await release_budget(db, reservation_id)
                 raise CallLimitExceeded(
                     f"单任务模型调用已达上限 {call_limit} 次，已保留已生成版本与进度；"
                     "请在系统配置调高「单任务模型调用上限」后重试，"
@@ -586,6 +686,7 @@ async def call_llm(db: Database, *, task_type: str, agent: str, messages: list[d
                     break
             finally:
                 _release_call(task_id)
+                await release_budget(db, reservation_id)
             if attempt < max_retries:
                 m = re.search(r"retry_after=(\d+(?:\.\d+)?)", " ".join(errors[-1:]))
                 delay = min(60.0, float(m.group(1))) if m else min(2.0, 0.3 * (2 ** attempt))

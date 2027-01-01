@@ -672,6 +672,13 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
     warnings.append("活动须在2027-01-31前完成签约（不只是投稿），"
                     "请预留评估约3-5个工作日与签约流程时间")
     quality = story.get("submission_quality") or {}
+    _comp_reasons = [r for r in quality.get("elimination_reasons") or []
+                     if r.get("code") == "compliance_redline"]
+    compliance_blocked = bool(_comp_reasons) or any(
+        "合规未通过" in str(x) for x in story.get("risk_flags") or [])
+    if compliance_blocked:
+        warnings.append("合规未通过（平台红线）：投稿包已阻断，"
+                        "不提供可复制正文；须改稿复审通过后重新生成")
     warnings.append(
         f"短故事投稿线为严格审核总分≥{quality.get('pass_score', SHORT_STORY_PASS_SCORE)}分"
         f"且关键维度不低于{KEY_DIMENSION_FLOOR}分、无critical/连续性major/"
@@ -728,6 +735,10 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
          "passed": story.get("submission_status") in ("submitted", "signed"),
          "detail": "千字万金第五期活动须在截止前完成签约，保底需编辑评估、"
                    "非自动获得，不把最高档当预期收入"},
+        {"key": "compliance", "label": "合规审查通过（平台红线，未过阻断投稿包）",
+         "passed": not compliance_blocked,
+         "detail": "合规未通过，投稿包阻断" if compliance_blocked
+                   else "无合规红线记录"},
         {"key": "quality_score",
          "label": "严格审核总分达到投稿线88分（长篇85分口径不适用）",
          "passed": bool((story.get("submission_quality") or {}).get("passed")),
@@ -791,7 +802,8 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
         "actual_tier_key": wt["tier"], "word_tier": wt,
         "status": story.get("status"),
         "submission_status": story.get("submission_status") or "not_submitted",
-        "copy_text": directory["copy_text"],
+        "compliance_blocked": compliance_blocked,
+        "copy_text": "" if compliance_blocked else directory["copy_text"],
         "checklist": checklist,
         "trial_reading_node": trial_node,
         "review_metrics": review_metrics,
@@ -3080,7 +3092,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 risk_flags.append(
                     f"含 {best['continuity_major_count']} 条连续性 major 自动放行")
             if not best.get("compliance_passed"):
-                risk_flags.append("合规未通过自动放行，存在平台审核风险")
+                risk_flags.append("合规未通过（平台红线）：阻断投稿包，"
+                                  "须改稿复审通过后才能投稿")
             if not best.get("quality_passed"):
                 risk_flags.append(f"质量分 {best.get('total')} 未达标自动放行")
             if not best.get("originality_passed"):

@@ -467,6 +467,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
         "_id": None, "calls": {"$sum": 1}, "success_calls": {"$sum": {"$cond": ["$success", 1, 0]}},
         "failed_calls": {"$sum": {"$cond": ["$success", 0, 1]}},
         "estimated_calls": {"$sum": {"$cond": [{"$eq": ["$estimated", True]}, 1, 0]}},
+        "cost_unknown_calls": {"$sum": {"$cond": [{"$eq": ["$cost_unknown", True]}, 1, 0]}},
         "prompt_tokens": {"$sum": "$prompt_tokens"}, "completion_tokens": {"$sum": "$completion_tokens"},
         "total_tokens": {"$sum": "$total_tokens"}, "cost": {"$sum": "$cost"}, "avg_latency_ms": {"$avg": "$latency_ms"}}}]).to_list(1)
     t = totals[0] if totals else {}
@@ -509,6 +510,7 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
         "range_days": days, "project_id": project_id or None,
         "totals": {"calls": t.get("calls", 0), "success_calls": t.get("success_calls", 0), "failed_calls": t.get("failed_calls", 0),
                    "estimated_calls": t.get("estimated_calls", 0),
+                   "cost_unknown_calls": t.get("cost_unknown_calls", 0),
                    "prompt_tokens": t.get("prompt_tokens", 0), "completion_tokens": t.get("completion_tokens", 0),
                    "total_tokens": t.get("total_tokens", 0), "cost": round(t.get("cost", 0.0), 6),
                    "avg_latency_ms": round(t.get("avg_latency_ms", 0) or 0)},
@@ -526,7 +528,12 @@ async def costs_summary(project_id: str = "", days: int = 30, db: Database = Dep
                         "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_project],
         "by_task_type": [{"task_type": r["_id"], "calls": r["calls"], "total_tokens": r["total_tokens"], "cost": round(r["cost"], 6)} for r in by_task],
         "by_day": by_day,
-        "pricing_note": "费用按模型配置的每千词元单价 × 词元用量计算；失败调用拿不到真实用量时按提示长度估算并标注「估算」，汇总含估算值。",
+        "pricing_note": ("费用按模型配置的每千词元单价 × 词元用量计算；"
+                         + (f"其中 {t.get('cost_unknown_calls', 0)} 次调用模型未配置单价、"
+                            "成本未知（记0不等于免费，金额上限对这部分不生效），"
+                            "请在模型管理补单价；"
+                            if t.get("cost_unknown_calls") else "")
+                         + "失败调用拿不到真实用量时按提示长度估算并标注「估算」，汇总含估算值。"),
     })
 
 

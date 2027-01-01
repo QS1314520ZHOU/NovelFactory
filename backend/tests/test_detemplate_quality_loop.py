@@ -91,7 +91,8 @@ def test_structure_rotation_from_chapter1_adjacent_different():
     names = [structure_rotation(i)["name"] for i in range(1, 17)]
     assert all(a != b for a, b in zip(names, names[1:]))
     assert len(set(names)) >= 6
-    assert "禁止为轮换强行倒叙" in structure_rotation(1)["instruction"]
+    assert "不强制" in structure_rotation(1)["instruction"]
+    assert "可完全不用" in structure_rotation(1)["instruction"]
 
 
 def test_opening_benchmark_with_signed_samples():

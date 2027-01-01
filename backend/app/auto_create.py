@@ -14,14 +14,13 @@ import math
 
 from .agents import adopt_topic
 from .db import Database
+from .llm import effective_global_cost_limit
 from .production import enqueue_task
 from .utils import now
 
 
 async def _budget_exhausted(db: Database, settings: dict) -> bool:
-    limit = float(settings.get("global_cost_limit") or 0)
-    if limit <= 0:
-        return False
+    limit = effective_global_cost_limit(settings)
     agg = await db.col("model_usage").aggregate([
         {"$group": {"_id": None, "cost": {"$sum": "$cost"}}}]).to_list(1)
     spent = float(agg[0]["cost"]) if agg else 0.0

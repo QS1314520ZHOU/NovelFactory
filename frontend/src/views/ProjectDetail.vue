@@ -333,7 +333,7 @@
         <el-form-item label="核心冲突"><el-input v-model="editForm.core_conflict" /></el-form-item>
         <el-form-item label="开篇卖点"><el-input v-model="editForm.opening_hook" /></el-form-item>
         <el-form-item label="目标章数"><el-input-number v-model="editForm.target_chapters" :min="1" /></el-form-item>
-        <el-form-item label="成本上限"><el-input-number v-model="editForm.cost_limit" :min="0" /><span class="text-muted" style="margin-left: 8px">0 不限制</span></el-form-item>
+        <el-form-item label="成本上限"><el-input-number v-model="editForm.cost_limit" :min="0" /><span class="text-muted" style="margin-left: 8px">0 只受全局上限约束</span></el-form-item>
         <el-form-item label="项目状态">
           <el-select v-model="editForm.status" clearable placeholder="选择状态">
             <el-option v-for="s in ['draft', 'planning', 'writing', 'archived', 'published']" :key="s" :label="labelOf(STATUS_LABELS, s)" :value="s" />

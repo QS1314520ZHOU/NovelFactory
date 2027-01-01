@@ -25,13 +25,15 @@ def _chapters(n=3):
              "version_count": 1} for i in range(1, n + 1)]
 
 
-def test_assign_variants_adjacent_different():
+def test_suggest_variants_optional_only_when_diagnosed():
     chapters = _chapters(83)
-    for round_no in (1, 2):
-        assigns = detemplate.assign_variants(chapters, round_no)
-        names = [a["variant"]["name"] for a in assigns]
-        assert all(a != b for a, b in zip(names, names[1:]))
-        assert len(set(names)) >= 6
+    # 无骨架/章首诊断：不分配任何结构（不强制轮换）
+    assert detemplate.suggest_variants(chapters, {}) == {}
+    diag = {"c1": {"categories": [{"category": "结构骨架同构"}]},
+            "c2": {"categories": [{"category": "套话堆叠"}]}}
+    out = detemplate.suggest_variants(chapters, diag)
+    assert set(out) == {"c1"} and out["c1"]["optional"] is True
+    assert len(out["c1"]["variant_suggestions"]) == 3
 
 
 def test_select_scope_default_all_includes_published():

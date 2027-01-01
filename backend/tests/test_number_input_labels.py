@@ -14,12 +14,12 @@ SRC = ROOT / "frontend" / "src"
 
 def test_detemplate_cost_cap_label_and_zero_semantics():
     pub = (SRC / "views/Publishing.vue").read_text(encoding="utf-8")
-    assert "费用上限（元，0=不限）" in pub
-    assert "填 0 表示本次润色不设金额上限" in pub
-    assert "仍受全局/项目费用上限约束" in pub
+    assert "费用上限（元，0=只受全局上限）" in pub
+    assert "费用上限填 0 表示本次不另设上限" in pub
+    assert "仍受全局上限约束，全局默认100元" in pub
     # 后端语义一致：cost_cap 0=不设金额上限，正数达到即停
     router = (ROOT / "backend/app/routers/publishing.py").read_text(encoding="utf-8")
-    assert "0=不设金额上限" in router
+    assert "0=本次不另设上限" in router
     det = (ROOT / "backend/app/detemplate.py").read_text(encoding="utf-8")
     assert "if cost_cap > 0 and" in det
 

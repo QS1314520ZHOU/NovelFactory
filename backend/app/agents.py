@@ -608,10 +608,10 @@ STRUCTURE_ROTATION = [
 
 
 def structure_rotation(chapter_number: int, seed: str = "") -> dict:
-    """生成侧源头防同构：新书第一章起按章号确定性轮换结构。
+    """可选结构建议（不强制轮换）：按章号错开给出一个参考结构。
 
-    相邻章不同构、8章一循环；只是优先参考，与本章计划逻辑冲突时
-    以计划为准，禁止为轮换强行倒叙/误会/注水。
+    可完全不用；与本章计划逻辑冲突时以计划为准，禁止为套结构
+    强行倒叙/误会/注水。
     """
     n = max(1, int(chapter_number or 1))
     # 以项目为种子错开起始结构，避免所有新书前三章同序同构
@@ -622,9 +622,9 @@ def structure_rotation(chapter_number: int, seed: str = "") -> dict:
         if n > 1 else "无"
     return {"chapter_number": n, "name": name, "description": desc,
             "previous_name": prev,
-            "instruction": f"【本章结构轮换（源头防同构）】优先采用「{name}」："
-            f"{desc}；与上一章「{prev}」不同构。与本章计划逻辑冲突时"
-            "以计划为准换相邻结构，禁止为轮换强行倒叙/制造误会/注水。"}
+            "instruction": f"【可选结构建议（不强制）】可参考「{name}」："
+            f"{desc}。可完全不用，以本章计划与事件逻辑为准；"
+            "禁止为套结构强行倒叙/制造误会/注水。"}
 
 
 async def scene_plan_agent(db: Database, ctx: dict, task_id: str | None) -> dict:
@@ -658,9 +658,8 @@ def _writer_rules(word_min: int, word_max: int) -> str:
         "转折词（然而/于是/随后/接着）不要密布，靠事件本身推进；"
         "章首章末不要与上一章同一种句式，结尾留悬念不要总结收尾；"
         "10) 反模板化（预检清单是质量下限不是写作公式，禁止套黄金三章骨架千篇一律）："
-        "开篇切入方式轮换（冲突现场/倒叙钩子/对白开场/结果前置/误会现场/期限倒计时，按本章事件选，"
-        "不与上一章同式）；章结构与爽点类型轮换（查账揭穿/谈判博弈/误会升级/险胜脱困/情感兑现/"
-        "悬念揭露/代价抉择交替，禁止每章同一骨架如查账打脸停款）；"
+        "开篇切入与章结构按本章事件自然选择（冲突现场/对白开场/结果前置等仅为可选参考，"
+        "不强制轮换、不套固定骨架；避免与上一章完全同式即可）；"
         "主要人物各有口头禅与说话习惯，场景给具体生活细节（数字、物件、动作、小习惯），"
         "用作者自己的观察代替通用描写；"
         "分段要求：每段 1-3 句、通常不超过 200 字，"
@@ -904,9 +903,10 @@ async def reviser_agent(db: Database, ctx: dict, draft: str, issues: list[dict],
 
 
 async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
-                           variant: dict, opening_style: str,
-                           forbidden_openings: list[str],
-                           neighbor_variants: list[str], round_no: int,
+                           variant_suggestions: list[dict] | None = None,
+                           opening_suggestions: list[str] | None = None,
+                           forbidden_openings: list[str] | None = None,
+                           round_no: int = 1,
                            task_id: str | None,
                            call_limit_override: int | None = None,
                            model_id: str | None = None,
@@ -934,15 +934,20 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
               "强行换场景/换视角——结构变体只是参考，与本章原有逻辑"
               "不合时一律不用，顺着原有事件逻辑把问题改掉即可。"
               "所有内容必须原创。" + PLAIN_TEXT_RULES + _writer_rules(word_min, word_max))
-    forbidden = "；".join(f"「{o}」" for o in forbidden_openings[:12]) or "无"
+    forbidden = "；".join(f"「{o}」" for o in (forbidden_openings or [])[:12]) or "无"
     user = (
         f"第{chapter.get('chapter_number')}章《{chapter.get('title') or ''}》"
         f"（定向润色第{round_no}轮）\n"
         f"【本章诊断分类（只改这些）】{diag_lines}\n"
-        f"【结构参考（可选，不合逻辑不用）】{variant['name']}：{variant['structure']}；"
-        f"相邻章参考：{'、'.join(neighbor_variants) or '无'}\n"
-        f"【章首】{opening_style}仅作参考；禁止与这些已有章首同句式：{forbidden}\n"
-        "【修改要求】逐项消除诊断问题：套话删改成具体动作/细节；"
+        + (f"【可选结构建议（不强制，可完全不用）】"
+         + "；".join(f"{v['name']}：{v['structure']}"
+                     for v in (variant_suggestions or [])) + "\n"
+         if variant_suggestions else "")
+        + (f"【可选章首建议（不强制）】{'、'.join(opening_suggestions)}\n"
+           if opening_suggestions else "")
+        + (f"【避开同句式参考】已有章首：{forbidden}\n"
+           if forbidden_openings else "")
+        + "【修改要求】逐项消除诊断问题：套话删改成具体动作/细节；"
         "梗概式概括句改成场景展示（对白、动作、可核对数字）；"
         "句长段长拉开差距；对白口语化带人物口头禅；章末不要总结式收尾。"
         "不得注水：字数与原文接近（±25%），不新增无关情节凑字数；"
@@ -969,9 +974,9 @@ async def detemplate_agent(db: Database, *, project_id: str, chapter: dict,
     await log_agent_run(
         db, project_id=project_id, task_id=task_id, agent="writer",
         status="success",
-        input_summary=f"第{chapter.get('chapter_number')}章去模板化润色第{round_no}轮（{variant['name']}）",
+        input_summary=f"第{chapter.get('chapter_number')}章去模板化润色第{round_no}轮",
         output={"title": title, "word_count": count_cjk_words(content),
-                "variant": variant["name"]},
+                "variant_suggestions_optional": bool(variant_suggestions)},
         llm=res, extra={"stage": "detemplate", "round": round_no})
     return {"title": title, "content": content, "llm": res,
             "model_attribution": attribution_from_result(

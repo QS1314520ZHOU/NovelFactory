@@ -26,18 +26,18 @@ async def test_compliance_veto_quarantine(api):
         "summary": "存在高风险违规内容"}]
     await produce_and_wait(api, p["id"], chapter_number=1)
     ch = await chapter_by_number(api, p["id"], 1)
-    # 不隔离不停人工：返工上限耗尽自动选优归档待发布，风险醒目留痕
-    assert ch["status"] == "PUBLISH_PENDING"
-    assert ch["auto_selected"]["reason"] == "返工上限自动选优通过"
-    assert any("合规未通过" in f for f in ch["publish_risk_flags"])
+    # 合规红线：归档保留但阻断发布包，不进待发布、不自动放行
+    assert ch["status"] == "ARCHIVED"
+    assert ch["auto_selected"]["compliance_blocked"] is True
+    assert any("阻断发布包" in f for f in ch["publish_risk_flags"])
     assert len(ch["compliance_checks"]) == 1 and ch["compliance_checks"][0]["passed"] is False
-    assert ch["compliance_checks"][0].get("auto_selected_pass") is True
+    assert not ch["compliance_checks"][0].get("auto_selected_pass")
     comp = ch["compliance_checks"][0]
     assert comp["violations"][0]["severity"] == "critical"
     tasks = data(await client.get(base + "/tasks", params={"project_id": p["id"], "task_type": "write_chapter"}))["items"]
-    assert tasks[0]["status"] == "PUBLISH_PENDING"
+    assert tasks[0]["status"] == "QUARANTINED"
     lst = data(await client.get(base + "/compliance-checks", params={"project_id": p["id"], "passed": "false"}))
-    assert lst["total"] == 1 and lst["items"][0]["chapter_status"] == "PUBLISH_PENDING"
+    assert lst["total"] == 1 and lst["items"][0]["chapter_status"] == "ARCHIVED"
     # 口径变化：合规词表初筛降为 minor 提示，不再单独触发隔离；
     # 合规 Agent 判定通过时放行，但初筛命中必须留痕供人工复核。
     p2 = await planned_project(api, "合规预筛测试")

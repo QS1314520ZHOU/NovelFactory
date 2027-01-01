@@ -161,7 +161,8 @@ def _package_fingerprint(chapters: list[dict], volumes: list[dict] | None = None
 
 async def _compliance_ok(db: Database, chapter: dict, comp: dict | None) -> bool:
     """合规通过判定：版本一致，或当前版本仅经校对修正链从合规版本推进。"""
-    if not comp or not (comp.get("passed") or comp.get("auto_selected_pass")):
+    # 合规是平台红线：auto_selected_pass（存量自动放行标记）不算通过
+    if not comp or not comp.get("passed"):
         return False
     comp_ver = comp.get("version_number")
     cur_ver = chapter.get("version_count")
@@ -283,7 +284,8 @@ async def _recheck_chapter(db: Database, c: dict) -> list[str]:
         comp = await db.col("compliance_checks").find_one(
             {"chapter_id": c["_id"]}, sort=[("created_at", -1)])
     if not await _compliance_ok(db, c, comp):
-        errors.append(f"第{n}章缺少针对当前版本的合规通过记录")
+        errors.append(f"第{n}章合规未通过（平台红线），阻断发布包："
+                      "须改稿并复审通过后才能生成发布包")
     return errors
 
 

@@ -648,12 +648,12 @@ async def test_market_zombie_lock_cleanup(api):
 async def test_budget_checked_every_attempt_and_probe(api, monkeypatch):
     db = api["db"]
     calls = {"n": 0}
-    orig = llm._check_budget
+    orig = llm.reserve_budget
 
-    async def counting(db_, project_id=None, estimate_cost=0.0):
+    async def counting(db_, project_id, estimate_cost, ttl_seconds=900):
         calls["n"] += 1
-        return await orig(db_, project_id, estimate_cost)
-    monkeypatch.setattr(llm, "_check_budget", counting)
+        return await orig(db_, project_id, estimate_cost, ttl_seconds)
+    monkeypatch.setattr(llm, "reserve_budget", counting)
     STATE.fail_models = {"mock-primary": 500}
     res = await llm.call_llm(
         db, task_type="chapter_draft", agent="writer",

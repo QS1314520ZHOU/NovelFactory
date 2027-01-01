@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_new_book_rotation_acceptance_83_chapters():
-    """新书源头防同构验收：83 章轮换相邻不同构、分布均衡。"""
+    """可选结构建议验收：建议错开不雷同，但不强制采用。"""
     rows = [structure_rotation(i) for i in range(1, 84)]
     names = [r["name"] for r in rows]
     assert all(a != b for a, b in zip(names, names[1:]))

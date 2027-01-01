@@ -118,9 +118,9 @@
                 </el-select>
               </label>
               <label class="field">
-                <span>费用上限（元，0=不限）</span>
+                <span>费用上限（元，0=只受全局上限）</span>
                 <el-input-number v-model="detemplateCostCap" :min="0" :step="10"
-                  aria-label="费用上限（元，0表示不限）" />
+                  aria-label="费用上限（元，0表示只受全局上限）" />
               </label>
               <div class="detemplate-actions">
                 <el-button :loading="detemplateEstimating" @click="estimateDetemplate">费用预估</el-button>
@@ -133,7 +133,7 @@
                   @click="resumeDetemplate">续跑</el-button>
               </div>
             </div>
-            <p class="field-note">费用上限填 0 表示本次润色不设金额上限（仍受全局/项目费用上限约束）；填正数则花费达到该金额后停止。</p>
+            <p class="field-note">费用上限填 0 表示本次不另设上限（仍受全局上限约束，全局默认100元）；填正数则花费达到该金额后停止。</p>
             <div v-if="detemplateEstimate" class="estimate-strip">
               <span><b>{{ detemplateEstimate.chapter_count }}</b> 章</span>
               <span>已发布 <b>{{ detemplateEstimate.published_count }}</b> 章需后台替换</span>

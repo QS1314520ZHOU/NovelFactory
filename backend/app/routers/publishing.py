@@ -54,7 +54,7 @@ class RenameTitleIn(BaseModel):
 class DetemplateIn(BaseModel):
     scope: str = "all"          # all=全书全改（含已发布）/first3/opening3/first10/unpublished
     max_rounds: int = 2
-    cost_cap: float = 0         # 0=不设金额上限（仍受全局/项目上限）
+    cost_cap: float = 0         # 0=本次不另设上限（仍受全局上限，默认100元）
     model_id: str | None = None  # 空=自动优先快模型（Flash类）
     chapter_ids: list[str] | None = None  # 指定章名单，只改名单内不合格章
     signing_mode: str = "semi_serial"  # 润色内部预检与界面签约模式一致

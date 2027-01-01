@@ -83,7 +83,7 @@ DEFAULT_SETTINGS: dict = {
     "rework_word_count_min": 1200,
     "originality_internal_threshold": 0.55,
     "originality_cross_threshold": 0.55,
-    "global_cost_limit": 0.0,          # 0 表示不限制
+    "global_cost_limit": 100.0,        # 默认上限100元；存量0按默认100生效（不再不限）
     "max_llm_calls_per_task": 60,
     "auto_publish_enabled": False,     # 没有平台正式授权时强制为 False
     "publish_mode": "manual_export",

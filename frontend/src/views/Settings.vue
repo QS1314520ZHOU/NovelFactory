@@ -128,7 +128,7 @@
             <el-form-item label="跨项目相似度阈值">
               <el-input-number v-model="values.originality_cross_threshold" :min="0" :max="1" :step="0.05" />
             </el-form-item>
-            <el-form-item label="全局费用上限（0=不限）">
+            <el-form-item label="全局费用上限（元，0=默认100）">
               <el-input-number v-model="values.global_cost_limit" :min="0" :step="1" />
             </el-form-item>
             <el-form-item label="初始策划章节数">
@@ -306,7 +306,7 @@ const values = reactive<Record<string, any>>({
   rework_word_count_min: 1200,
   originality_internal_threshold: 0.55,
   originality_cross_threshold: 0.55,
-  global_cost_limit: 0,
+  global_cost_limit: 100,
   max_llm_calls_per_task: 60,
   worker_enabled: true,
   default_max_tokens: 4096,

@@ -1,8 +1,7 @@
 """存量去模板化批量润色。
 
-Qin 2026-12-31 定版：所有有问题的章节都改、追求完美——默认全书全改
-（含已发布章：系统内落新版本，标记待去平台后台替换），逐章结构变体
-轮换确保相邻章不同构、章首句式全书不雷同；润后重跑预检，目标就绪度
+只针对诊断问题定向修改；结构/章首仅作可选建议（不强制轮换、
+不逐章分配），与本章逻辑不合一律不用。润后重跑预检，目标就绪度
 绿灯，未达标自动第二轮针对性润色（有界轮次 + 费用上限）。进度落
 任务 checkpoint，可暂停/续跑，单章失败跳过不停批。
 """
@@ -31,7 +30,7 @@ from .utils import count_cjk_words, format_publish_text, now
 
 logger = logging.getLogger("novelfactory.detemplate")
 
-VARIANTS = [
+SUGGESTED_VARIANTS = [
     {"name": "冲突现场切入", "structure": "开场即冲突现场，中段对手反扑，结尾代价落地",
      "payoff": "当场揭穿打脸"},
     {"name": "倒叙钩子", "structure": "先给结果一角，再倒回起因，结尾回到结果并推进一格",
@@ -49,7 +48,7 @@ VARIANTS = [
     {"name": "证据链推进", "structure": "逐个证据出现、逐个被质疑，最后证据闭环",
      "payoff": "证据闭环定局"},
 ]
-OPENING_STYLES = [
+SUGGESTED_OPENINGS = [
     "冲突现场第一句出事", "一句对白开场", "具体数字/账目开场",
     "结果前置再倒叙", "人物小动作特写开场", "反常细节开场",
     "期限倒计时开场", "旁人议论切入",
@@ -769,20 +768,28 @@ async def _independent_review(db: Database, *, project_id: str,
     return summary
 
 
-def assign_variants(chapters: list[dict], round_no: int = 1) -> list[dict]:
-    """逐章分配结构变体：相邻章不同构，轮次间错位避免第二轮同骨架。"""
-    out = []
-    prev = -1
-    for i, c in enumerate(chapters):
-        idx = (i * 3 + (round_no - 1) * 5) % len(VARIANTS)  # 步长3与8互质，全变体轮换
-        if idx == prev:
-            idx = (idx + 1) % len(VARIANTS)
-        prev = idx
-        out.append({"chapter_id": c["_id"],
-                    "chapter_number": c.get("chapter_number"),
-                    "variant": VARIANTS[idx],
-                    "opening_style": OPENING_STYLES[
-                        (i + (round_no - 1) * 3) % len(OPENING_STYLES)]})
+def suggest_variants(chapters: list[dict],
+                       diagnosis: dict | None = None) -> dict:
+    """可选结构建议：仅诊断出骨架同构/章首雷同的章才给建议池，
+    且只是建议不强制采用；无相关诊断的章不分配任何结构/章首。
+    建议按章号错开仅为避免建议本身雷同，模型可完全不用。"""
+    out = {}
+    for c in chapters:
+        cats = {str(d.get("category") or "").split("·")[0]
+                for d in ((diagnosis or {}).get(c["_id"]) or {})
+                .get("categories") or []}
+        if not cats & {"结构骨架同构", "章首句式雷同"}:
+            continue
+        n = int(c.get("chapter_number") or 1)
+        out[c["_id"]] = {
+            "chapter_id": c["_id"], "chapter_number": c.get("chapter_number"),
+            "optional": True,
+            "variant_suggestions": [
+                SUGGESTED_VARIANTS[(n + k) % len(SUGGESTED_VARIANTS)]
+                for k in range(3)],
+            "opening_suggestions": [
+                SUGGESTED_OPENINGS[(n + k) % len(SUGGESTED_OPENINGS)]
+                for k in range(3)]}
     return out
 
 
@@ -1197,22 +1204,19 @@ async def run_detemplate(db: Database, task: dict, *,
                 break
             chapters = [c for c in chapters
                         if c["_id"] in unqualified_ids]
-        assignments = {a["chapter_id"]: a
-                       for a in assign_variants(chapters, round_no)}
+        suggestions = suggest_variants(chapters, diagnosis)
         done_ids = set(cp["done"].get(str(round_no)) or [])
         total = len(chapters)
-        # 章首禁用句式预分配：并发下不靠完成顺序，每章预先拿到同开场
-        # 风格组内其他章的原章首 + 已完成章章首，保证不雷同。
-        done_openings = [_opening_sample(c.get("content") or "")
-                         for c in chapters if c["_id"] in done_ids]
+        # 仅章首雷同诊断章：给出其他章章首样本供避开同句式（参考非强制）
         forbidden_by_id: dict[str, list[str]] = {}
         for c in chapters:
-            style = assignments[c["_id"]]["opening_style"]
-            same_style = [_opening_sample(o.get("content") or "")
-                          for o in chapters
-                          if o["_id"] != c["_id"]
-                          and assignments[o["_id"]]["opening_style"] == style]
-            forbidden_by_id[c["_id"]] = (done_openings + same_style)[:12]
+            cats = {str(d.get("category") or "").split("·")[0]
+                    for d in (diagnosis.get(c["_id"]) or {})
+                    .get("categories") or []}
+            forbidden_by_id[c["_id"]] = (
+                [_opening_sample(o.get("content") or "")
+                 for o in chapters if o["_id"] != c["_id"]][:12]
+                if "章首句式雷同" in cats else [])
         # 并发受全局 worker_concurrency 约束，并封顶防模型限流
         settings = await db.get_settings()
         concurrency = max(1, min(6, int(
@@ -1299,14 +1303,11 @@ async def run_detemplate(db: Database, task: dict, *,
                     stop_new["cost"] = True
                     cost_capped = True
                     return
-                assign = assignments[chapter["_id"]]
-                neighbors = [assignments[c["_id"]]["variant"]["name"]
-                             for c in chapters[max(0, idx - 1):idx + 2]
-                             if c["_id"] != chapter["_id"]]
+                assign = suggestions.get(chapter["_id"]) or {}
                 result_row = {
                     "chapter_id": chapter["_id"],
                     "chapter_number": chapter.get("chapter_number"),
-                    "round": round_no, "variant": assign["variant"]["name"],
+                    "round": round_no, "variant_suggestion_optional": bool(assign),
                     "diagnosis": (diagnosis.get(chapter["_id"]) or {})
                     .get("categories") or [],
                     "published": chapter.get("status") == "PUBLISHED"}
@@ -1344,10 +1345,12 @@ async def run_detemplate(db: Database, task: dict, *,
                         out = await asyncio.wait_for(
                             detemplate_agent(
                                 db, project_id=project_id, chapter=fresh,
-                                variant=assign["variant"],
-                                opening_style=assign["opening_style"],
+                                variant_suggestions=assign.get(
+                                    "variant_suggestions") or [],
+                                opening_suggestions=assign.get(
+                                    "opening_suggestions") or [],
                                 forbidden_openings=forbidden_by_id[chapter["_id"]],
-                                neighbor_variants=neighbors, round_no=round_no,
+                                round_no=round_no,
                                 task_id=task_id,
                                 call_limit_override=call_budget,
                                 model_id=live_model_id,
@@ -1487,8 +1490,7 @@ async def run_detemplate(db: Database, task: dict, *,
                         fresh.get("title") or out.get("title") or "", new_text,
                         "detemplate_polish", task_id,
                         extra={"detemplate_round": round_no,
-                               "variant": assign["variant"]["name"],
-                               "opening_style": assign["opening_style"],
+                               "variant_suggestion_optional": bool(assign),
                                "ai_risk_before": before_risk,
                                "ai_risk_after": after_risk,
                                "diagnosis": result_row["diagnosis"],
@@ -1941,6 +1943,14 @@ async def chapter_polish_publish_text(db: Database,
         sort=[("version_number", -1)])
     if not latest:
         raise ValueError("该章没有润色版本")
+    # 合规红线：合规未通过章不给可粘贴发布文本（与质量分开）
+    comp = await db.col("compliance_checks").find_one(
+        {"chapter_id": chapter_id}, sort=[("created_at", -1)])
+    if chapter.get("compliance_blocked") or (
+            comp is not None and not comp.get("passed")):
+        raise ValueError(
+            f"第{chapter.get('chapter_number')}章合规未通过（平台红线），"
+            "阻断导出/复制发布文本；须改稿复审通过后才能替换发布")
     # 当前正文若已是润色版或更新版本，以当前正文为准；否则用润色版
     if int(chapter.get("version_count") or 0) >= int(
             latest.get("version_number") or 0):

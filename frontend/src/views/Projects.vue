@@ -84,7 +84,7 @@
         </el-form-item>
         <el-form-item label="成本上限">
           <el-input-number v-model="form.cost_limit" :min="0" :step="1" />
-          <span class="text-muted" style="margin-left: 8px">0 表示不限制</span>
+          <span class="text-muted" style="margin-left: 8px">0 表示只受全局上限约束</span>
         </el-form-item>
       </el-form>
       <template #footer>

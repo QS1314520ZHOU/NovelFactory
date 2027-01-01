@@ -710,6 +710,8 @@ def select_best_candidate(candidates: list[dict],
         return total
 
     return sorted(candidates, key=lambda c: (
+        # 合规是平台红线：合规通过稿永远优先于未通过稿（与质量分分开）
+        0 if c.get("compliance_passed", True) else 1,
         int(_num(c.get("critical_count"), 999)),
         int(_num(c.get("continuity_major_count"), 999)),
         -_sel(c),
@@ -2093,8 +2095,10 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                     if best.get("continuity_major_count"):
                         _risk.append(
                             f"含 {best['continuity_major_count']} 条连续性 major 自动放行")
-                    if not best.get("compliance_passed"):
-                        _risk.append("合规未通过自动放行，存在平台审核风险")
+                    compliance_blocked = not best.get("compliance_passed")
+                    if compliance_blocked:
+                        _risk.append("合规未通过（平台红线）：阻断发布包，"
+                                     "须改稿复审通过后才能发布")
                     if not best.get("quality_passed"):
                         _risk.append(f"质量分 {best.get('total')} 未达标自动放行")
                     if not best.get("originality_passed"):
@@ -2103,14 +2107,20 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         "version_number": ver_no, "total": best.get("total"),
                         "critical_count": best.get("critical_count"),
                         "rework_rounds": rework_done, "risk_flags": _risk,
-                        "reason": "返工上限自动选优通过", "at": now()}
+                        "compliance_blocked": compliance_blocked,
+                        "reason": ("返工上限自动选优归档（合规阻断发布）"
+                                   if compliance_blocked
+                                   else "返工上限自动选优通过"),
+                        "at": now()}
                     checkpoint["auto_selected"] = auto_selected
+                    checkpoint["compliance_blocked"] = compliance_blocked
                     checkpoint["current_content"] = text
                     checkpoint["current_title"] = title
                     checkpoint["current_version_number"] = ver_no
+                    # 合规永不自动放行：只给质量/原创记选优通过，
+                    # 合规记录保持未通过，发布包复检据此硬阻断
                     for _col, _id in (("reviews", best["review_id"]),
-                                      ("originality_checks", best["originality_id"]),
-                                      ("compliance_checks", best["compliance_id"])):
+                                      ("originality_checks", best["originality_id"])):
                         await db.col(_col).update_one(
                             {"_id": _id},
                             {"$set": {"auto_selected_pass": True,
@@ -2120,6 +2130,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         {"_id": chapter_id,
                          "status": {"$nin": ARCHIVED_STATUSES}},
                         {"$set": {"auto_selected": auto_selected,
+                                  "compliance_blocked": compliance_blocked,
                                   "publish_risk_flags": _risk,
                                   "title": title, "content": text,
                                   "current_version_id": checkpoint.get("current_version_id"),
@@ -2559,6 +2570,31 @@ async def produce_chapter(db: Database, task: dict) -> dict:
             # ---------- 7. 发布准备队列 ----------
             if checkpoint.get("stage") == "publish_prep":
                 await check_point()
+                if checkpoint.get("compliance_blocked"):
+                    # 合规红线：归档保留但不进发布队列、不生成发布包；
+                    # 续写链不断（下一章照常生产），本章改稿复审后解除
+                    await db.col("chapters").update_one(
+                        {"_id": chapter_id},
+                        {"$set": {"status": "ARCHIVED",
+                                  "publish_status": "blocked_compliance",
+                                  "compliance_blocked": True,
+                                  "updated_at": now()}})
+                    checkpoint["stage"] = "done"
+                    result = {"chapter_id": chapter_id,
+                              "chapter_number": chapter_number,
+                              "compliance_blocked": True,
+                              "versions": checkpoint.get(
+                                  "current_version_number"),
+                              "rework_count": checkpoint.get(
+                                  "rework_count", 0),
+                              "total_score": checkpoint.get("last_total")}
+                    await save(result=result)
+                    await transition(
+                        "QUARANTINED",
+                        "合规未通过（平台红线）：已归档但阻断发布包，"
+                        "须改稿复审通过后才能发布")
+                    await finish_auto_continue()
+                    return result
                 from .publishing import add_chapter_to_publish_queue
                 await add_chapter_to_publish_queue(db, project, chapter_id, task_id=task_id)
                 await db.col("chapters").update_one(

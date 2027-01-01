@@ -684,7 +684,7 @@ def book_quality_diagnosis(chapters: list[dict], *,
         "卖点不清时编辑与读者第一眼抓不住这本书与同类书的区别",
         "用一句话说清独特设定/人物处境/爽点机制并在开篇与简介兑现；"
         "内部多样性低先换冲突与解决方式组合",
-        "冲突/解决方式轮换可自动建议", "卖点定位与题材切入须人工定版",
+        "冲突/解决方式可选建议可自动给出", "卖点定位与题材切入须人工定版",
         sufficient=len(per) >= 3)
     # B 人物：对话占比 + 人物出场分布
     names = [n for n in (characters or []) if n]
@@ -734,7 +734,7 @@ def book_quality_diagnosis(chapters: list[dict], *,
         + "；此为内部重复，不等于与外部作品雷同",
         "事件换皮重演是结构失常/注水的直接信号",
         "重复组内换冲突推进与解决方式，或合并删减无独立价值的章",
-        "骨架轮换与定向重写可自动", "删章/并章须人工拍板")
+        "骨架可选建议与定向重写可自动", "删章/并章须人工拍板")
     # E 梗概式
     syn = synopsis_style_ratio(full)
     worst_syn = sorted(per, key=lambda p: -p["synopsis"])[:5]
@@ -986,7 +986,7 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
     if fingerprint["evidence"]:
         fixes.append({"priority": 2, "kind": "same_structure",
                       "detail": fingerprint["evidence"][0],
-                      "action": "爽点与章结构轮换：谈判/误会/险胜/情感/悬念"
+                      "action": "按事件自然变化推进方式（谈判/误会/险胜/情感/悬念仅为可选参考，不强制轮换）"
                                 "交替，不要每章同一骨架；预检是下限不是公式"})
     if check_water and water["risk_score"] >= 40:
         fixes.append({"priority": 2, "kind": "water",
