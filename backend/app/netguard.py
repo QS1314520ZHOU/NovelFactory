@@ -70,12 +70,13 @@ def validate_http_url(url: str, *, allow_empty: bool = True) -> str:
     if not text:
         if allow_empty:
             return ""
-        raise ValueError("URL 不能为空")
-    if len(text) > 2000:
-        raise ValueError("URL 过长")
+        raise ValueError("链接不能为空")
+    text = text.split("#", 1)[0]  # 分享链接常带片段，去掉即可不拒绝
+    if len(text) > 4096:
+        raise ValueError("链接过长")
     parsed = urlparse(text)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError("URL 必须以 http:// 或 https:// 开头")
+        raise ValueError("链接必须以 http:// 或 https:// 开头")
     _check_url_shape(parsed, text)
     if not parsed.hostname:
         raise ValueError("URL 缺少主机名")

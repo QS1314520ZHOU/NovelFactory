@@ -143,18 +143,42 @@ _VALIDATION_CN = {
     "finite_number": "必须是有限数字",
 }
 
+# 校验错误字段名中文化：用户只看人话，未登记字段统一「填写内容」，不直出英文名
+_FIELD_CN = {
+    "title": "标题", "subtitle": "副标题", "name": "名称", "source_url": "来源链接",
+    "url": "链接", "base_url": "接口地址", "event_title": "事件标题",
+    "domain": "领域", "domains": "关注领域", "work_type": "作品类型",
+    "synopsis": "简介", "premise": "故事梗概", "premise_cn": "中文梗概",
+    "genre": "题材", "genres": "题材", "note": "备注", "notes": "备注",
+    "text": "文本", "csv_text": "导入内容", "rows": "数据行", "summary": "摘要",
+    "description": "描述", "model_name": "模型名称", "api_key": "密钥",
+    "top_n": "生成数量", "count": "数量", "limit": "数量上限",
+    "target_words": "目标字数", "target_chapters": "目标章数",
+    "chapter_words": "每章字数", "chapter_number": "章节号",
+    "chapter_ids": "所选章节", "story_ids": "所选短故事",
+    "cost_cap": "费用上限", "cost_limit": "费用上限", "date": "日期",
+    "platform": "平台", "source": "来源", "source_name": "来源名称",
+    "tags": "标签", "value": "取值", "values": "取值", "updates": "更新内容",
+    "reads": "阅读量", "earnings": "收益", "revenue": "收益",
+    "completion_rate": "完读率", "follow_rate": "追读率",
+    "review_score": "审查分数", "credibility": "可信度",
+    "published_url": "发布链接", "external_url": "外部链接",
+    "filename": "文件名", "query": "查询内容", "q": "查询内容",
+}
 
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):
     """422 中文化且不回显 input（防密钥/正文经校验错误原样返回）。"""
     parts = []
     for err in exc.errors()[:10]:
-        loc = ".".join(str(x) for x in (err.get("loc") or [])
-                       if x not in ("body", "query", "path"))
+        fields = [str(x) for x in (err.get("loc") or [])
+                  if x not in ("body", "query", "path")
+                  and not str(x).isdigit()]
+        label = _FIELD_CN.get(fields[-1], "填写内容") if fields else ""
         msg = _VALIDATION_CN.get(str(err.get("type") or ""), "取值不合法")
-        parts.append(f"{loc}：{msg}" if loc else msg)
+        parts.append(f"{label}：{msg}" if label else msg)
     return JSONResponse(status_code=422, content={
-        "detail": "参数校验失败：" + "；".join(parts or ["取值不合法"])})
+        "detail": "填写有误：" + "；".join(parts or ["取值不合法"])})
 
 
 app.add_middleware(

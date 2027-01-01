@@ -70,8 +70,10 @@ def test_csv_formula_leading_space_bom_and_row_cap():
 def test_validate_http_url():
     assert validate_http_url(" https://example.com/x ") == \
         "https://example.com/x"
+    # 带 #片段的分享链接去掉片段放行，不拒绝（Qin 头条来源链接实证）
+    assert validate_http_url("https://e.com/#frag") == "https://e.com/"
     for bad in ("javascript:alert(1)", "ftp://x.com", "https://",
-                "https://user:pass@example.com/", "https://e.com/#frag"):
+                "https://user:pass@example.com/"):
         with pytest.raises(ValueError):
             validate_http_url(bad)
 
@@ -120,7 +122,8 @@ async def test_validation_422_chinese_no_input_echo(api):
                           json={"title": 123, "domain": secret})
     assert r.status_code == 422
     assert secret not in r.text
-    assert "参数校验失败" in r.json()["detail"]
+    assert "填写有误" in r.json()["detail"]
+    assert "title" not in r.json()["detail"]  # 不直出英文字段名
     assert r.headers.get("x-content-type-options") == "nosniff"
     assert r.headers.get("x-frame-options") == "DENY"
 

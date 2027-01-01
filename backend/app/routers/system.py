@@ -212,7 +212,7 @@ async def list_agent_runs(page: int = 1, page_size: int = 15, project_id: str = 
 class ModelIn(BaseModel):
     name: str = Field(min_length=1, max_length=40)
     provider_type: Literal["openai_compatible", "anthropic"] = "openai_compatible"
-    base_url: str = Field(min_length=1, max_length=500)
+    base_url: str = Field(min_length=1, max_length=4096)
     model_name: str = Field(min_length=1, max_length=200)
     api_key: str = ""
     context_length: int = Field(default=32768, ge=1024, le=2000000)
@@ -235,7 +235,7 @@ class ModelIn(BaseModel):
 class ModelUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=40)
     provider_type: Literal["openai_compatible", "anthropic"] | None = None
-    base_url: str | None = Field(default=None, min_length=1, max_length=500)
+    base_url: str | None = Field(default=None, min_length=1, max_length=4096)
     model_name: str | None = Field(default=None, min_length=1, max_length=200)
     api_key: str | None = None
     clear_api_key: bool = False

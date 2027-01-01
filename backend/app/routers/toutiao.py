@@ -16,7 +16,7 @@ router = APIRouter(prefix="/toutiao", tags=["toutiao"])
 class SourceUpdate(BaseModel):
     enabled: bool | None = None
     name: str | None = Field(default=None, max_length=60)
-    url: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=4096)
     domain: str | None = Field(default=None, max_length=20)
 
 
@@ -29,11 +29,11 @@ class TopicsIn(BaseModel):
 
 
 class WorkIn(BaseModel):
-    title: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=200)
     domain: str = "综合"
     work_type: str = "article"
-    event_title: str = Field(default="", max_length=200)
-    source_url: str = Field(default="", max_length=500)
+    event_title: str = Field(default="", max_length=500)
+    source_url: str = Field(default="", max_length=4096)
 
 
 @router.get("/overview")
@@ -60,7 +60,7 @@ async def update_source(source_id: str, payload: SourceUpdate,
                                                allow_empty=False)
         except ValueError as e:
             raise HTTPException(status_code=400,
-                                detail=f"来源 URL 不合法：{e}")
+                                detail=f"来源链接不合法：{e}")
     if "domain" in updates and updates["domain"] not in tt.DOMAINS:
         raise HTTPException(status_code=400, detail="领域不合法")
     updates["updated_at"] = now()

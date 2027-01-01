@@ -16,7 +16,7 @@ router = APIRouter(prefix="/overseas", tags=["overseas"])
 class SourceUpdate(BaseModel):
     enabled: bool | None = None
     name: str | None = Field(default=None, max_length=60)
-    url: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=4096)
 
 
 class WorkIn(BaseModel):
@@ -65,7 +65,7 @@ async def update_source(source_id: str, payload: SourceUpdate,
                                                allow_empty=False)
         except ValueError as e:
             raise HTTPException(status_code=400,
-                                detail=f"来源 URL 不合法：{e}")
+                                detail=f"来源链接不合法：{e}")
     updates["updated_at"] = now()
     res = await db.col("overseas_sources").update_one(
         {"_id": source_id}, {"$set": updates})

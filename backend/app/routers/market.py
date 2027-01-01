@@ -75,7 +75,7 @@ async def create_source(payload: SourceIn, db: Database = Depends(get_db)):
     try:
         payload.url = validate_http_url(payload.url)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"来源 URL 不合法：{e}")
+        raise HTTPException(status_code=400, detail=f"来源链接不合法：{e}")
     await ensure_preset_sources(db)
     if await db.col("market_sources").find_one({"name": payload.name}):
         raise HTTPException(status_code=409, detail="来源名称已存在")
@@ -99,7 +99,7 @@ async def update_source(source_id: str, payload: SourceIn, db: Database = Depend
             values["url"] = validate_http_url(values["url"] or "")
         except ValueError as e:
             raise HTTPException(status_code=400,
-                                detail=f"来源 URL 不合法：{e}")
+                                detail=f"来源链接不合法：{e}")
     res = await db.col("market_sources").update_one(
         {"_id": source_id}, {"$set": {**values, "updated_at": now()}})
     if res.matched_count == 0:
@@ -203,7 +203,7 @@ async def import_entries(payload: ImportIn, db: Database = Depends(get_db)):
             row_source_url = validate_http_url(
                 (r.get("source_url") or "").strip())
         except ValueError:
-            errors.append(f"第{i}行 source_url 不合法（须 http/https）")
+            errors.append(f"第{i}行来源链接不合法（须 http/https 开头）")
             continue
         source_row = (r.get("source") or "").strip() or source_name
         dedupe = hashlib.sha1("|".join([source_row, title, genre, collected.strftime("%Y-%m-%d"), str(rank or "")]).encode()).hexdigest()

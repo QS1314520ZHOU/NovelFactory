@@ -116,8 +116,8 @@
 
     <el-dialog v-model="workVisible" title="新建头条发布包" width="min(560px, 94vw)">
       <el-form label-width="90px">
-        <el-form-item label="标题" required><el-input v-model="workForm.title" maxlength="80" placeholder="必填，最多 80 字" /></el-form-item>
-        <el-form-item label="热点事件"><el-input v-model="workForm.event_title" maxlength="200" /></el-form-item>
+        <el-form-item label="标题" required><el-input v-model="workForm.title" maxlength="200" placeholder="必填，最多 200 字" /></el-form-item>
+        <el-form-item label="热点事件"><el-input v-model="workForm.event_title" maxlength="500" /></el-form-item>
         <el-form-item label="领域">
           <el-select v-model="workForm.domain">
             <el-option v-for="d in data?.all_domains || []" :key="d" :label="d" :value="d" />
