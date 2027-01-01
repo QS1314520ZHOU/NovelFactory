@@ -209,9 +209,11 @@
                 <p v-for="e in (detemplateTask.result.per_chapter_effect || [])" :key="`${e.chapter_number}-${e.round}`">
                   第{{ e.chapter_number }}章：{{ e.ok ? '已接受新稿' : e.kept_original ? '保留原稿' : '失败跳过' }}
                   <template v-if="e.effect">· 诊断{{ (e.effect.diagnosed_categories || []).join('、') || '无' }}，
-                  已解决{{ (e.effect.resolved_categories || []).join('、') || '无' }}，
+                  语义已解决{{ (e.effect.resolved_categories || []).join('、') || '无' }}，
+                  信号已消失未语义验证{{ (e.effect.signal_removed_categories || []).join('、') || '无' }}，
                   未解决{{ (e.effect.unresolved_categories || []).join('、') || '无' }}，
-                  综合分{{ e.effect.before_composite }}→{{ e.effect.after_composite }}</template>
+                  无法验证{{ (e.effect.unverifiable_categories || []).join('、') || '无' }}，
+                  综合分{{ e.effect.before_composite }}→{{ e.effect.after_composite }}（仅护栏）</template>
                   <template v-if="e.error">· {{ e.error }}</template>
                 </p>
               </details>
@@ -428,14 +430,15 @@
               <div class="fix-grid">
                 <article v-for="d in readiness.book_diagnosis.items" :key="d.key" class="fix-card">
                   <div class="fix-head">
-                    <el-tag size="small" :type="d.grade === '较好' ? 'success' : d.grade === '中等' ? 'warning' : 'danger'">{{ d.grade }}</el-tag>
+                    <el-tag size="small" :type="d.grade === '较好' ? 'success' : d.grade === '中等' ? 'warning' : d.grade === '无法充分判断' ? 'info' : 'danger'">{{ d.grade }}</el-tag>
                     <h4>{{ d.label }}</h4>
                   </div>
                   <p class="fix-action">{{ d.suggestion }}</p>
                   <p v-if="(d.chapters || []).length">涉及章节：{{ d.chapters.join('、') }}</p>
                   <details class="evidence-fold">
-                    <summary>证据与影响</summary>
+                    <summary>证据、来源与局限</summary>
                     <p>{{ d.evidence }}</p>
+                    <p>数据来源：{{ d.data_source }}；方法：{{ d.method }}；局限：{{ d.limitations }}；判断充分性：{{ d.sufficiency }}；需模型复审：{{ d.needs_model ? '是' : '否' }}；需人工：{{ d.needs_human ? '是' : '否' }}</p>
                     <p>{{ d.impact }}；自动可改：{{ d.auto_fixable }}；须人工：{{ d.manual_needed }}</p>
                   </details>
                 </article>

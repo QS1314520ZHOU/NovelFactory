@@ -38,10 +38,12 @@ STATUSES = ("draft", "queued", "generating", "reviewing", "revising",
 ACTIVE_STATUSES = ("queued", "generating", "reviewing", "revising")
 SUBMISSION_STATUSES = ("not_submitted", "submitted", "signed", "rejected")
 TARGET_TIERS = ("ultra_short", "mid_short")
-TIER_RANGES = {"ultra_short": (8000, 24900), "mid_short": (25000, 80000)}
+# 档位只读短故事独立规则配置（活动口径，待官方确认），不套长篇门槛。
+_SHORT_RULE = platform_precheck.SIGNING_RULES["short_story"]
+TIER_RANGES = {k: tuple(v) for k, v in _SHORT_RULE["tier_ranges"].items()}
 TIER_LABELS = {"ultra_short": "超短", "mid_short": "中短"}
 DEFAULT_TARGET_WORDS = {"ultra_short": 12000, "mid_short": 40000}
-SIGNING_MIN_WORDS = 6000
+SIGNING_MIN_WORDS = _SHORT_RULE["word_threshold"]
 SUGGESTED_GENRES = ["女性成长", "年代言情", "脑洞", "玄幻仙侠", "宫斗宅斗",
                     "都市言情", "悬疑推理", "家庭伦理", "职场逆袭", "甜宠",
                     "虐恋", "重生复仇", "系统", "民俗怪谈", "其他"]
@@ -96,24 +98,26 @@ def word_tier(actual_words: int, target_tier: str | None = None,
     """
     actual = max(0, int(actual_words or 0))
     warnings: list[str] = []
+    ultra_lo, ultra_hi = TIER_RANGES["ultra_short"]
+    mid_lo, mid_hi = TIER_RANGES["mid_short"]
     if actual < SIGNING_MIN_WORDS:
         tier, label, incentive, rng = "below_signing", "未达签约门槛", None, None
         warnings.append(f"实际 {actual} 字，未达一般签约申请约6000字完本条件，不可标可投稿；6000字只是一般签约申请条件（发布审核通过后开放签约机会，不保证签约）")
-    elif actual < 8000:
+    elif actual < ultra_lo:
         tier, label, incentive, rng = ("signable_below_incentive",
                                        "达签约申请条件未达活动超短下限", None,
-                                       (6000, 7999))
+                                       (SIGNING_MIN_WORDS, ultra_lo - 1))
         warnings.append("已达一般签约申请约6000字条件（发布审核通过后开放签约机会，"
                         "不保证签约），但未达千字万金第五期超短活动档位下限8000字，"
                         "投稿前确认是否扩写到8000字以上")
-    elif actual <= 24900:
-        tier, label, incentive, rng = "ultra_short", "超短", "ultra_short", (8000, 24900)
-    elif actual < 25000:
-        tier, label, incentive, rng = "between_tiers", "超短与中短之间", None, (24901, 24999)
+    elif actual <= ultra_hi:
+        tier, label, incentive, rng = "ultra_short", "超短", "ultra_short", TIER_RANGES["ultra_short"]
+    elif actual < mid_lo:
+        tier, label, incentive, rng = "between_tiers", "超短与中短之间", None, (ultra_hi + 1, mid_lo - 1)
         warnings.append("实际字数在超短上限24900与中短下限25000之间，"
                         "投稿前请删减到24900以内或扩写到25000以上")
-    elif actual <= 80000:
-        tier, label, incentive, rng = "mid_short", "中短", "mid_short", (25000, 80000)
+    elif actual <= mid_hi:
+        tier, label, incentive, rng = "mid_short", "中短", "mid_short", TIER_RANGES["mid_short"]
     else:
         tier, label, incentive, rng = "over_limit", "超过中短上限", None, None
         warnings.append("实际字数超过中短上限80000字，投稿前请压缩或改走长篇")
@@ -733,9 +737,11 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
                    if story.get("submission_quality")
                    else "尚未生成审查，暂无投稿质量分"},
     ]
-    # 平台预检（与长篇同款）：AI味/开篇钩子，红灯明确提示别浪费投稿
+    # 平台预检（短故事独立规则，不套长篇完结/注水门槛）：
+    # AI味/开篇钩子，非绿灯明确提示别浪费投稿机会
     platform = platform_precheck.signing_readiness(
-        [{"chapter_number": 1, "content": body}] if body else [])
+        [{"chapter_number": 1, "content": body}] if body else [],
+        signing_mode="short_story")
     checklist.append(
         {"key": "platform_precheck", "label": "平台预检（AI味/开篇钩子，不承诺过审）",
          "passed": platform["level"] == "green",
@@ -746,8 +752,8 @@ def build_submission_package(story: dict, content: str | None = None) -> dict:
          "detail": "《人工智能生成合成内容标识办法》要求发布AI生成内容主动声明"
                    "并使用平台标识功能，不得隐匿标识；投稿时在番茄后台确认声明后"
                    "此项由作者完成，系统不代填"})
-    if platform["level"] == "red" and body:
-        warnings.append("平台预检红灯：" + platform["advice"] + "；"
+    if platform["level"] != "green" and body:
+        warnings.append("平台预检非绿灯：" + platform["advice"] + "；"
                         + "；".join(f["detail"] for f in platform["fixes"][:2]))
     trial_node = compute_trial_reading_node(
         directory["copy_text"], story.get("outline")) if body else None

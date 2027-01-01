@@ -564,13 +564,13 @@ async def signing_checklist(db: Database, project_id: str,
     readiness = report["signing_readiness"]
     candidates = project.get("publish_meta_candidates") or {}
     changed = await changed_chapters(db, project_id)
-    thresholds = {"semi_serial": 300000, "complete": 300000,
-                  "serial": 20000}
-    threshold = thresholds.get(signing_mode, 300000)
-    mode_label = {"semi_serial": "半连载（满30万申请）",
-                  "complete": "完本签约（按主分类15/30万）",
-                  "serial": "连载签约（2/5/8万节点）"}.get(
-                      signing_mode, signing_mode)
+    # 规则隔离：门槛/标签只读该模式独立配置；未知模式不套门槛。
+    rule = platform_precheck.signing_rule(signing_mode)
+    if rule is None or rule.get("kind") != "long":
+        raise ValueError("签约模式待确认：长篇清单只接受连载/半连载/"
+                         "完本，短故事走短故事投稿包独立档位")
+    threshold = rule["word_threshold"]
+    mode_label = rule["label"]
     dup_groups = report.get("duplicate_title_groups") or []
     items = [
         {"key": "signing_mode", "label": "签约模式", "ok": True,

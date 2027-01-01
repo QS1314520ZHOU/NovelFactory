@@ -69,10 +69,12 @@ def test_short_story_package_has_platform_precheck():
         {"_id": "s1", "title": "测试", "status": "ready",
          "target_tier": "ultra_short", "target_words": 12000,
          "content": CLICHE}, CLICHE)
-    assert pkg["platform_precheck"]["level"] == "red"
+    # 第三轮规则隔离：短故事不套长篇完结扣分，套话稿为黄灯非绿
+    assert pkg["platform_precheck"]["level"] != "green"
+    assert pkg["platform_precheck"]["signing_mode"] == "short_story"
     assert any(c["key"] == "platform_precheck" and not c["passed"]
                for c in pkg["checklist"])
-    assert any("平台预检红灯" in w for w in pkg["warnings"])
+    assert any("平台预检非绿灯" in w for w in pkg["warnings"])
 
 
 def test_structure_fingerprint_same_skeleton():
@@ -192,9 +194,12 @@ def test_completeness_unknown_unfinished_finished():
     assert "确认" in pp.completeness_check(ch, None)["evidence"]
     assert pp.completeness_check(ch, False)["score"] < 30
     assert pp.completeness_check(ch, True)["score"] >= 80
-    r = pp.signing_readiness(ch)  # 未确认完结须进修改清单提示
+    # 第三轮规则隔离：完本模式未确认完结须提示；未知模式不套完结
+    r = pp.signing_readiness(ch, signing_mode="complete")
     assert any(f["kind"] == "completeness" for f in r["fixes"])
     assert r["completeness"]["status"] == "unknown"
+    r2 = pp.signing_readiness(ch)
+    assert not any(f["kind"] == "completeness" for f in r2["fixes"])
 
 
 def test_synopsis_and_innovation_detection():

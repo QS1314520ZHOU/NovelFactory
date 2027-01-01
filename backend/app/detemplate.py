@@ -88,13 +88,31 @@ def grade_polish_effect(ai_risk_before, ai_risk_after,
                 "export_recommended": False}
     grade = ("improved" if delta >= threshold
              else "worse" if delta <= -threshold else "unchanged")
-    # 无实质改善不标明显改善：有诊断却一项未解决、或复审判定
-    # 保留原稿时，分数噪声涨幅不算改善（第二轮复核规格）。
+    # 明显改善不凭综合分（第三轮复核）：须逐问题状态支撑——
+    # critical 全部语义解决、无 unresolved、major/critical 无
+    # unverified，且至少一项 signal_removed/semantically_resolved。
+    # 信号消失≠语义解决；无法验证≠已解决；保留原稿不标改善。
     if grade == "improved" and effect:
-        diagnosed = effect.get("diagnosed_categories") or []
-        resolved = effect.get("resolved_categories") or []
-        if effect.get("decision") == "keep_original" or (
-                diagnosed and not resolved):
+        states = effect.get("problem_states") or []
+        if effect.get("decision") == "keep_original":
+            grade = "unchanged"
+        elif states:
+            def _st(s):
+                return s.get("status")
+            def _sev(s):
+                return s.get("severity") or "major"
+            addressed = [s for s in states if _st(s) in (
+                "signal_removed", "semantically_resolved")]
+            blocked = [s for s in states if _st(s) == "unresolved"
+                       or (_st(s) == "unverified"
+                           and _sev(s) in ("critical", "major"))
+                       or (_sev(s) == "critical"
+                           and _st(s) != "semantically_resolved")]
+            if blocked or not addressed:
+                grade = "unchanged"
+        else:
+            # 历史批次无逐问题状态：旧 resolved 字段曾把信号消失
+            # 算解决，不足以标明显改善，只保留分数变化供参考。
             grade = "unchanged"
     return {"effect_grade": grade,
             "effect_grade_label": EFFECT_GRADE_LABELS[grade],
@@ -165,6 +183,9 @@ def diagnose_chapters(chapters: list[dict],
                          "evidence": _opening_sample(c.get("content") or ""),
                          "interpretation": f"完整骨架「{dominant}」同构率 "
                          f"{skeleton_ratio:.0%}，推进/解决方式与多章雷同"})
+        for cat in cats:
+            cat.setdefault("severity", CATEGORY_SEVERITY.get(
+                str(cat.get("category") or "").split("·")[0], "major"))
         out[c["_id"]] = {"chapter_id": c["_id"], "chapter_number": num,
                          "qualified": not cats, "categories": cats,
                          "ai_risk": risk}
@@ -207,6 +228,7 @@ def diagnose_chapters(chapters: list[dict],
             entry = out[target["_id"]]
             entry["categories"].append({
                 "category": f"开篇专项·{item.get('label')}",
+                "severity": "major",
                 "evidence": item.get("evidence") or "",
                 "interpretation": action})
             entry["qualified"] = False
@@ -233,6 +255,23 @@ def _review_composite(review: dict, ai_risk: float) -> float:
     return round(score, 1)
 
 
+# 诊断问题默认严重度（诊断条目自带 severity 时以条目为准）。
+# critical 须语义解决才可采用新稿；major 未解决/无法验证不标改善。
+CATEGORY_SEVERITY = {
+    "梗概式推进": "major", "套话堆叠": "major", "对白缺席": "major",
+    "抽象抒情代替细节": "minor", "AI味风险高": "major",
+    "章首句式雷同": "minor", "结构骨架同构": "major",
+}
+# 四状态（第三轮复核）：信号与语义严格区分，禁止等同。
+# signal_removed=确定性信号消失，未经语义验证；
+# semantically_resolved=复审/人工明确判定问题解决且信号不在；
+# unresolved=信号或同类复审问题仍在；unverified=无法判定。
+PROBLEM_STATUS_LABELS = {
+    "signal_removed": "信号已消失（未语义验证）",
+    "semantically_resolved": "语义已解决",
+    "unresolved": "未解决", "unverified": "无法验证",
+}
+
 # 诊断分类 → 新稿是否仍触发的确定性判定。无法确定性判定的分类
 # （开篇专项等）看复审 issues 是否仍报同类问题，不凭分数猜解决。
 _CATEGORY_KEYWORDS = {
@@ -246,20 +285,16 @@ _CATEGORY_KEYWORDS = {
 }
 
 
-def _category_still_present(category: str, after_text: str,
-                            after_risk: float, after: dict) -> bool | None:
-    """True=仍存在，False=已解决，None=无法确定性判定。"""
-    if after_text:
-        semantic = platform_precheck.semantic_diagnosis(
-            [{"chapter_number": 1, "content": after_text}])
-        cats = {f["category"] for d in semantic for f in d["findings"]}
-        if category in cats:
-            return True
-        if category in ("梗概式推进", "套话堆叠", "对白缺席",
-                        "抽象抒情代替细节"):
-            return False
-        if category == "AI味风险高":
-            return after_risk >= 40
+def _problem_status(category: str, after_text: str, after_risk: float,
+                    after: dict) -> str:
+    """单问题四状态：信号与语义严格区分，禁止等同（第三轮复核）。
+
+    - unresolved：确定性信号仍触发，或复审仍报同类 major/critical。
+    - semantically_resolved：复审/人工在 resolved_diagnoses 中明确
+      判定该问题解决，且确定性信号不在。信号消失本身不算语义解决。
+    - signal_removed：确定性信号消失，但无语义验证。
+    - unverified：无确定性判定路径且无语义验证，不标已解决。
+    """
     keywords = _CATEGORY_KEYWORDS.get(category.split("·")[0], ())
     issues = after.get("issues") or []
     if keywords and any(
@@ -267,25 +302,48 @@ def _category_still_present(category: str, after_text: str,
                 f"{i.get('suggestion') or ''}" for k in keywords)
             and i.get("severity") in ("critical", "major")
             for i in issues):
-        return True
-    return None
+        return "unresolved"
+    signal_gone = None
+    if after_text:
+        semantic = platform_precheck.semantic_diagnosis(
+            [{"chapter_number": 1, "content": after_text}])
+        cats = {f["category"] for d in semantic for f in d["findings"]}
+        if category in cats:
+            return "unresolved"
+        if category in ("梗概式推进", "套话堆叠", "对白缺席",
+                        "抽象抒情代替细节"):
+            signal_gone = True
+        elif category == "AI味风险高":
+            if after_risk >= 40:
+                return "unresolved"
+            signal_gone = True
+    verified = {str(x) for x in (after.get("resolved_diagnoses") or [])}
+    if category in verified and signal_gone is not False:
+        return "semantically_resolved"
+    if signal_gone:
+        return "signal_removed"
+    return "unverified"
+
+
+# 新增严重问题/破坏因果人物：复审 issues 中出现原稿没有的
+# critical/major，或因果/逻辑/人物/连续性类 major/critical，一律拒绝。
+_CAUSAL_KEYWORDS = ("因果", "逻辑", "人物", "连续性", "前后矛盾", "设定冲突")
 
 
 def choose_better(before: dict, after: dict, before_risk: float,
                   after_risk: float, diagnosis: list[dict] | None = None,
                   before_text: str = "", after_text: str = "") -> dict:
-    """对比选优（第二轮复核规格）。
+    """对比选优（第三轮复核：修误放，不凭综合分）。
 
-    接受新稿须同时满足：原稿有明确诊断问题；新稿针对诊断修改
-    （证据句被改动/问题分类减少）；复审判定至少一项诊断问题
-    已解决；不新增严重（critical/major）或合规问题；有实质
-    改善（综合分明显上升或诊断问题解决且综合分不下降）。
-    分数不变/下降、问题未解决、原稿更好一律保留原稿；
-    不为分数强行重写——无诊断直接拒绝接受新稿。
+    每问题独立四状态。采用新稿须同时满足：原稿有诊断；修改针对
+    诊断证据；critical 全部 semantically_resolved；无 unresolved；
+    major/critical 无 unverified；至少一项 signal_removed 或
+    semantically_resolved；不新增严重/合规问题、不破坏因果人物；
+    综合分只作破坏性护栏（明显下降拒绝），涨分本身不构成采用理由。
     """
     reasons: list[str] = []
-    diagnosed = [str(d.get("category")) for d in (diagnosis or [])
-                 if d.get("category")]
+    problems = [d for d in (diagnosis or []) if d.get("category")]
+    diagnosed = [str(d["category"]) for d in problems]
     b = _review_composite(before, before_risk)
     a = _review_composite(after, after_risk)
     delta = round(a - b, 1)
@@ -303,7 +361,19 @@ def choose_better(before: dict, after: dict, before_risk: float,
     if _risk_rank.get(after.get("originality_risk"), 1) > _risk_rank.get(
             before.get("originality_risk"), 1):
         reasons.append("润色稿内部原创性风险上升")
-    # 针对性：诊断证据句须在新稿中被改动，且正文确有改动
+    before_issue_keys = {
+        (str(i.get("type") or ""), str(i.get("severity") or ""))
+        for i in (before.get("issues") or [])}
+    for i in after.get("issues") or []:
+        if i.get("severity") not in ("critical", "major"):
+            continue
+        blob = f"{i.get('type') or ''}{i.get('evidence') or ''}"
+        if any(k in blob for k in _CAUSAL_KEYWORDS) and (
+                str(i.get("type") or ""), str(i.get("severity"))) \
+                not in before_issue_keys:
+            reasons.append("润色稿新增因果/人物/连续性严重问题："
+                           + str(i.get("type") or "逻辑"))
+            break
     targeted = None
     if before_text and after_text:
         if before_text.strip() == after_text.strip():
@@ -311,49 +381,76 @@ def choose_better(before: dict, after: dict, before_risk: float,
             reasons.append("润色稿与原稿无实质改动")
         else:
             evidences = [str(d.get("evidence") or "").strip()
-                         for d in (diagnosis or [])]
+                         for d in problems]
             evidences = [e for e in evidences if len(e) >= 8]
             if evidences:
-                targeted = any(e not in after_text for e in evidences)
-                if not targeted:
-                    reasons.append("诊断证据句未被改动，修改未针对诊断问题")
+                # 每条证据逐项核对：任一诊断证据原样保留即未针对该问题
+                untouched = [problems[i]["category"]
+                             for i, e in enumerate(
+                                 [str(d.get("evidence") or "").strip()
+                                  for d in problems])
+                             if len(e) >= 8 and e in after_text]
+                targeted = not untouched
+                if untouched:
+                    reasons.append("诊断证据句未被改动（未针对）："
+                                   + "、".join(map(str, untouched)))
             else:
                 targeted = True
-    resolved, unresolved, unverifiable = [], [], []
-    for category in diagnosed:
-        still = _category_still_present(category, after_text,
-                                        after_risk, after)
-        if still is False:
-            resolved.append(category)
-        elif still is True:
-            unresolved.append(category)
-        else:
-            unverifiable.append(category)
-    if diagnosed and unresolved and not resolved:
+    states = []
+    for d in problems:
+        category = str(d["category"])
+        severity = str(d.get("severity") or CATEGORY_SEVERITY.get(
+            category.split("·")[0], "major"))
+        status = _problem_status(category, after_text, after_risk, after)
+        states.append({"category": category, "severity": severity,
+                       "status": status,
+                       "status_label": PROBLEM_STATUS_LABELS[status]})
+    resolved = [s["category"] for s in states
+                if s["status"] == "semantically_resolved"]
+    signal_removed = [s["category"] for s in states
+                      if s["status"] == "signal_removed"]
+    unresolved = [s["category"] for s in states
+                  if s["status"] == "unresolved"]
+    unverifiable = [s["category"] for s in states
+                    if s["status"] == "unverified"]
+    if unresolved:
         reasons.append("诊断问题未解决：" + "、".join(unresolved))
-    substantive = delta >= EFFECT_COMPOSITE_THRESHOLD or (
-        bool(resolved) and delta >= 0)
-    if diagnosed and not substantive:
-        if delta < 0:
-            reasons.append(f"综合分 {b}→{a} 下降，原稿更好，保留原稿")
-        elif not resolved:
-            reasons.append(f"综合分 {b}→{a} 无实质改善且诊断问题"
-                           "未判定解决，保留原稿")
-        else:
-            reasons.append(f"综合分 {b}→{a}，改善不足以抵消改动风险，"
-                           "保留原稿")
+    crit_not_semantic = [s["category"] for s in states
+                         if s["severity"] == "critical"
+                         and s["status"] != "semantically_resolved"]
+    if crit_not_semantic:
+        reasons.append("critical 问题未全部语义解决（信号消失不算）："
+                       + "、".join(crit_not_semantic))
+    major_unverified = [s["category"] for s in states
+                        if s["status"] == "unverified"
+                        and s["severity"] in ("critical", "major")]
+    if major_unverified:
+        reasons.append("major/critical 问题无法验证，不标已解决、保留原稿："
+                       + "、".join(major_unverified))
+    addressed = resolved + signal_removed
+    if diagnosed and not addressed:
+        reasons.append("无任一诊断问题信号消失或语义解决，保留原稿")
+    if delta <= -EFFECT_COMPOSITE_THRESHOLD:
+        reasons.append(f"综合分 {b}→{a} 明显下降，疑似破坏原稿，保留原稿")
     accept = not reasons
+    substantive = bool(accept and addressed and not unresolved
+                       and not major_unverified
+                       and not crit_not_semantic)
     return {"accept": accept, "before_composite": b,
             "after_composite": a, "composite_delta": delta,
             "diagnosed_categories": diagnosed,
+            "problem_states": states,
             "resolved_categories": resolved,
+            "signal_removed_categories": signal_removed,
             "unresolved_categories": unresolved,
             "unverifiable_categories": unverifiable,
             "targeted": targeted,
-            "substantive_improvement": bool(substantive and accept),
+            "substantive_improvement": substantive,
             "reasons": reasons or [
-                "诊断问题已解决（" + "、".join(resolved) + "），"
-                f"综合分 {b}→{a}，无新增严重/合规问题"]}
+                "逐问题状态：" + "；".join(
+                    f"{s['category']}={s['status_label']}" for s in states)
+                + f"；综合分 {b}→{a}（仅护栏，非采用依据），"
+                "无新增严重/合规/因果人物问题"]}
 
 
 def _review_summary(q: dict, o: dict, c: dict) -> dict:
@@ -1040,8 +1137,11 @@ async def run_detemplate(db: Database, task: dict, *,
                         "decision_reasons": decision["reasons"],
                         "diagnosed_categories":
                             decision["diagnosed_categories"],
+                        "problem_states": decision["problem_states"],
                         "resolved_categories":
                             decision["resolved_categories"],
+                        "signal_removed_categories":
+                            decision["signal_removed_categories"],
                         "unresolved_categories":
                             decision["unresolved_categories"],
                         "unverifiable_categories":

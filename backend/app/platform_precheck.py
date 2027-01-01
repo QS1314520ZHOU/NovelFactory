@@ -9,6 +9,47 @@ import math
 import re
 from collections import Counter
 
+# 签约规则隔离（第三轮复核）：长篇连载/半连载/完本/短故事各自
+# 独立配置，互不套用门槛与检查项。来源为第三方转述（docs/08、
+# docs/12，2026-12 查证），非官方原文，未核实项标「待确认」，
+# 投稿/申请前以作家后台官方公告为准。
+SIGNING_RULES = {
+    "serial": {"label": "连载签约（长篇）", "kind": "long",
+               "word_nodes": [20000, 50000, 80000],
+               "word_threshold": 20000, "checks": ["water"],
+               "completeness_check": False,
+               "source_status": "第三方转述，待官方确认",
+               "note": "2/5/8万节点各一次机会（转述）；Lv等级限制待确认"},
+    "semi_serial": {"label": "半连载（满30万申请）", "kind": "long",
+                    "word_nodes": [300000], "word_threshold": 300000,
+                    "checks": ["water"], "completeness_check": False,
+                    "source_status": "第三方转述，待官方确认",
+                    "note": "先交付30万字，签约后继续连载（转述）"},
+    "complete": {"label": "完本签约（按主分类15/30万）", "kind": "long",
+                 "word_nodes": [150000, 300000],
+                 "word_threshold": 300000,
+                 "checks": ["completeness"],
+                 "completeness_check": True,
+                 "source_status": "第三方转述，待官方确认",
+                 "note": "15万或30万档按主分类，创建页显示为准，待确认"},
+    "short_story": {"label": "短故事投稿", "kind": "short",
+                    "word_nodes": [6000], "word_threshold": 6000,
+                    "tier_ranges": {"ultra_short": [8000, 24900],
+                                    "mid_short": [25000, 80000]},
+                    "checks": ["tier"], "completeness_check": False,
+                    "source_status": "活动口径第三方转述，待官方确认",
+                    "note": "6000字一般签约申请条件不保证签约；"
+                            "8000-24900/25000-80000为千字万金第五期"
+                            "活动档位非长期规则，保底需编辑评估，"
+                            "档位按首次投稿字数定，全部待官方确认"},
+}
+LONG_SIGNING_MODES = ("serial", "semi_serial", "complete")
+
+
+def signing_rule(mode: str) -> dict | None:
+    """取独立签约规则；未知模式返回 None，不套用任何模式门槛。"""
+    return SIGNING_RULES.get(mode or "")
+
 # AI 套话/模板词：高频出现是模板化强信号（单个出现不算，算密度）
 CLICHE_WORDS = [
     "不禁", "不由得", "心中一震", "心中暗道", "嘴角微微上扬", "嘴角勾起",
@@ -591,12 +632,47 @@ def book_quality_diagnosis(chapters: list[dict], *,
                     "goal": sum(text.count(w) for w in GOAL_WORDS)})
     items = []
 
+    # 每维数据来源/方法/局限/需模型/需人工（第三轮复核）：
+    # 信号代理不冒充语义判定，数据不足显「无法充分判断」。
+    _meta = {
+        "A_innovation": ("全书正文骨架指纹+开篇原文", "冲突/解决类型多样性代理",
+                         "不测与市面作品雷同，卖点语义无法由信号判定",
+                         True, True),
+        "B_characters": ("全书正文对话占比+人物名单出场计数",
+                         "对话占比与出场分布代理",
+                         "无人物名单/关系数据时弧光无法判断，同腔需语义复审",
+                         True, True),
+        "C_mainline": ("全书正文目标信号词+推进序列分布", "目标信号覆盖率代理",
+                       "目标词出现≠主线成立，阶段目标须人工确认", True, True),
+        "D_repeated_events": ("全书完整骨架指纹重复组", "内部骨架同构率",
+                              "内部重复≠外部原创性，事件语义雷同需模型/人工",
+                              True, True),
+        "E_synopsis": ("全书概括句标记占比+最重章原文", "梗概式句式信号",
+                       "句式信号≠场景质量，展示是否成立需语义复审", True, False),
+        "F_chapter_value": ("逐章冲突/目标信号计数", "弱信号章占比代理",
+                            "信号弱≠无价值，情感/铺垫章可能误判", True, True),
+        "G_closure": ("末三章收束/反派结局/伏笔信号+完结确认",
+                      "收束信号计数", "信号词≠真闭环；半连载不查整本闭环",
+                      True, True),
+        "H_logic": ("伏笔/时间跳跃信号词计数", "确定性代理（低置信）",
+                    "查不出人物状态/数字/时间线真矛盾", True, True),
+    }
+
     def add(key, label, grade, chapters_, evidence, impact, suggestion,
-            auto, manual):
+            auto, manual, sufficient=True):
+        source, method, limitation, need_model, need_human = _meta[key]
+        if not sufficient:
+            grade = "无法充分判断"
         items.append({"key": key, "label": label, "grade": grade,
-                      "chapters": chapters_, "evidence": evidence,
-                      "impact": impact, "suggestion": suggestion,
-                      "auto_fixable": auto, "manual_needed": manual})
+                      "chapters": chapters_, "evidence_chapters": chapters_,
+                      "evidence": evidence, "impact": impact,
+                      "suggestion": suggestion, "auto_fixable": auto,
+                      "manual_needed": manual, "data_source": source,
+                      "method": method, "limitations": limitation,
+                      "needs_model": need_model, "needs_human": need_human,
+                      "sufficient": sufficient,
+                      "sufficiency": "可判断（信号代理）" if sufficient
+                      else "无法充分判断"})
 
     # A 创新卖点：内部多样性代理；与市面作品雷同无法验证
     add("A_innovation", "A 创新卖点", _grade(innovation["score"]),
@@ -605,7 +681,8 @@ def book_quality_diagnosis(chapters: list[dict], *,
         "卖点不清时编辑与读者第一眼抓不住这本书与同类书的区别",
         "用一句话说清独特设定/人物处境/爽点机制并在开篇与简介兑现；"
         "内部多样性低先换冲突与解决方式组合",
-        "冲突/解决方式轮换可自动建议", "卖点定位与题材切入须人工定版")
+        "冲突/解决方式轮换可自动建议", "卖点定位与题材切入须人工定版",
+        sufficient=len(per) >= 3)
     # B 人物：对话占比 + 人物出场分布
     names = [n for n in (characters or []) if n]
     name_counts = {n: full.count(n) for n in names}
@@ -623,7 +700,8 @@ def book_quality_diagnosis(chapters: list[dict], *,
                  per[0]["text"])) + "」",
         "人物不出声、说话同腔会显得空洞，人物弧光撑不起长篇追读",
         "给主要人物可辨认的说话方式与欲望/代价，叙述堆叠章改对白交锋",
-        "对白缺席章可定向润色", "人物弧光与关系变化须人工设计")
+        "对白缺席章可定向润色", "人物弧光与关系变化须人工设计",
+        sufficient=bool(names))
     # C 主线：目标信号与推进序列覆盖
     goal_chapters = [p["n"] for p in per if p["goal"] >= 3]
     c_score = len(goal_chapters) / len(per) * 100
@@ -633,7 +711,8 @@ def book_quality_diagnosis(chapters: list[dict], *,
         f"推进序列分布 {fingerprint['dimension_tops']}",
         "主线目标长期不可见会读成流水账，签约评估看主线是否清晰",
         "每阶段给主角可核对的目标与期限，章末推进或兑现一格",
-        "目标信号弱章可提示补目标", "阶段主线与终局目标须人工确认")
+        "目标信号弱章可提示补目标", "阶段主线与终局目标须人工确认",
+        sufficient=len(per) >= 3)
     # D 重复事件：完整骨架重复组（内部重复，非外部原创性）
     rows = fingerprint["chapters"]
     groups: dict[str, list] = {}
@@ -689,7 +768,9 @@ def book_quality_diagnosis(chapters: list[dict], *,
         [p["n"] for p in per[-3:]], g_ev,
         "完本模式先过完结审核；半连载阶段不收束会影响追读与推荐评估",
         "阶段目标兑现、反派阶段性结局、伏笔回收在阶段末交代",
-        "收束信号缺失可提示", "结局与伏笔回收设计须人工")
+        "收束信号缺失可提示", "结局与伏笔回收设计须人工",
+        sufficient=(signing_mode == "complete"
+                    and is_finished is not None))
     # H 逻辑漏洞：确定性代理（时间/数字/伏笔未回收信号），低置信
     open_ends = sum(full.count(w) for w in FORESHADOW_OPEN)
     resolved = sum(full.count(w) for w in FORESHADOW_RESOLVED)
@@ -703,7 +784,8 @@ def book_quality_diagnosis(chapters: list[dict], *,
         "数字/时间线真矛盾，须复审与人工通读",
         "逻辑混乱是质量评估明确扣分项，代理信号只能提示复查范围",
         "对时间跳跃与未回收伏笔逐处核对时间线、人物状态、数字口径",
-        "信号定位可自动", "真逻辑判定须人工/模型复审")
+        "信号定位可自动", "真逻辑判定须人工/模型复审",
+        sufficient=False)
     # 独立副本诊断样本选取（供真实作品副本逐类核对）
     turning = []
     for a, b in zip(rows, rows[1:]):
@@ -814,7 +896,12 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
     fingerprint = structure_fingerprint(usable)
     completeness = completeness_check(usable, is_finished)
     water = water_check(usable, full_text)
-    semi_serial = signing_mode in ("semi_serial", "serial")  # 连载/半连载均无完结审核
+    # 规则隔离：按模式独立配置取检查项；未知/短故事模式不套长篇
+    # 完结或注水扣分，标待确认（短故事走 short_story 独立档位）。
+    rule = signing_rule(signing_mode)
+    mode_checks = (rule or {}).get("checks") or []
+    check_water = "water" in mode_checks
+    check_completeness = "completeness" in mode_checks
     innovation = innovation_proxy(usable, fingerprint)
     synopsis = synopsis_style_ratio(full_text)
     # 逐项扣分可解释：每项上限合计100，分数变化能对到具体项。
@@ -840,10 +927,14 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
         ({"key": "water", "label": "注水/空洞（半连载质量评估）",
           "max_deduct": 15,
           "deduct": round(water["risk_score"] * 0.15, 1),
-          "evidence": water["evidence"]} if semi_serial else
+          "evidence": water["evidence"]} if check_water else
          {"key": "completeness", "label": "完结完整度", "max_deduct": 15,
           "deduct": round((100 - completeness["score"]) * 0.15, 1),
-          "evidence": completeness["evidence"]}),
+          "evidence": completeness["evidence"]} if check_completeness else
+         {"key": "signing_mode_unknown", "label": "签约模式待确认",
+          "max_deduct": 15, "deduct": 0,
+          "evidence": "签约模式未选/未知或为短故事，不套用长篇完结/"
+                      "注水门槛，规则待官方确认"}),
         {"key": "innovation", "label": "创新度（内部多样性代理）",
          "max_deduct": 10,
          "deduct": round((100 - innovation["score"]) * 0.10, 1),
@@ -890,12 +981,12 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
                       "detail": fingerprint["evidence"][0],
                       "action": "爽点与章结构轮换：谈判/误会/险胜/情感/悬念"
                                 "交替，不要每章同一骨架；预检是下限不是公式"})
-    if semi_serial and water["risk_score"] >= 40:
+    if check_water and water["risk_score"] >= 40:
         fixes.append({"priority": 2, "kind": "water",
                       "detail": "注水/空洞风险：" + water["evidence"],
                       "action": "删重复句与填充段，每章推进主线或兑现爽点，"
                                 "短章合并或补冲突"})
-    if not semi_serial and (completeness["status"] != "finished"
+    if check_completeness and (completeness["status"] != "finished"
                             or completeness["score"] < 60):
         fixes.append({"priority": 1, "kind": "completeness",
                       "detail": completeness["evidence"],
@@ -939,7 +1030,8 @@ def signing_readiness(chapters: list[dict], *, duplicate_titles: int = 0,
             "opening": opening, "structure": structure,
             "structure_fingerprint": fingerprint,
             "completeness": completeness, "water": water,
-            "signing_mode": signing_mode, "innovation": innovation,
+            "signing_mode": signing_mode, "signing_rule": rule,
+            "innovation": innovation,
             "synopsis_style": synopsis,
             "fixes": fixes, "score_breakdown": breakdown,
             "score_kind": SCORE_KIND, "reference_only": True,

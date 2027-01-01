@@ -75,7 +75,9 @@ def test_resolved_and_improved_accepted():
     d = detemplate.choose_better(BASE, {**BASE, "quality_total": 88},
                                  60, 10, diagnosis=DIAG,
                                  before_text=CLICHE, after_text=CLEAN)
-    assert d["accept"] and d["resolved_categories"]
+    # 第三轮：信号消失≠语义解决，resolved 为空、signal_removed 有值
+    assert d["accept"] and d["resolved_categories"] == []
+    assert d["signal_removed_categories"] == ["套话堆叠"]
     assert d["substantive_improvement"]
 
 

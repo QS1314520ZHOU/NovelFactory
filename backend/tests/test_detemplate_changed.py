@@ -43,7 +43,11 @@ async def _seed(api):
                 "ai_risk_before": 45.0, "ai_risk_after": 20.0,
                 "effect": {"before_composite": 60.0,
                            "after_composite": 72.0,
-                           "decision": "accept"}})
+                           "decision": "accept",
+                           "problem_states": [{
+                               "category": "套话堆叠",
+                               "severity": "major",
+                               "status": "signal_removed"}]}})
     return pid
 
 
