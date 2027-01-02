@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html as _html
 import re
 from datetime import timedelta
 from typing import Any, Awaitable, Callable
@@ -16,7 +17,7 @@ from .db import Database, DuplicateKeyError
 from .market_auto import (MarketFetchError, classify_fetch_error,
                           fetch_public_html, parse_ranking_html)
 from .netguard import is_valid_http_url, validate_http_url
-from .utils import new_id, now, serialize
+from .utils import new_id, normalize_paragraphs, now, serialize, strip_internal_markers
 
 DOMAINS = ["社会", "科技", "财经", "娱乐", "体育", "军事", "国际", "综合"]
 # Qin 定版：新闻热点只写微头条/文章，绝不写短故事/长篇；热点选题
@@ -390,6 +391,16 @@ async def overview(db: Database, *, limit: int = 60) -> dict:
                .sort("created_at", 1)]
     works = [w async for w in db.col("toutiao_works").find({})
              .sort("created_at", -1).limit(20)]
+    for w in works:  # 存量发布包读时自愈：剥标签，空洞文不再冒充可发布
+        if isinstance(w.get("package"), dict):
+            w["package"] = clean_package(
+                w["package"], work_type=w.get("work_type") or "article",
+                facts=w.get("facts") or "")
+            q = w["package"].get("quality")
+            if w.get("status") == "ready" and q and not q["passed"]:
+                w["status"] = "blocked"
+                w["blocked_reasons"] = q["reasons"]
+                w["package"]["body"] = w["package"]["copy_body"] = ""
     # 存量短故事素材/长篇题材热点候选不再展示为可操作选题（方向已定版：
     # 热点只写微头条/文章）；它们仍在库中，auto_create 不碰、
     # create_short_story 硬拦，误建稿走短故事页迁移到头条。
@@ -469,70 +480,222 @@ async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
     return {"created": len(created), "candidates": serialize(created)}
 
 
+# 空话套话：无信息量句式。占比过高=空洞文，质量门禁拦截不给可复制正文。
+_FILLER_PHRASES = [
+    "尚待核实", "有待核实", "等待公布", "等待官方", "进一步公布",
+    "释放信号", "释放出信号", "引发关注", "引起关注", "成为焦点",
+    "公众讨论的焦点", "切身利益", "关系每个人", "究竟意味着什么",
+    "到底怎么回事", "值得关注", "不确定处", "具体细节", "拭目以待",
+    "后续发展", "我们将持续关注", "有待观察", "仍需等待", "尚不明确",
+    "目前尚不清楚", "具体情况不明", "引发热议", "网友热议",
+]
+
+
+def _sentences(text: str) -> list[str]:
+    return [x.strip() for x in re.split(r"[。！？!?\n]+", text or "")
+            if len(x.strip()) >= 6]
+
+
+def _fact_anchors(facts: str) -> list[str]:
+    """来源事实里的具体锚点：数字/日期/金额/比例/引号内专名。"""
+    anchors = re.findall(
+        r"\d{4}年\d{1,2}月(?:\d{1,2}日)?|\d{1,2}月\d{1,2}日|"
+        r"\d+(?:\.\d+)?\s*(?:%|％|元|万元|亿元|人|例|岁|天|小时|分钟|"
+        r"公里|米|吨|公斤|斤|次|起|家|所|名|倍|万|亿)", facts or "")
+    anchors += re.findall(r"[“《]([^”》]{2,16})[”》]", facts or "")
+    seen, out = set(), []
+    for a in anchors:
+        a = a.strip()
+        if a and a not in seen:
+            seen.add(a); out.append(a)
+    return out
+
+
+def empty_talk_check(body: str, facts: str = "", *, work_type: str = "article") -> dict:
+    """空洞文门禁：空话句占比 + 具体事实锚点是否真写进正文。"""
+    sents = _sentences(body)
+    if not sents:
+        return {"passed": False, "filler_ratio": 1.0, "filler_hits": [],
+                "anchors_used": [], "reasons": ["正文为空"]}
+    hits = [ph for ph in _FILLER_PHRASES if ph in (body or "")]
+    filler_sents = sum(1 for x in sents
+                       if any(ph in x for ph in _FILLER_PHRASES))
+    ratio = round(filler_sents / len(sents), 3)
+    anchors = _fact_anchors(facts)
+    used = [a for a in anchors if a.replace(" ", "") in (body or "").replace(" ", "")]
+    reasons = []
+    if ratio > 0.3 or len(hits) >= 3:
+        reasons.append(f"空话套话过多（{filler_sents}/{len(sents)}句，"
+                       f"命中：{'、'.join(hits[:5])}），没有具体信息")
+    need = 1 if work_type == "micro" else 2
+    if anchors and len(used) < min(need, len(anchors)):
+        reasons.append("正文没写进来来源里的具体事实（时间/地点/数字），"
+                       "只有泛泛议论")
+    if len(body or "") < (60 if work_type == "micro" else 120):
+        reasons.append("正文太短，信息量不足")
+    return {"passed": not reasons, "filler_ratio": ratio,
+            "filler_hits": hits, "anchors_used": used, "reasons": reasons}
+
+
+def facts_sufficient(facts: str) -> tuple[bool, str]:
+    """来源事实是否够写：只有热点标题不够，必须有具体内容。"""
+    text = re.sub(r"\s+", "", facts or "")
+    if len(text) < 80 and len(_fact_anchors(facts)) < 2:
+        return False, ("来源事实不足：只有热点标题写不出具体文章。"
+                       "请填来源链接（自动抓取正文）或粘贴来源事实"
+                       "（谁、何时、何地、发生了什么、关键数字）再生成。")
+    if not _fact_anchors(facts) and len(_sentences(facts)) < 3:
+        return False, ("来源事实太笼统：缺时间/地点/数字等具体信息，"
+                       "请补充来源原文关键段落再生成。")
+    return True, ""
+
+
+def html_to_facts(page_html: str, *, limit: int = 4000) -> str:
+    """公开页面 HTML → 纯文本事实素材（去脚本/样式/标签）。"""
+    text = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ",
+                  page_html or "")
+    text = re.sub(r"(?s)<[^>]+>", "\n", text)
+    text = _html.unescape(text)
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 12]
+    return "\n".join(lines)[:limit]
+
+
+def clean_package(pkg: dict, *, work_type: str = "article",
+                  facts: str = "") -> dict:
+    """存量发布包自愈：剥结构标签、标题单独成段、空洞文降级阻断。"""
+    pkg = dict(pkg or {})
+    titles = []
+    for t in pkg.get("titles") or []:
+        t = strip_internal_markers(str(t), aggressive=True).strip()[:30]
+        if t and t not in titles:
+            titles.append(t)
+    body = normalize_paragraphs(strip_internal_markers(
+        str(pkg.get("body") or ""), aggressive=True))
+    # 正文首段若就是标题，删掉（标题在后台单独填）
+    paras = body.split("\n\n") if body else []
+    if paras and titles and paras[0].strip() in titles:
+        paras = paras[1:]
+        body = "\n\n".join(paras)
+    quality = empty_talk_check(body, facts, work_type=work_type) if body else None
+    pkg.update({"titles": titles, "title": titles[0] if titles else "",
+                "copy_title": titles[0] if titles else "",
+                "body": body, "copy_body": body, "quality": quality})
+    return pkg
+
+
 async def create_work(db: Database, *, title: str, domain: str = "综合",
                       work_type: str = "article", event_title: str = "",
-                      source_url: str = "", llm_caller=None) -> dict:
-    """生成头条文章/微头条发布包（人工发布）；合规拦截时不给可复制正文。"""
+                      source_url: str = "", facts: str = "",
+                      llm_caller=None, fetcher=None) -> dict:
+    """生成头条文章/微头条发布包（人工发布）。
+
+    必须有来源具体事实（手填 facts 或 source_url 抓取正文），只有热点
+    标题不生成空洞文；正文剥一切结构标签，标题单独成段可复制；
+    合规/空话门禁拦截时不给可复制正文，写明原因。
+    """
     if work_type not in ("article", "micro"):
         raise ValueError("作品类型只能是头条文章或微头条")
     source_url = validate_http_url(source_url)  # 入库前校验，防 javascript: 等
-    event = event_title or title
-    template = {
-        "article": "标题钩子+开头三行抛冲突+事件脉络+多方观点+影响分析+结尾互动",
-        "micro": "一句观点开场+三条要点+一句收束，300字内",
-    }[work_type]
-    body, titles, image_tips = "", [], []
-    caller = llm_caller
-    if caller is None:
-        from .llm import call_json
-        caller = call_json
-    try:
-        res = await caller(
-            db, task_type="publishing_meta", agent="publishing_manager",
-            system="你是头条创作者。只依据给定热点标题创作，不编造具体事实、数字、"
-                   "引语；不确定处写明待核实。输出 JSON："
-                   '{"titles":[str,str,str],"body":str,"image_tips":[str]}',
-            user=f"热点事件：{event}\n领域：{domain}\n类型：{work_type}\n结构：{template}",
-            temperature=0.7, max_tokens=3000)
-        parsed = res.get("parsed") or {}
-        titles = [str(t)[:60] for t in parsed.get("titles") or []][:3]
-        body = str(parsed.get("body") or "")
-        image_tips = [str(t)[:120] for t in parsed.get("image_tips") or []][:5]
-    except Exception:  # noqa: BLE001 - 模型失败用模板骨架，不编造事实
-        body = ""
-    if not body:
-        body = (f"【{event}】\n\n开头三行：这件事为什么值得关注、与普通人有什么关系、"
-                f"接下来看什么。\n\n事件脉络：（按公开报道梳理，逐条标注来源）\n\n"
-                f"观点与影响：（写清依据，不确定处标注待核实）\n\n"
-                f"你怎么看？欢迎留言。")
-    if not titles:
-        titles = [f"{event}，到底怎么回事？", f"关注{event}，先看清这三点"]
+    event = strip_internal_markers(event_title or title, aggressive=True)
+    facts = (facts or "").strip()
+    fetch_error = ""
+    if not facts_sufficient(facts)[0] and source_url:
+        try:
+            page_html, _ = await (fetcher or fetch_public_html)(source_url)
+            fetched = html_to_facts(page_html)
+            if len(fetched) > len(facts):
+                facts = fetched
+        except Exception as e:  # noqa: BLE001 - 抓不到留痕，不编造事实
+            fetch_error = str(e)[:160]
+    ok_facts, facts_reason = facts_sufficient(facts)
+    titles, body, image_tips, quality = [], "", [], None
+    blocked_reasons: list[str] = []
+    if not ok_facts:
+        blocked_reasons.append(facts_reason + (
+            f"（来源抓取失败：{fetch_error}）" if fetch_error else ""))
+    else:
+        caller = llm_caller
+        if caller is None:
+            from .llm import call_json
+            caller = call_json
+        length = "300字内" if work_type == "micro" else "600-1000字"
+        feedback = ""
+        for _attempt in range(2):  # 空话门禁不过带原因返工一次
+            try:
+                res = await caller(
+                    db, task_type="publishing_meta", agent="publishing_manager",
+                    system="你是头条创作者。只能依据给定的来源事实写作，"
+                           "把谁、何时、何地、发生了什么、关键数字写具体；"
+                           "事实里没有的绝不编造，也不许用尚待核实/释放信号/"
+                           "引发关注等空话凑字。正文是能直接粘贴发布的成稿："
+                           "禁止出现【标题钩子】【事件脉络】等任何结构标签，"
+                           "禁止把标题写进正文。标题单独给，2-30字。"
+                           '输出 JSON：{"titles":[str,str,str],"body":str,'
+                           '"image_tips":[str]}',
+                    user=f"热点事件：{event}\n领域：{domain}\n"
+                         f"类型：{'微头条' if work_type == 'micro' else '头条文章'}"
+                         f"（{length}）\n来源事实（只能用这些）：\n{facts[:4000]}"
+                         + (f"\n\n上一稿不合格：{feedback}，请重写，"
+                            "逐条写进来来源里的具体时间/地点/数字。"
+                            if feedback else ""),
+                    temperature=0.7, max_tokens=3000)
+                parsed = res.get("parsed") or {}
+            except Exception:  # noqa: BLE001 - 模型失败不拿模板骨架冒充成稿
+                parsed = {}
+                blocked_reasons.append("模型生成失败，未生成正文，请重试")
+                break
+            titles = [strip_internal_markers(str(t), aggressive=True)[:30]
+                      for t in parsed.get("titles") or []]
+            titles = [t for t in titles if len(t) >= 2][:3]
+            body = normalize_paragraphs(strip_internal_markers(
+                str(parsed.get("body") or ""), aggressive=True))
+            paras = body.split("\n\n") if body else []
+            if paras and paras[0].strip() in titles:
+                body = "\n\n".join(paras[1:])
+            image_tips = [str(t)[:120] for t in parsed.get("image_tips") or []][:5]
+            quality = empty_talk_check(body, facts, work_type=work_type)
+            if quality["passed"] and titles:
+                blocked_reasons = []
+                break
+            feedback = "；".join(quality["reasons"] or ["缺标题"])
+            blocked_reasons = quality["reasons"] or ["模型没给出可用标题"]
     if not image_tips:
         image_tips = ["配图建议：使用自有或已授权图片，避免盗用新闻原图",
                       "封面大字不超过两行，突出事件关键词"]
     compliance = compliance_check(body + " ".join(titles))
+    if not compliance["passed"]:
+        blocked_reasons += [h["label"] for h in compliance["hits"]]
+    ready = not blocked_reasons and bool(body) and bool(titles)
     package = {
-        "titles": titles, "body": body if compliance["passed"] else "",
+        "title": titles[0] if titles else "",
+        "copy_title": titles[0] if titles else "",
+        "titles": titles,
+        "body": body if ready else "",
+        "copy_body": body if ready else "",
+        "quality": quality,
         "image_tips": image_tips,
-        "source_note": f"热点来源：{source_url or '公开榜单'}；发布前核对事实，"
-                       "以官方通报为准。",
+        "source_note": f"热点来源：{source_url or '手工填写的来源事实'}；"
+                       "发布前核对事实，以官方通报为准。",
         "fact_check_note": compliance["note"],
-        "publish_checklist": ["核对事实与来源", "配图版权确认",
+        "publish_checklist": ["标题单独粘贴到标题栏（2-30字）",
+                              "正文粘贴到正文区，不带结构标签",
+                              "核对事实与来源", "配图版权确认",
                               "人工在头条后台发布", "发布后回填数据复盘"],
     }
     doc = {
-        "_id": new_id("ttwork_"), "title": title[:80], "domain": domain,
-        "work_type": work_type, "event_title": event,
-        "status": "ready" if compliance["passed"] else "blocked",
+        "_id": new_id("ttwork_"), "title": (titles[0] if titles else title)[:80],
+        "domain": domain, "work_type": work_type, "event_title": event,
+        "source_url": source_url, "facts": facts[:4000],
+        "status": "ready" if ready else "blocked",
+        "blocked_reasons": blocked_reasons,
         "package": package, "compliance": compliance,
         "created_at": now(), "updated_at": now(),
     }
     await db.col("toutiao_works").insert_one(doc)
     await db.log("toutiao",
                  f"头条{'文章' if work_type == 'article' else '微头条'}发布包"
-                 f"《{title}》{'已生成' if compliance['passed'] else '被合规拦截'}")
+                 f"《{doc['title']}》{'已生成' if ready else '被拦截：' + '；'.join(blocked_reasons)}")
     return serialize(doc)
-
 
 async def maybe_collect_due(db: Database, *, fetcher: Fetcher | None = None):
     """到期主动采集；关闭/未到期返回 None，失败留痕不打死 worker。"""

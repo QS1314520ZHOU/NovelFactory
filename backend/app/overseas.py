@@ -19,7 +19,7 @@ from .db import Database, DuplicateKeyError
 from .market_auto import (MarketFetchError, classify_fetch_error,
                           fetch_public_html, parse_ranking_html)
 from .netguard import is_valid_http_url
-from .utils import new_id, now, serialize
+from .utils import new_id, normalize_paragraphs, now, serialize, strip_internal_markers
 
 PLATFORMS = ["KDP", "Webnovel", "Dreame"]
 RATINGS = ["clean", "sweet", "steamy", "explicit"]
@@ -902,7 +902,9 @@ def build_publish_package(work: dict) -> dict:
     # 合规阻断章绝不进发布包正文（只在 blocked_chapters 明示）
     publishable = [c for c in chapters if c["number"] not in blocked]
     manuscript = "\n\n".join(
-        f"{c['title']}\n\n{c['text']}" for c in publishable)
+        f"{strip_internal_markers(c['title'])}\n\n"
+        f"{normalize_paragraphs(strip_internal_markers(c['text'] or ''))}"
+        for c in publishable)
     pkg = {
         "platform": work["platform"],
         "title_candidates": outline.get("title_candidates") or [],

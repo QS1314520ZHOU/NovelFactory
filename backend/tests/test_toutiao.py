@@ -93,13 +93,23 @@ async def test_work_package_and_compliance(api):
 
     async def fake_llm(db_, **kw):
         return {"parsed": {"titles": ["新政策来了", "三点看懂"],
-                           "body": "开头三行。\n\n事件脉络与观点，来源待核实。",
+                           "body": "2027年1月1日，某地发布新政策，补贴标准"
+                                   "提高到每人3000元。\n\n政策覆盖全市12万"
+                                   "居民，自2027年3月1日起执行，申请窗口"
+                                   "设在各街道办事处，首批资金2亿元已到位。符合条件的居民"
+                                   "凭身份证和户口本申请，审核通过后补贴"
+                                   "直接打入社保卡账户，不再发放现金。各街道办事处已公布"
+                                   "咨询电话，行动不便的老人可由社区工作人员"
+                                   "上门代办，首批补贴预计3月底前全部发放到位。",
                            "image_tips": ["用授权图"]}}
 
     work = await tt.create_work(
         db, title="新政策解读", domain="社会", work_type="article",
-        event_title="某地出台新政策引关注", llm_caller=fake_llm)
-    assert work["status"] == "ready"
+        event_title="某地出台新政策引关注",
+        facts="2027年1月1日某地发布新政策，补贴每人3000元，覆盖12万居民，"
+              "2027年3月1日起执行，首批资金2亿元到位。",
+        llm_caller=fake_llm)
+    assert work["status"] == "ready", work.get("blocked_reasons")
     assert work["package"]["body"]
     assert work["package"]["titles"]
     assert "核对" in work["package"]["fact_check_note"]
@@ -109,7 +119,10 @@ async def test_work_package_and_compliance(api):
                            "image_tips": []}}
 
     blocked = await tt.create_work(
-        db, title="爆料稿", work_type="micro", llm_caller=bad_llm)
+        db, title="爆料稿", work_type="micro",
+        facts="2027年1月1日某地发布新政策，补贴每人3000元，覆盖12万居民，"
+              "2027年3月1日起执行，首批资金2亿元到位。",
+        llm_caller=bad_llm)
     assert blocked["status"] == "blocked"
     assert blocked["package"]["body"] == ""
     assert blocked["compliance"]["hits"]

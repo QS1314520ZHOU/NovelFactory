@@ -99,15 +99,19 @@
             <span class="text-muted">{{ w.work_type === 'article' ? '头条文章' : '微头条' }} · {{ w.domain }}</span>
           </div>
           <template v-if="w.status === 'ready'">
-            <div class="text-muted">标题候选：{{ (w.package?.titles || []).join(' / ') }}</div>
-            <div class="toolbar">
-              <el-button size="small" :disabled="!w.package?.body" @click="copyText(w.package?.body || '', '正文已复制')">复制正文</el-button>
-              <el-button size="small" :disabled="!(w.package?.titles || [])[0]" @click="copyText((w.package?.titles || [])[0] || '', '标题已复制')">复制标题</el-button>
+            <div class="text-muted">先复制标题粘到后台标题栏，再复制正文粘到正文区（正文不带标题和结构标签）。</div>
+            <div v-for="(t, i) in (w.package?.titles || [])" :key="i" class="toolbar">
+              <b>{{ t }}</b>
+              <el-button size="small" @click="copyText(t, '标题已复制')">复制这个标题</el-button>
             </div>
+            <div class="toolbar">
+              <el-button size="small" type="primary" :disabled="!w.package?.body" @click="copyText(w.package?.copy_body || w.package?.body || '', '正文已复制')">复制正文</el-button>
+            </div>
+            <div v-if="w.package?.body" class="nf-prose">{{ w.package.body }}</div>
             <div class="text-muted">{{ w.package?.source_note }}</div>
           </template>
           <div v-else class="text-muted">
-            拦截原因：{{ (w.compliance?.hits || []).map((h: any) => h.label).join('；') }}
+            拦截原因：{{ (w.blocked_reasons || []).join('；') || (w.compliance?.hits || []).map((h: any) => h.label).join('；') || '内容不合格，未提供可复制正文' }}
           </div>
         </div>
         <EmptyHint v-if="!loading && !(data?.works || []).length" text="暂无发布包" />
@@ -122,6 +126,11 @@
           <el-select v-model="workForm.domain">
             <el-option v-for="d in data?.all_domains || []" :key="d" :label="d" :value="d" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="来源链接"><el-input v-model="workForm.source_url" maxlength="4096" placeholder="填原文链接，自动抓取正文作事实来源" /></el-form-item>
+        <el-form-item label="来源事实">
+          <el-input v-model="workForm.facts" type="textarea" :rows="5" maxlength="8000"
+            placeholder="粘贴来源原文关键段落：谁、何时、何地、发生了什么、关键数字。只有热点标题写不出具体文章，会被拦截。" />
         </el-form-item>
         <el-form-item label="类型">
           <el-radio-group v-model="workForm.work_type">
@@ -155,7 +164,7 @@ const working = ref(false)
 const workVisible = ref(false)
 const data = ref<any>(null)
 const focus = ref<string[]>([])
-const workForm = reactive({ title: '', event_title: '', domain: '综合', work_type: 'article', source_url: '' })
+const workForm = reactive({ title: '', event_title: '', domain: '综合', work_type: 'article', source_url: '', facts: '' })
 
 async function load() {
   loading.value = true
@@ -188,7 +197,7 @@ async function toggleSource(row: any, enabled: any) {
   catch { /* 拦截器已提示 */ }
 }
 function openNewWork() {
-  Object.assign(workForm, { title: '', event_title: '', domain: '综合', work_type: 'article', source_url: '' })
+  Object.assign(workForm, { title: '', event_title: '', domain: '综合', work_type: 'article', source_url: '', facts: '' })
   workVisible.value = true
 }
 function openWork(row: any, type: string) {
@@ -197,6 +206,7 @@ function openWork(row: any, type: string) {
   workForm.domain = row.domain || '综合'
   workForm.work_type = type
   workForm.source_url = row.source_url || ''
+  workForm.facts = ''
   workVisible.value = true
 }
 async function doWork() {
@@ -204,8 +214,9 @@ async function doWork() {
   if (!workForm.title.trim()) { ElMessage.warning('请填写标题'); return }
   working.value = true
   try {
-    await post('/api/toutiao/works', { ...workForm })
-    ElMessage.success('发布包已生成')
+    const w: any = await post('/api/toutiao/works', { ...workForm })
+    if (w?.status === 'ready') ElMessage.success('发布包已生成')
+    else ElMessage.warning('被拦截：' + ((w?.blocked_reasons || []).join('；') || '请补来源事实'))
     workVisible.value = false
     await load()
   } catch { /* 拦截器已提示 */ } finally { working.value = false }

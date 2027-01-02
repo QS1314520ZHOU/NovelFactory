@@ -336,13 +336,61 @@ def normalize_quotes(text: str) -> str:
                       for seg in (text or "").split("\n"))
 
 
+# 结构/内部标记标签：生成提示词里的结构名被模型抄进正文时剥离。
+# 只认已知内部标签，不动小说正文里合法的【系统】等设定文本。
+_INTERNAL_LABELS = {
+    "标题钩子", "标题", "开头", "开头三行", "导语", "事件脉络", "事件经过",
+    "多方观点", "各方观点", "观点", "影响分析", "影响", "结尾互动", "结尾",
+    "互动", "正文", "大纲", "结构", "钩子", "爽点", "伏笔", "人物设定",
+    "设定", "写作要求", "提示词", "任务", "目标", "背景", "冲突", "转折",
+    "高潮", "铺垫", "起因", "经过", "结果", "总结", "分析", "解读",
+    "要点", "收束", "开场", "第一段", "第二段", "第三段", "第四段", "第五段",
+    "起", "承", "转", "合", "起承转合", "资讯解读", "微头条观点",
+    "短故事素材", "长篇题材", "AI生成", "模型", "字数", "配图建议",
+    "hook", "outline", "structure", "opening", "ending", "summary",
+    "chapter outline", "scene", "beat", "beats", "note", "notes",
+}
+_LABEL_RE = re.compile(r"^\s*(?:【([^】]{1,16})】|\[([^\]]{1,24})\]|\*\*([^*]{1,16})\*\*)\s*[:：]?\s*")
+_PLAIN_LABEL_RE = re.compile(r"^\s*([^\s，。；：:]{2,8})\s*[:：]\s*")
+
+
+def strip_internal_markers(text: str, *, aggressive: bool = False) -> str:
+    """剥离正文里的结构标签与内部标记（发布包/复制正文专用）。
+
+    aggressive=True（头条资讯类）：段首任何【短标签】都剥；
+    默认（小说类）：只剥已知内部标签，保留【系统】等正文设定。
+    整段只有标签的段落整段删除；标签后的正文保留。
+    """
+    out = []
+    for para in split_paragraphs((text or "").replace("\r\n", "\n").replace("\r", "\n")):
+        p = para.strip()
+        for _ in range(3):  # 连续多个标签逐个剥
+            m = _LABEL_RE.match(p)
+            if m:
+                label = next(g for g in m.groups() if g).strip()
+                if aggressive or label in _INTERNAL_LABELS \
+                        or label.lower() in _INTERNAL_LABELS:
+                    p = p[m.end():].strip()
+                    continue
+                break
+            m2 = _PLAIN_LABEL_RE.match(p)
+            if m2 and m2.group(1).strip() in _INTERNAL_LABELS:
+                p = p[m2.end():].strip()
+                continue
+            break
+        if p:
+            out.append(p)
+    return "\n\n".join(out)
+
+
 def normalize_paragraphs(text: str) -> str:
     """发布格式规范化：段间空行 + 直引号转中文引号，只动空白/标点不动内容。
 
     模型常以单换行分段，粘贴到番茄作家后台会被合并成大段；
-    单换行/多空行/CRLF/段首尾空白一律归一为段间一个空行。
+    单换行/多空行/CRLF/段首尾空白一律归一为段间一个空行；
+    已知结构/内部标签（【标题钩子】等）一并剥离，不进发布正文。
     """
-    body = "\n\n".join(split_paragraphs((text or "").replace("\r\n", "\n").replace("\r", "\n")))
+    body = strip_internal_markers(text or "")
     return normalize_quotes(body)
 
 

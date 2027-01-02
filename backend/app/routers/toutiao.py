@@ -34,6 +34,7 @@ class WorkIn(BaseModel):
     work_type: str = "article"
     event_title: str = Field(default="", max_length=500)
     source_url: str = Field(default="", max_length=4096)
+    facts: str = Field(default="", max_length=8000)
 
 
 @router.get("/overview")
@@ -91,8 +92,8 @@ async def create_work(payload: WorkIn, db: Database = Depends(get_db)):
         work = await tt.create_work(
             db, title=payload.title, domain=payload.domain,
             work_type=payload.work_type, event_title=payload.event_title,
-            source_url=payload.source_url)
+            source_url=payload.source_url, facts=payload.facts)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ok(work, "发布包已生成" if work["status"] == "ready"
-              else "发布包被合规拦截，请修改后重试")
+              else "发布包被拦截：" + "；".join(work.get("blocked_reasons") or ["请补来源事实后重试"]))
