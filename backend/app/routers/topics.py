@@ -6,6 +6,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from .. import toutiao as tt
 from ..agents import adopt_topic, topic_agent
 from ..attribution import ensure_attribution
 from ..db import Database
@@ -146,6 +147,12 @@ async def adopt(topic_id: str, payload: AdoptIn, db: Database = Depends(get_db))
     cand = await db.col("topic_candidates").find_one({"_id": topic_id})
     if not cand:
         raise HTTPException(status_code=404, detail="候选题材不存在")
+    if tt.is_hotspot_candidate(cand):
+        # Qin 定版：新闻热点只写微头条/文章，不采用建长篇
+        raise HTTPException(
+            status_code=400,
+            detail="新闻热点请到头条模块写微头条/文章，不能采用建长篇；"
+                   "长篇/短故事只收小说题材选题")
     if cand.get("status") == "rejected":
         raise HTTPException(status_code=400, detail="该方向未进入前 3 名，不能直接采用；请重新选题或先将其选入策划")
     try:

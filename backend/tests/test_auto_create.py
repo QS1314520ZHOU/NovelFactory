@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.auto_create import maybe_auto_create
+from app.auto_create import candidate_route, maybe_auto_create
 from app.config import DEFAULT_SETTINGS
 from app.utils import new_id, now
 from helpers import data
@@ -121,28 +121,78 @@ async def _toutiao_candidate(db, type_key, label, *, score=95):
 
 
 async def test_toutiao_topics_routed_by_type(api):
-    """微头条/资讯只留头条、短素材只落候选不生成、长篇题材进长篇。"""
+    """热点四类（含存量短素材/长篇题材）一律只留头条，绝不建短故事/长篇。"""
     db = api["db"]
     await db.set_setting("auto_create_from_topics", True)
     await db.set_setting("auto_create_max_per_run", 5)
-    micro = await _toutiao_candidate(db, "micro_opinion", "微头条观点")
-    news = await _toutiao_candidate(db, "news_analysis", "资讯解读")
-    material = await _toutiao_candidate(db, "short_story_material",
-                                        "短故事素材")
-    long_t = await _toutiao_candidate(db, "long_novel_topic", "长篇题材")
-    created = await maybe_auto_create(
-        db, [micro["_id"], news["_id"], material["_id"], long_t["_id"]])
-    # 只有长篇题材被创建；短故事列表零污染、无生成任务
-    assert [c["kind"] for c in created] == ["long"]
+    cands = [
+        await _toutiao_candidate(db, "micro_opinion", "微头条观点"),
+        await _toutiao_candidate(db, "news_analysis", "资讯解读"),
+        await _toutiao_candidate(db, "short_story_material", "短故事素材"),
+        await _toutiao_candidate(db, "long_novel_topic", "长篇题材"),
+    ]
+    created = await maybe_auto_create(db, [c["_id"] for c in cands])
+    assert created == []
     assert await db.col("short_stories").count_documents({}) == 0
-    assert await db.col("agent_tasks").count_documents(
-        {"task_type": "write_short_story"}) == 0
-    for cand, route in ((micro, "toutiao"), (news, "toutiao"),
-                        (material, "short_candidate")):
+    assert await db.col("projects").count_documents({}) == 0
+    assert await db.col("agent_tasks").count_documents({}) == 0
+    for cand in cands:
         doc = await db.col("topic_candidates").find_one({"_id": cand["_id"]})
         assert doc["status"] == "candidate"  # 只落候选，未被采用生成
-        assert doc["routed_to"] == route
+        assert doc["routed_to"] == "toutiao"
         assert "short_story_id" not in doc
+        assert "auto_create_claimed_at" not in doc
+
+
+def test_candidate_route_hotspot_signals():
+    """热点各信号全 toutiao；非热点小说市场候选维持可扩展性分流。"""
+    base = {"source": "市场研究", "title": "账房弟子翻盘记",
+            "scores": {"expandability": 85}}
+    assert candidate_route(base) == "long"
+    assert candidate_route({**base, "scores": {"expandability": 40}}) == "short"
+    assert candidate_route({**base, "scores": {}}) == "short"
+    hotspot_variants = [
+        {"source": "头条热点"},
+        {"source": "热点资讯"},
+        {"source": "今日头条"},
+        {"toutiao_type": "micro_opinion"},
+        {"toutiao_type": "news_analysis"},
+        {"toutiao_type": "short_story_material"},
+        {"toutiao_type": "long_novel_topic"},
+        {"title": "【微头条观点】小米SU7"},
+        {"title": "【资讯解读】小米SU7"},
+        {"title": "【短故事素材】金正恩"},
+        {"title": "【长篇题材】小米SU7"},
+        {"evidence": {"event_title": "小米SU7发布"}},
+        {"toutiao_dedupe_key": "abc"},
+    ]
+    for variant in hotspot_variants:
+        # 即使可扩展性低（旧分流会建短故事）也一律 toutiao
+        cand = {**base, "scores": {"expandability": 10}, **variant}
+        assert candidate_route(cand) == "toutiao", variant
+
+
+async def test_partial_claimed_hotspot_released_not_resumed(api):
+    """partial 续做拦截：已认领热点候选释放认领标 routed_to，不续建。"""
+    db = api["db"]
+    await db.set_setting("auto_create_from_topics", True)
+    await db.set_setting("auto_create_max_per_run", 5)
+    for kind in ("short", "long"):
+        cand = await _toutiao_candidate(db, "short_story_material",
+                                        "短故事素材")
+        await db.col("topic_candidates").update_one(
+            {"_id": cand["_id"]},
+            {"$set": {"auto_create_claimed_at": now(),
+                      "auto_created_kind": kind,
+                      "auto_create_error": "旧分流误认领后失败"}})
+        assert await maybe_auto_create(db, [cand["_id"]]) == []
+        doc = await db.col("topic_candidates").find_one({"_id": cand["_id"]})
+        assert doc["routed_to"] == "toutiao"
+        assert "auto_create_claimed_at" not in doc
+        assert "auto_created_kind" not in doc
+        assert "auto_create_error" not in doc
+    assert await db.col("short_stories").count_documents({}) == 0
+    assert await db.col("projects").count_documents({}) == 0
 
 
 async def test_auto_create_cap_strict(api):
@@ -199,3 +249,99 @@ async def test_cleanup_miscreated_toutiao_stories(api):
     listed = data(await client.get(base + "/short-stories"))
     ids = {i["id"] for i in listed["items"]}
     assert stories[1] not in ids and "story_manual" in ids
+
+
+async def test_migrate_miscreated_to_toutiao(api):
+    """存量误建迁移：建头条作品+原稿归档不删+候选解除+幂等+已投稿不迁。"""
+    db, client, base = api["db"], api["client"], api["api"]
+    micro_cand = await _toutiao_candidate(db, "micro_opinion", "微头条观点")
+    material_cand = await _toutiao_candidate(db, "short_story_material",
+                                             "短故事素材")
+    stories = {}
+    specs = [
+        # (key, title, status, submission, candidate, content, synopsis)
+        ("micro", "【微头条观点】小米SU7进了短故事列表", "eliminated",
+         "not_submitted", micro_cand, "观点正文：先看清这三点。", ""),
+        ("material", "【短故事素材】金正恩", "failed",
+         "not_submitted", material_cand, "", "热点梗概：围绕事件做解读。"),
+        ("submitted", "【微头条观点】已投稿热点", "ready",
+         "submitted", None, "已投稿正文", ""),
+        ("prefix_only", "【短故事素材】小米SU7", "eliminated",
+         "not_submitted", None, "无候选关联的误建正文", ""),
+    ]
+    for key, title, status, sub, cand, content, synopsis in specs:
+        sid = new_id("story_")
+        stories[key] = sid
+        await db.col("short_stories").insert_one({
+            "_id": sid, "title": title, "status": status,
+            "submission_status": sub, "source": "auto_create",
+            "topic_candidate_id": cand["_id"] if cand else None,
+            "topic_snapshot": ({"candidate_id": cand["_id"],
+                                "source": "头条热点", "title": title}
+                               if cand else None),
+            "content": content, "synopsis": synopsis, "premise": synopsis,
+            "genre": "科技", "created_at": now(), "updated_at": now()})
+        if cand:
+            await db.col("topic_candidates").update_one(
+                {"_id": cand["_id"]}, {"$set": {"short_story_id": sid}})
+    # 清单含已淘汰/失败未投稿稿，不含已投稿
+    got = data(await client.get(base + "/short-stories/auto-created-toutiao"))
+    assert {i["id"] for i in got["items"]} == {
+        stories["micro"], stories["material"], stories["prefix_only"]}
+    ids = [stories["micro"], stories["material"], stories["prefix_only"],
+           stories["submitted"]]
+    r = await client.post(base + "/short-stories/auto-created-toutiao/cleanup",
+                          json={"story_ids": ids,
+                                "action": "migrate_toutiao", "confirm": True})
+    assert r.status_code == 200, r.text
+    res = data(r)
+    assert set(res["done"]) == set(ids[:3])
+    assert res["skipped"] == [stories["submitted"]]
+    assert {m["story_id"] for m in res["migrated"]} == set(ids[:3])
+    works = {w["migrated_from_story_id"]: w async for w in
+             db.col("toutiao_works").find({})}
+    assert set(works) == set(ids[:3])  # 已投稿不迁、无多建
+    micro_work = works[stories["micro"]]
+    assert micro_work["work_type"] == "micro"  # 微头条观点→微头条
+    assert micro_work["title"] == "小米SU7进了短故事列表"  # 去前缀
+    assert micro_work["event_title"] == "小米SU7进了短故事列表"
+    assert micro_work["status"] == "ready"
+    assert "观点正文" in micro_work["package"]["body"]
+    assert micro_work["package"]["titles"]
+    assert "短故事误建迁移" in micro_work["package"]["source_note"]
+    material_work = works[stories["material"]]
+    assert material_work["work_type"] == "article"  # 其余→文章
+    assert material_work["title"] == "金正恩"
+    assert "热点梗概" in material_work["package"]["body"]  # 无正文用梗概
+    assert works[stories["prefix_only"]]["work_type"] == "article"
+    # 原稿归档不删
+    for key in ("micro", "material", "prefix_only"):
+        doc = await db.col("short_stories").find_one({"_id": stories[key]})
+        assert doc is not None and doc["status"] == "archived"
+    submitted = await db.col("short_stories").find_one(
+        {"_id": stories["submitted"]})
+    assert submitted["status"] == "ready"
+    # 候选解除短故事关联并标 routed_to=toutiao
+    for cand in (micro_cand, material_cand):
+        doc = await db.col("topic_candidates").find_one({"_id": cand["_id"]})
+        assert "short_story_id" not in doc
+        assert doc["routed_to"] == "toutiao"
+    # 幂等：重复迁移不重复建作品
+    r = await client.post(base + "/short-stories/auto-created-toutiao/cleanup",
+                          json={"story_ids": ids[:3],
+                                "action": "migrate_toutiao", "confirm": True})
+    assert set(data(r)["done"]) == set(ids[:3])
+    assert await db.col("toutiao_works").count_documents({}) == 3
+    # 迁移后清单清空（原稿已归档）
+    got = data(await client.get(base + "/short-stories/auto-created-toutiao"))
+    assert got["items"] == []
+
+
+async def test_adopt_hotspot_candidate_blocked(api):
+    """选题池手动采用热点候选建长篇同样硬拦。"""
+    db, client, base = api["db"], api["client"], api["api"]
+    cand = await _toutiao_candidate(db, "long_novel_topic", "长篇题材")
+    r = await client.post(base + f"/topics/{cand['_id']}/adopt", json={})
+    assert r.status_code == 400, r.text
+    assert "头条模块" in r.json()["detail"]
+    assert await db.col("projects").count_documents({}) == 0

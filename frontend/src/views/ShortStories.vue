@@ -72,20 +72,38 @@
             <div v-if="wordsWarning(row)" class="ss-warn">{{ wordsWarning(row) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="生成状态" width="130">
+        <el-table-column label="生成状态" width="205">
           <template #default="{ row }">
             <StatusTag :value="row.status" :labels="SHORT_STORY_STATUS_LABELS" />
-            <el-tag v-if="isEliminated(row) && row.status !== 'eliminated'" size="small" type="danger" style="margin-left: 4px">
+            <el-tag
+              v-if="isEliminated(row) && row.status !== 'eliminated' && row.status !== 'failed'"
+              size="small"
+              type="danger"
+              style="margin-left: 4px"
+            >
               已淘汰
             </el-tag>
             <el-tag v-if="row.elimination_recovery && row.status === 'ready'" size="small" type="success" style="margin-left: 4px">
               复核恢复
             </el-tag>
-            <div v-if="qualityScoreOf(row) != null" class="text-muted">
-              质量分 {{ qualityScoreOf(row) }} / 投稿线 {{ passScoreOf(row) }}
-              <el-tag size="small" :type="qualityScoreOf(row)! >= passScoreOf(row) ? 'success' : 'danger'">
-                {{ qualityScoreOf(row)! >= passScoreOf(row) ? '达标' : '未达标' }}
+            <div v-if="qualityScoreOf(row) != null || reviewTotalOf(row) != null" class="text-muted ss-score-line">
+              <span v-if="qualityScoreOf(row) != null">投稿质量 {{ qualityScoreOf(row) }} / 投稿线 {{ passScoreOf(row) }}</span>
+              <el-tag size="small" :type="gatePassed(row) ? 'success' : 'danger'">
+                {{ gatePassed(row) ? '达标' : '未达标' }}
               </el-tag>
+            </div>
+            <div v-if="reviewTotalOf(row) != null" class="text-muted ss-score-line">
+              严格审核 {{ reviewTotalOf(row) }}
+            </div>
+            <div
+              v-if="row.status !== 'failed' && isEliminated(row) && blockingReasonOf(row)"
+              class="ss-reason"
+              :title="blockingReasonOf(row)"
+            >
+              {{ blockingReasonOf(row) }}
+            </div>
+            <div v-if="row.status === 'failed'" class="ss-reason" :title="failureReasonOf(row)">
+              生成失败{{ failureReasonOf(row) ? '：' + failureReasonOf(row) : '' }}
             </div>
           </template>
         </el-table-column>
@@ -97,21 +115,33 @@
         <el-table-column label="更新时间" width="165">
           <template #default="{ row }">{{ fmtTime(row.updated_at || row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="230" fixed="right">
+        <el-table-column label="操作" width="290" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
-            <el-button
-              size="small"
-              type="success"
-              text
-              :disabled="isActive(row.status)"
-              :loading="generatingId === idOf(row)"
-              @click="generate(row)"
-            >
-              {{ row.status === 'ready' || row.actual_words ? '重新生成' : '生成' }}
-            </el-button>
-            <el-button size="small" text @click="openEdit(row)">编辑</el-button>
-            <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+            <div class="ss-ops">
+              <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
+              <el-button
+                v-if="canRework(row)"
+                size="small"
+                type="warning"
+                text
+                :loading="reworkingId === idOf(row)"
+                @click="rework(row)"
+              >
+                一键返工
+              </el-button>
+              <el-button
+                size="small"
+                :type="canRework(row) ? '' : 'success'"
+                text
+                :disabled="isActive(row.status) || reworkingId === idOf(row)"
+                :loading="generatingId === idOf(row)"
+                @click="generate(row)"
+              >
+                {{ row.status === 'ready' || row.actual_words ? '重新生成' : '生成' }}
+              </el-button>
+              <el-button size="small" text @click="openEdit(row)">编辑</el-button>
+              <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -231,14 +261,23 @@
         <template v-if="detail">
           <div class="toolbar ss-actions">
             <StatusTag :value="detail.status" :labels="SHORT_STORY_STATUS_LABELS" />
-            <el-tag v-if="qualityInfo.eliminated && detail.status !== 'eliminated'" size="small" type="danger">已淘汰</el-tag>
+            <el-tag v-if="qualityInfo.eliminated && detail.status !== 'eliminated' && detail.status !== 'failed'" size="small" type="danger">已淘汰</el-tag>
             <StatusTag :value="detail.submission_status || 'not_submitted'" :labels="SUBMISSION_STATUS_LABELS" />
             <el-tag size="small" :type="tierBadge(detail).type">{{ tierBadge(detail).text }}</el-tag>
             <span class="spacer-flex" />
             <el-button
+              v-if="canRework(detail)"
               size="small"
-              type="success"
-              :disabled="isActive(detail.status)"
+              type="warning"
+              :loading="reworkingId === idOf(detail)"
+              @click="rework(detail)"
+            >
+              一键返工
+            </el-button>
+            <el-button
+              size="small"
+              :type="canRework(detail) ? '' : 'success'"
+              :disabled="isActive(detail.status) || reworkingId === idOf(detail)"
               :loading="generatingId === idOf(detail)"
               @click="generate(detail)"
             >
@@ -256,8 +295,9 @@
             type="error"
             :closable="false"
             show-icon
+            class="ss-wrap-alert"
             style="margin-bottom: 12px"
-            :title="`生成失败${detail.error || detail.last_error ? '：' + (detail.error || detail.last_error) : ''}，可点击重新生成`"
+            :title="`生成失败${failureReasonOf(detail) ? '：' + failureReasonOf(detail) : ''}。${canRework(detail) ? '可点击「一键返工」保留大纲与正文、按阻断原因返工重试，也可重新生成' : '可点击重新生成重试'}`"
           />
           <el-alert
             v-if="detail.elimination_recovery && detail.status === 'ready'"
@@ -268,12 +308,13 @@
             :title="`已复核恢复可投稿：${detail.elimination_recovery.note || '投稿线调整后按已落库审查数据复核达标'}（未重新生成）`"
           />
           <el-alert
-            v-if="qualityInfo.eliminated"
+            v-if="qualityInfo.eliminated && detail.status !== 'failed'"
             type="error"
             :closable="false"
             show-icon
+            class="ss-wrap-alert"
             style="margin-bottom: 12px"
-            :title="`该短故事已被淘汰${qualityInfo.reason ? '：' + qualityInfo.reason : ''}，可修改梗概后重新生成`"
+            :title="`该短故事已被淘汰${qualityInfo.reason ? '：' + qualityInfo.reason : ''}。${canRework(detail) ? '可点击「一键返工」保留大纲与正文、按上述阻断原因返工（会消耗模型调用），无需修改梗概从头重新生成' : '可修改梗概后重新生成'}`"
           />
           <el-alert
             v-else-if="detailWordsAlert"
@@ -309,22 +350,30 @@
               {{ detail.actual_words != null ? fmtNum(detail.actual_words) + '字' : '尚未生成' }}
             </el-descriptions-item>
             <el-descriptions-item label="投稿质量分">
-              <template v-if="qualityInfo.score != null">
-                <b>{{ qualityInfo.score }}</b> 分
-                <el-tag size="small" :type="qualityInfo.score >= qualityInfo.passScore ? 'success' : 'danger'" style="margin-left: 6px">
-                  {{ qualityInfo.score >= qualityInfo.passScore ? '达标' : '未达标' }}
+              <template v-if="qualityInfo.score != null || qualityInfo.reviewTotal != null">
+                <template v-if="qualityInfo.score != null">
+                  <b>{{ qualityInfo.score }}</b> 分
+                </template>
+                <el-tag size="small" :type="qualityInfo.gatePassed ? 'success' : 'danger'" style="margin-left: 6px">
+                  {{ qualityInfo.gatePassed ? '达标' : '未达标' }}
                 </el-tag>
                 <span class="text-muted"> · 投稿线 {{ qualityInfo.passScore }} 分</span>
                 <span v-if="qualityInfo.grade" class="text-muted">（{{ qualityInfo.grade }}）</span>
+                <div v-if="qualityInfo.reviewTotal != null" class="text-muted ss-score-line">
+                  严格审核 {{ qualityInfo.reviewTotal }} 分
+                </div>
               </template>
               <span v-else class="text-muted">未评估（投稿线 {{ qualityInfo.passScore }} 分）</span>
+              <div v-if="qualityInfo.blockingReason" class="ss-blocking-detail">
+                未达标原因：{{ qualityInfo.blockingReason }}
+              </div>
             </el-descriptions-item>
             <el-descriptions-item label="淘汰状态">
-              <el-tag v-if="qualityInfo.eliminated" size="small" type="danger">已淘汰</el-tag>
+              <el-tag v-if="detail.status === 'failed'" size="small" type="danger">生成失败</el-tag>
+              <el-tag v-else-if="qualityInfo.eliminated" size="small" type="danger">已淘汰</el-tag>
               <el-tag v-else-if="detail.elimination_recovery" size="small" type="success">复核恢复可投稿</el-tag>
               <el-tag v-else size="small" type="success">未淘汰</el-tag>
-              <span v-if="qualityInfo.reason" class="text-muted" style="margin-left: 8px">{{ qualityInfo.reason }}</span>
-              <span v-else-if="detail.elimination_recovery?.note" class="text-muted" style="margin-left: 8px">{{ detail.elimination_recovery.note }}</span>
+              <span v-if="detail.elimination_recovery?.note" class="text-muted" style="margin-left: 8px">{{ detail.elimination_recovery.note }}</span>
             </el-descriptions-item>
             <el-descriptions-item v-if="metricsInfo" label="数据复盘" :span="descColumn">
               阅读量 {{ metricsInfo.reads != null ? fmtNum(metricsInfo.reads) : '—' }} ·
@@ -706,7 +755,7 @@
       </div>
     </el-drawer>
     <el-dialog v-model="cleanupVisible" title="清理头条误建短故事" width="min(720px, 94vw)">
-      <p class="text-muted">以下为头条选题被自动建成短故事且未投稿的存量稿。勾选后批量删除或归档；已投稿稿不在清单内。</p>
+      <p class="text-muted">新闻热点应写微头条/文章，不应写短故事。以下为热点误建的短故事存量稿（含已淘汰/失败、未投稿）。勾选后可一键迁移到头条模块（原稿归档不删，迁移后到头条模块查看），也可批量归档或删除；已投稿稿不在清单内。</p>
       <el-table :data="cleanupItems" v-loading="cleanupLoading" @selection-change="(rows: any[]) => cleanupSelected = rows" max-height="420" empty-text="没有头条误建的短故事">
         <el-table-column type="selection" width="45" />
         <el-table-column label="标题" min-width="240" prop="title" show-overflow-tooltip />
@@ -717,6 +766,7 @@
       </el-table>
       <template #footer>
         <el-button @click="cleanupVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="!cleanupSelected.length || cleaning" :loading="cleaning" @click="doCleanup('migrate_toutiao')">一键迁移到头条</el-button>
         <el-button :disabled="!cleanupSelected.length || cleaning" :loading="cleaning" @click="doCleanup('archive')">批量归档</el-button>
         <el-button type="danger" :disabled="!cleanupSelected.length || cleaning" :loading="cleaning" @click="doCleanup('delete')">批量删除</el-button>
       </template>
@@ -803,15 +853,21 @@ async function doCleanup(action: string) {
   if (cleaning.value || !cleanupSelected.value.length) return
   const n = cleanupSelected.value.length
   try {
+    const confirmText = action === 'migrate_toutiao'
+      ? `确认把选中的 ${n} 篇热点误建短故事迁移到头条模块？迁移后在头条模块生成微头条/文章，原稿归档不删除，请到头条模块查看。`
+      : `确认${action === 'delete' ? '删除' : '归档'}选中的 ${n} 篇热点误建短故事？`
     await ElMessageBox.confirm(
-      `确认${action === 'delete' ? '删除' : '归档'}选中的 ${n} 篇头条误建短故事？`,
-      '批量清理', { type: 'warning', confirmButtonText: '确认清理', cancelButtonText: '取消' })
+      confirmText,
+      action === 'migrate_toutiao' ? '迁移到头条' : '批量清理',
+      { type: 'warning', confirmButtonText: action === 'migrate_toutiao' ? '确认迁移' : '确认清理', cancelButtonText: '取消' })
   } catch { return }
   cleaning.value = true
   try {
     const r: any = await post('/api/short-stories/auto-created-toutiao/cleanup', {
       story_ids: cleanupSelected.value.map((x: any) => x.id), action, confirm: true })
-    ElMessage.success(`已清理 ${(r?.done || []).length} 篇`)
+    ElMessage.success(action === 'migrate_toutiao'
+      ? `已迁移 ${(r?.done || []).length} 篇到头条模块，原稿已归档，请到头条模块查看`
+      : `已清理 ${(r?.done || []).length} 篇`)
     cleanupVisible.value = false
     cleanupSelected.value = []
     await load()
@@ -1056,6 +1112,7 @@ const previewVersion = ref<any>(null)
 const pkg = ref<any>(null)
 const packageLoading = ref(false)
 const generatingId = ref('')
+const reworkingId = ref('')
 const submissionSaving = ref(false)
 const submissionForm = reactive<{
   submission_status: string
@@ -1115,19 +1172,70 @@ function isEliminated(row: any): boolean {
   return !!(raw && typeof raw === 'object' && (raw.eliminated === true || raw.is_eliminated === true || raw.status === 'eliminated'))
 }
 
+/** 严格审核总分（后端 review_total）；缺失返回 null，不编造 */
+function reviewTotalOf(row: any): number | null {
+  const v = row?.review_total
+  return v != null && v !== '' && !isNaN(Number(v)) ? Number(v) : null
+}
+
+/**
+ * 是否真正达标：只认后端 gate_passed（投稿质量分过线但严格审核/硬伤未过仍是未达标）。
+ * 旧数据未带该字段时才兜底按质量分推导，且淘汰/失败永不算达标。
+ */
+function gatePassed(row: any): boolean {
+  if (typeof row?.gate_passed === 'boolean') return row.gate_passed
+  const score = qualityScoreOf(row)
+  return score != null && score >= passScoreOf(row) && !isEliminated(row) && row?.status !== 'failed'
+}
+
+/** 阻断（未达标/淘汰）原因人话：优先后端 blocking_reason(s)，旧数据兜底淘汰原因 */
+function blockingReasonOf(row: any): string {
+  if (typeof row?.blocking_reason === 'string' && row.blocking_reason.trim()) return row.blocking_reason.trim()
+  if (Array.isArray(row?.blocking_reasons)) {
+    const joined = row.blocking_reasons.map((r: any) => String(r ?? '').trim()).filter(Boolean).join('；')
+    if (joined) return joined
+  }
+  if (typeof row?.elimination_reason === 'string' && row.elimination_reason.trim()) return row.elimination_reason.trim()
+  if (Array.isArray(row?.elimination_diagnosis)) {
+    return row.elimination_diagnosis.map((r: any) => String(r ?? '').trim()).filter(Boolean).join('；')
+  }
+  return ''
+}
+
+/** 生成失败原因（与淘汰区分，不混称淘汰） */
+function failureReasonOf(row: any): string {
+  const v = row?.error || row?.last_error || ''
+  return typeof v === 'string' ? v.trim() : String(v)
+}
+
+/**
+ * 能否一键返工：淘汰/失败且后端 can_rework 为真；
+ * 旧数据未带该字段时以已有正文字数兜底，后端明确为假则不显示。
+ */
+function canRework(row: any): boolean {
+  if (!row || isActive(row.status)) return false
+  if (row.status !== 'eliminated' && row.status !== 'failed' && !isEliminated(row)) return false
+  if (typeof row.can_rework === 'boolean') return row.can_rework
+  return Number(row.actual_words) > 0
+}
+
 const qualityInfo = computed(() => {
   const d = detail.value
   const raw = d?.submission_quality
   const obj = raw && typeof raw === 'object' ? raw : {}
+  const blockingReason = blockingReasonOf(d)
   return {
     score: qualityScoreOf(d),
+    reviewTotal: reviewTotalOf(d),
+    gatePassed: gatePassed(d),
+    blockingReason,
     passScore: passScoreOf(d),
     grade: obj.grade || obj.level || obj.rating || '',
-    eliminated: isEliminated(d),
-    reason: d?.elimination_reason
-      || (d?.elimination_diagnosis || []).join('；')
+    // 生成失败与淘汰分开说：失败行不再标淘汰
+    eliminated: isEliminated(d) && d?.status !== 'failed',
+    reason: blockingReason
       || [...(obj.elimination_reasons || []), ...(d?.elimination?.reasons || [])]
-        .map((r: any) => r?.label || r?.code).filter(Boolean)
+        .map((r: any) => r?.label).filter(Boolean)
         .filter((v: string, i: number, a: string[]) => a.indexOf(v) === i).join('；')
       || obj.reason || '',
   }
@@ -1389,9 +1497,9 @@ async function fetchDetail(id: string, silent = false): Promise<any> {
         ElMessage.success(`《${story.title || '短故事'}》生成完成，可查看正文与投稿包`)
         loadPackage(true)
       } else if (story.status === 'failed') {
-        ElMessage.error(`《${story.title || '短故事'}》生成失败，可重新生成`)
+        ElMessage.error(`《${story.title || '短故事'}》生成失败，可一键返工或重新生成`)
       } else if (story.status === 'eliminated') {
-        ElMessage.warning(`《${story.title || '短故事'}》已被淘汰，可查看质量分后修改重新生成`)
+        ElMessage.warning(`《${story.title || '短故事'}》已被淘汰，可查看未达标原因后一键返工`)
       }
     }
   }
@@ -1445,10 +1553,21 @@ async function loadPackage(silent = false) {
   }
 }
 
-/* ---------------- 生成 / 删除 / 投稿回填 ---------------- */
+/* ---------------- 生成 / 一键返工 / 删除 / 投稿回填 ---------------- */
+/** 已排队后同步列表与详情状态，生成与一键返工共用同一流程 */
+async function afterQueued(id: string) {
+  if (detail.value && idOf(detail.value) === id) detail.value = { ...detail.value, status: 'queued' }
+  const listRow = items.value.find((x) => idOf(x) === id)
+  if (listRow) listRow.status = 'queued'
+  await load(true)
+  if (drawerVisible.value && detail.value && idOf(detail.value) === id) {
+    await fetchDetail(id, true).catch(() => undefined)
+  }
+}
+
 async function generate(row: any, skipConfirm = false) {
   const id = idOf(row)
-  if (!id || generatingId.value === id) return
+  if (!id || generatingId.value === id || reworkingId.value === id) return
   if (!skipConfirm && (row?.status === 'ready' || contentOf(row) || row?.actual_words)) {
     try {
       await ElMessageBox.confirm(
@@ -1464,17 +1583,38 @@ async function generate(row: any, skipConfirm = false) {
   try {
     await post(`/api/short-stories/${id}/generate`)
     ElMessage.success('已排队生成，进度会自动刷新')
-    if (detail.value && idOf(detail.value) === id) detail.value = { ...detail.value, status: 'queued' }
-    const listRow = items.value.find((x) => idOf(x) === id)
-    if (listRow) listRow.status = 'queued'
-    await load(true)
-    if (drawerVisible.value && detail.value && idOf(detail.value) === id) {
-      await fetchDetail(id, true).catch(() => undefined)
-    }
+    await afterQueued(id)
   } catch (e) {
     /* 拦截器已提示 */
   } finally {
     generatingId.value = ''
+    ensurePolling()
+  }
+}
+
+/** 一键返工：保留大纲与正文，按阻断原因返工，不从头重新生成 */
+async function rework(row: any) {
+  const id = idOf(row)
+  if (!id || reworkingId.value === id || generatingId.value === id || isActive(row?.status)) return
+  const reason = blockingReasonOf(row) || (row?.status === 'failed' ? failureReasonOf(row) : '')
+  try {
+    await ElMessageBox.confirm(
+      `一键返工将保留现有大纲与正文，按阻断原因返工${reason ? `（${reason}）` : ''}，不从头重新生成。返工会消耗模型调用，确认继续？`,
+      '一键返工',
+      { type: 'warning', confirmButtonText: '开始返工', cancelButtonText: '取消' },
+    )
+  } catch (e) {
+    return
+  }
+  reworkingId.value = id
+  try {
+    await post(`/api/short-stories/${id}/rework`)
+    ElMessage.success('已排队返工，进度会自动刷新')
+    await afterQueued(id)
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    reworkingId.value = ''
     ensurePolling()
   }
 }
@@ -1609,8 +1749,8 @@ async function pollTick() {
     } else if (prevListActive.length && !items.value.some((x) => isActive(x.status))) {
       const finished = items.value.find((x) => prevListActive.includes(idOf(x)))
       if (finished?.status === 'ready') ElMessage.success(`《${finished.title || '短故事'}》生成完成`)
-      else if (finished?.status === 'failed') ElMessage.error(`《${finished.title || '短故事'}》生成失败，可重新生成`)
-      else if (finished?.status === 'eliminated') ElMessage.warning(`《${finished.title || '短故事'}》已被淘汰，可查看质量分后修改重新生成`)
+      else if (finished?.status === 'failed') ElMessage.error(`《${finished.title || '短故事'}》生成失败，可一键返工或重新生成`)
+      else if (finished?.status === 'eliminated') ElMessage.warning(`《${finished.title || '短故事'}》已被淘汰，可查看未达标原因后一键返工`)
     }
   } finally {
     polling = false
@@ -1639,6 +1779,48 @@ onBeforeUnmount(() => {
   color: #e6a23c;
   font-size: 13px;
   margin-top: 2px;
+}
+.ss-score-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  word-break: break-word;
+}
+.ss-reason {
+  color: #c92a2a;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-top: 4px;
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.ss-blocking-detail {
+  color: #c92a2a;
+  line-height: 1.6;
+  margin-top: 4px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.ss-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ss-ops .el-button {
+  margin-left: 0;
+  padding: 4px 6px;
+}
+.ss-wrap-alert :deep(.el-alert__title) {
+  line-height: 1.6;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .ss-actions {
   flex-wrap: wrap;

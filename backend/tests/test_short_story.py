@@ -300,6 +300,8 @@ async def test_below_line_rework_then_eliminated(api):
     assert detail["elimination"]["pass_score"] == 88
     assert detail["elimination"]["reasons"]
     assert detail["submission_quality"]["passed"] is False
+    # auto_selected 落库含连续性计数（与 critical_count 对齐）
+    assert "continuity_major_count" in detail["auto_selected"]
     assert len(detail["versions"]) >= 2  # 返工产生新版本后才淘汰
     pkg = data(await api["client"].get(
         api["api"] + f"/short-stories/{sid}/submission-package"))
@@ -793,6 +795,9 @@ def test_reevaluate_eliminated_pure_gate():
     no_score = _eliminated_doc("s10")
     no_score["submission_quality"] = None
     no_score["elimination"] = None
+    no_score["auto_selected"]["metrics"] = None
+    no_score["auto_selected"]["total"] = None
+    no_score["reviews"] = []
     assert ss.reevaluate_eliminated_story(no_score) is None
     assert ss.reevaluate_eliminated_story(
         _eliminated_doc("s11", content="")) is None
@@ -941,3 +946,370 @@ async def test_eliminated_882_with_hard_shows_specific_reason(api):
                           review_total=87.5)
     diag = ss.elimination_diagnosis(doc)
     assert any("严格审核总分87.5" in d for d in diag)
+
+
+# ---------- 存量自愈扩围：数据源并集/字符串原因/版本正文/状态不一致 ----------
+def test_reevaluate_metrics_union_sources():
+    # metrics 只在 auto_selected：其余来源全空仍可复核恢复
+    only_auto = _eliminated_doc("u1", score=89.8, review_total=89.8)
+    only_auto["submission_quality"] = None
+    only_auto["elimination"] = None
+    only_auto["reviews"] = []
+    assert ss.reevaluate_eliminated_story(only_auto) is not None
+    # metrics 只在与当前版本匹配的 review
+    only_review = _eliminated_doc("u2", score=89.8, review_total=89.8)
+    metrics = only_review["submission_quality"]
+    only_review["submission_quality"] = None
+    only_review["elimination"] = None
+    only_review["auto_selected"] = None
+    only_review["reviews"] = [
+        {"round": 4, "version_number": 1, "passed": False,
+         "metrics": metrics}]
+    assert ss.reevaluate_eliminated_story(only_review) is not None
+    # review 版本未知取最新一条
+    only_review["reviews"] = [
+        {"round": 3, "passed": False,
+         "metrics": {**metrics, "score": 80.0, "submission_score": 80.0,
+                     "review_total": 80.0}},
+        {"round": 4, "passed": False, "submission_quality": metrics}]
+    assert ss.reevaluate_eliminated_story(only_review) is not None
+    # review 版本与当前版本明确不一致且无其他来源：不恢复
+    only_review["reviews"] = [
+        {"round": 4, "version_number": 2, "passed": False,
+         "metrics": metrics}]
+    assert ss.reevaluate_eliminated_story(only_review) is None
+    # 多源取低保守：任一来源分数<88 不恢复
+    low_elsewhere = _eliminated_doc("u3", score=89.8, review_total=89.8)
+    low_elsewhere["reviews"] = [
+        {"round": 4, "version_number": 1, "passed": False,
+         "metrics": {**low_elsewhere["submission_quality"],
+                     "review_total": 87.0}}]
+    assert ss.reevaluate_eliminated_story(low_elsewhere) is None
+
+
+def test_reevaluate_string_reasons_and_risk_flags():
+    # 字符串分数类原因识别剔除重判：89.8 按88线恢复
+    doc = _eliminated_doc("str1", score=89.8, review_total=89.8)
+    doc["submission_quality"]["elimination_reasons"] = [
+        "投稿质量分 89.8 低于投稿线 90"]
+    doc["elimination"]["reasons"] = ["严格审核总分 89.8 低于投稿线 90"]
+    assert ss.reevaluate_eliminated_story(doc) is not None
+    # 字符串硬伤关键词保留阻断
+    hard = _eliminated_doc("str2", score=92, review_total=92)
+    hard["submission_quality"]["elimination_reasons"] = ["合规红线未通过"]
+    hard["elimination"]["reasons"] = ["合规红线未通过"]
+    assert ss.reevaluate_eliminated_story(hard) is None
+    assert "合规" in ss.serialize_story(hard)["blocking_reason"]
+    # 字符串未知原因保留 fail-closed
+    unknown = _eliminated_doc("str3", score=92, review_total=92)
+    unknown["submission_quality"]["elimination_reasons"] = ["说不清的原因"]
+    unknown["elimination"]["reasons"] = ["说不清的原因"]
+    assert ss.reevaluate_eliminated_story(unknown) is None
+    # 确定性原因按现正文重算不再命中则剔除
+    det = _eliminated_doc("str4", score=89.8, review_total=89.8, reasons=[
+        {"code": "hook_missing", "dimension": "hook",
+         "label": "开篇钩子确定性检查未通过", "severity": "major",
+         "evidence": "旧稿"}])
+    assert ss.reevaluate_eliminated_story(det) is not None
+    # 现正文仍命中确定性检查则保留阻断（开篇纯铺陈无钩子信号）
+    plain_opening = "清晨的街道很安静，行人慢慢走着，店铺陆续开门。" * 20
+    det_hit = _eliminated_doc(
+        "str5", score=89.8, review_total=89.8, reasons=[
+            {"code": "hook_missing", "dimension": "hook",
+             "label": "开篇钩子确定性检查未通过", "severity": "major",
+             "evidence": "x"}],
+        content=plain_opening + "\n\n" + _text())
+    assert ss.reevaluate_eliminated_story(det_hit) is None
+    # risk_flags 硬伤标记：结构化原因齐全无硬项计数0视为残留恢复
+    residual = _eliminated_doc("str6", score=89.8, review_total=89.8)
+    residual["risk_flags"] = ["合规未通过（平台红线）：阻断投稿包"]
+    verdict = ss.reevaluate_eliminated_story(residual)
+    assert verdict is not None
+    assert verdict["risk_flags"] == []
+    # 无结构化原因时 risk_flags 硬伤仍阻断
+    no_structured = _eliminated_doc("str7", score=89.8, review_total=89.8,
+                                    reasons=[])
+    no_structured["risk_flags"] = ["合规未通过（平台红线）：阻断投稿包"]
+    assert ss.reevaluate_eliminated_story(no_structured) is None
+
+
+async def test_content_only_in_version_recovers(api):
+    # content 为空、正文只在 short_story_versions：详情复核恢复并回填
+    db = api["db"]
+    text = _text()
+    doc = _eliminated_doc("story_ver_only", score=89.8, review_total=89.8,
+                          content="")
+    doc["current_version_id"] = "sver_1"
+    await db.col("short_stories").insert_one(doc)
+    await db.col("short_story_versions").insert_one({
+        "_id": "sver_1", "story_id": "story_ver_only",
+        "version_number": 1, "title": doc["title"], "content": text,
+        "source": "revision", "created_at": now()})
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_ver_only"))
+    assert detail["status"] == "ready"
+    assert detail["content"] == text
+    stored = await db.col("short_stories").find_one(
+        {"_id": "story_ver_only"})
+    assert stored["content"] == text
+    assert stored["actual_words"] == count_cjk_words(text)
+
+
+async def test_failed_gate_passed_recovers_and_diagnosis(api):
+    db = api["db"]
+    doc = _eliminated_doc("story_failed_ok", score=89.8, review_total=89.8)
+    doc["status"] = "failed"
+    doc["stage"] = "failed"
+    doc["error"] = "模型服务超时"
+    # 诊断区分生成失败与淘汰：首条写生成失败+error
+    diag = ss.elimination_diagnosis(doc)
+    assert diag[0] == "生成失败：模型服务超时"
+    await db.col("short_stories").insert_one(doc)
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_failed_ok"))
+    assert detail["status"] == "ready"
+    assert detail["error"] is None
+    assert detail["elimination_recovery"]["previous_status"] == "failed"
+    assert "生成失败" in detail["elimination_recovery"]["note"]
+    assert detail["gate_passed"] is True
+    assert detail["blocking_reasons"] == []
+    assert detail["review_total"] == 89.8
+    assert detail["can_rework"] is False
+    # failed 低分保持失败，诊断另列分数阻断原因
+    low = _eliminated_doc("story_failed_low", score=85.5, review_total=85.5)
+    low["status"] = "failed"
+    low["stage"] = "failed"
+    low["error"] = "返工后仍未达标"
+    await db.col("short_stories").insert_one(low)
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_failed_low"))
+    assert detail["status"] == "failed"
+    assert detail["elimination_diagnosis"][0].startswith("生成失败")
+    assert "85.5" in detail["blocking_reason"]
+    assert detail["can_rework"] is True
+
+
+async def test_ready_elimination_residual_cleared_and_scan(api):
+    db = api["db"]
+    ready = _eliminated_doc("story_ready_residual", score=89.8,
+                            review_total=89.8)
+    ready["status"] = "ready"
+    ready["stage"] = "submission_package"
+    await db.col("short_stories").insert_one(ready)
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_ready_residual"))
+    assert detail["status"] == "ready"
+    assert detail["elimination"] is None
+    # 启动扫描覆盖三类：eliminated/failed 恢复 + ready 残留清除
+    elim = _eliminated_doc("story_scan_elim", score=89.8, review_total=89.8)
+    failed = _eliminated_doc("story_scan_failed", score=89.8,
+                             review_total=89.8)
+    failed["status"] = "failed"
+    failed["stage"] = "failed"
+    failed["error"] = "中断"
+    ready2 = _eliminated_doc("story_scan_ready", score=89.8,
+                             review_total=89.8)
+    ready2["status"] = "ready"
+    ready2["stage"] = "submission_package"
+    await db.col("short_stories").insert_many([elim, failed, ready2])
+    assert await ss.recover_eliminated_stories(db) == 3
+    assert await ss.recover_eliminated_stories(db) == 0
+    for sid in ("story_scan_elim", "story_scan_failed", "story_scan_ready"):
+        stored = await db.col("short_stories").find_one({"_id": sid})
+        assert stored["status"] == "ready", sid
+        assert stored["elimination"] is None, sid
+
+
+async def test_898_blocking_reason_specific_and_list(api):
+    # 89.8 显示达标仍淘汰：严格审核总分<88 或关键维度<80 时不恢复，
+    # blocking_reason 具体到项，列表同样非空且不带正文
+    db = api["db"]
+    await db.col("short_stories").insert_many([
+        _eliminated_doc("story_898_review", score=89.8, review_total=87.5),
+        _eliminated_doc("story_898_dim", score=89.8, review_total=89.8,
+                        dims={"hook": 72.0}),
+        _eliminated_doc("story_855", score=85.5, review_total=85.5),
+    ])
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_898_review"))
+    assert detail["status"] == "eliminated"
+    assert detail["gate_passed"] is False
+    assert detail["review_total"] == 87.5
+    assert "严格审核总分87.5" in detail["blocking_reason"]
+    assert detail["can_rework"] is True
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_898_dim"))
+    assert detail["status"] == "eliminated"
+    assert detail["gate_passed"] is False
+    assert "开篇钩子" in detail["blocking_reason"]
+    assert "72" in detail["blocking_reason"]
+    listed = data(await api["client"].get(api["api"] + "/short-stories"))
+    rows = {i["id"]: i for i in listed["items"]}
+    for sid in ("story_898_review", "story_898_dim", "story_855"):
+        assert rows[sid]["status"] == "eliminated", sid
+        assert rows[sid]["blocking_reason"], sid
+        assert rows[sid]["blocking_reasons"], sid
+        assert rows[sid]["can_rework"] is True, sid
+        assert "content" not in rows[sid], sid
+    assert "85.5" in rows["story_855"]["blocking_reason"]
+
+
+async def test_rework_preserves_outline_content_and_pending(api):
+    db = api["db"]
+    doc = _eliminated_doc("story_rework", score=85.5, review_total=85.5)
+    doc["reviews"] = [{
+        "round": 4, "version_number": 1, "passed": False,
+        "metrics": doc["submission_quality"],
+        "quality": {"scores": _scores(85), "total": 85.5,
+                    "passed": False,
+                    "issues": [{"type": "冲突", "severity": "major",
+                                "evidence": "中段冲突停滞",
+                                "suggestion": "提前摊牌"}],
+                    "continuity_major_count": 0}}]
+    await db.col("short_stories").insert_one(doc)
+    out = data(await api["client"].post(
+        api["api"] + "/short-stories/story_rework/rework"))
+    assert out["created"] is True
+    assert out["story"]["status"] == "queued"
+    assert out["story"]["stage"] == "revising"
+    task = await db.col("agent_tasks").find_one({"_id": out["task"]["id"]})
+    checkpoint = task["checkpoint"]
+    assert checkpoint["stage"] == "revising"
+    assert checkpoint["current_content"] == doc["content"]
+    assert checkpoint["outline"] == doc["outline"]
+    assert checkpoint["rework_count"] == 0
+    assert checkpoint["round"] == 4  # 历史最大轮次
+    pending = checkpoint["pending_issues"]
+    assert pending[0]["type"] == "投稿质量"
+    assert "85.5" in pending[0]["evidence"]
+    assert "低于投稿线" in pending[0]["evidence"]
+    assert any(i["evidence"] == "中段冲突停滞" for i in pending)
+    candidate = checkpoint["review_candidates"][0]
+    assert candidate["version_number"] == 1
+    assert candidate["metrics"]["score"] == 85.5
+    assert candidate["continuity_major_count"] == 0
+    assert candidate["critical_count"] == 0
+    stored = await db.col("short_stories").find_one({"_id": "story_rework"})
+    assert stored["outline"] == doc["outline"]  # 不清大纲
+    assert stored["content"] == doc["content"]  # 保留正文
+    assert stored["elimination"] is None
+    assert stored["error"] is None
+    # 活跃任务防重复：再次返工返回同一任务不新建
+    again = data(await api["client"].post(
+        api["api"] + "/short-stories/story_rework/rework"))
+    assert again["created"] is False
+    assert again["task"]["id"] == out["task"]["id"]
+
+
+async def test_rework_failed_version_content_and_no_content_400(api):
+    db = api["db"]
+    # failed 且正文只在版本：返工取版本正文入队并回填
+    text = _text()
+    doc = _eliminated_doc("story_rework_ver", score=80.3, review_total=80.3,
+                          content="")
+    doc["status"] = "failed"
+    doc["stage"] = "failed"
+    doc["error"] = "生成中断"
+    doc["current_version_id"] = "sver_rw"
+    await db.col("short_stories").insert_one(doc)
+    await db.col("short_story_versions").insert_one({
+        "_id": "sver_rw", "story_id": "story_rework_ver",
+        "version_number": 1, "title": doc["title"], "content": text,
+        "source": "revision", "created_at": now()})
+    out = data(await api["client"].post(
+        api["api"] + "/short-stories/story_rework_ver/rework"))
+    assert out["created"] is True
+    task = await db.col("agent_tasks").find_one({"_id": out["task"]["id"]})
+    assert task["checkpoint"]["current_content"] == text
+    assert task["checkpoint"]["outline"] == doc["outline"]
+    stored = await db.col("short_stories").find_one(
+        {"_id": "story_rework_ver"})
+    assert stored["content"] == text
+    assert stored["error"] is None
+    # 无正文返工 400 人话提示先生成
+    empty = _eliminated_doc("story_rework_empty", score=73.4,
+                            review_total=73.4, content="")
+    empty["actual_words"] = 0
+    await db.col("short_stories").insert_one(empty)
+    bad = await api["client"].post(
+        api["api"] + "/short-stories/story_rework_empty/rework")
+    assert bad.status_code == 400
+    assert "正文" in bad.json()["detail"]
+    assert "生成" in bad.json()["detail"]
+    # 非 eliminated/failed 不可返工
+    ready = _eliminated_doc("story_rework_ready", score=92, review_total=92)
+    ready["status"] = "ready"
+    ready["elimination"] = None
+    await db.col("short_stories").insert_one(ready)
+    bad = await api["client"].post(
+        api["api"] + "/short-stories/story_rework_ready/rework")
+    assert bad.status_code == 400
+
+
+async def test_rework_end_to_end_ready_preserves_outline(api):
+    # 一键返工真跑：revising 保留大纲返工正文，复审达标 ready，
+    # 不从头生成大纲、产生新版本、审查轮次续历史最大轮次
+    db = api["db"]
+    doc = _eliminated_doc("story_rework_e2e", score=85.5, review_total=85.5)
+    await db.col("short_stories").insert_one(doc)
+    out = data(await api["client"].post(
+        api["api"] + "/short-stories/story_rework_e2e/rework"))
+    assert out["created"] is True
+    await run_worker(api)
+    detail = data(await api["client"].get(
+        api["api"] + "/short-stories/story_rework_e2e"))
+    assert detail["status"] == "ready", detail["status"]
+    assert detail["outline"] == doc["outline"]
+    assert len(detail["versions"]) >= 2
+    assert max(r["round"] for r in detail["reviews"]) > 4
+    assert detail["gate_passed"] is True
+
+
+async def test_create_short_story_blocks_hotspot_candidates(api):
+    """热点候选硬拦 400 人话；小说市场候选与手动正常题材放行。"""
+    db, client, base = api["db"], api["client"], api["api"]
+    from app.utils import new_id
+    hotspot_cands = [
+        {"source": "头条热点", "toutiao_type": "micro_opinion",
+         "title": "【微头条观点】小米SU7"},
+        {"source": "头条热点", "toutiao_type": "short_story_material",
+         "title": "【短故事素材】金正恩"},
+        {"source": "热点资讯", "title": "某热点事件"},
+        {"source": "市场研究", "title": "【资讯解读】某事件"},
+        {"source": "市场研究", "title": "普通标题",
+         "evidence": {"event_title": "某热点事件"}},
+    ]
+    for spec in hotspot_cands:
+        cid = new_id("topic_")
+        await db.col("topic_candidates").insert_one({
+            "_id": cid, "genre": "科技", "premise": "热点梗概",
+            "status": "candidate", "created_at": now(), "updated_at": now(),
+            **spec})
+        r = await client.post(base + "/short-stories",
+                              json={"topic_candidate_id": cid})
+        assert r.status_code == 400, (spec, r.text)
+        assert "新闻热点请到头条模块写微头条/文章" in r.json()["detail"]
+        assert "短故事只收小说题材选题" in r.json()["detail"]
+    # 手动标题带热点前缀也拦
+    r = await client.post(base + "/short-stories",
+                          json={"title": "【短故事素材】小米SU7",
+                                "premise": "手动误建"})
+    assert r.status_code == 400
+    assert "头条模块" in r.json()["detail"]
+    assert await db.col("short_stories").count_documents({}) == 0
+    # 小说市场候选放行
+    cid = new_id("topic_")
+    await db.col("topic_candidates").insert_one({
+        "_id": cid, "title": "账房弟子翻盘记", "genre": "玄幻",
+        "premise": "主角靠账本翻盘", "source": "市场研究",
+        "scores": {"expandability": 40}, "status": "candidate",
+        "created_at": now(), "updated_at": now()})
+    r = await client.post(base + "/short-stories",
+                          json={"topic_candidate_id": cid})
+    assert r.status_code == 200, r.text
+    assert data(r)["title"] == "账房弟子翻盘记"
+    # 手动无候选正常小说题材放行
+    r = await client.post(base + "/short-stories",
+                          json={"title": "被逼离婚后反击", "genre": "女性成长",
+                                "premise": "女主靠自己翻盘"})
+    assert r.status_code == 200, r.text

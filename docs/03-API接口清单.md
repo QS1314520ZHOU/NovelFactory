@@ -5,7 +5,7 @@
 - 统一成功响应：`{"success": true, "message": "...", "data": ...}`；失败为 `{"detail": "..."}`（422 校验错误已中文化为字符串且不回显输入）。备份/恢复维护期间写请求返回 409。
 - 分页参数：`page` / `page_size`（上限 100），分页响应：`{items, total, page, page_size, pages}`。
 - 所有项目级数据都以 `project_id` 过滤；所有写操作都会记录系统日志（任务状态流转另写 `task_logs`）。
-- 共 170 个接口、142 条路径（由应用 OpenAPI 自动导出核对：`sum(len(ops) for ops in openapi['paths'].values())`；以下是按资源分组的完整清单）。
+- 共 171 个接口、142 条路径（由应用 OpenAPI 自动导出核对：`sum(len(ops) for ops in openapi['paths'].values())`；以下是按资源分组的完整清单）。
 
 
 ## 根路径（1）
@@ -283,6 +283,7 @@
 | PUT | `/api/short-stories/{story_id}` | Update Short Story |
 | DELETE | `/api/short-stories/{story_id}` | Delete Short Story |
 | POST | `/api/short-stories/{story_id}/generate` | Generate Short Story |
+| POST | `/api/short-stories/{story_id}/rework` | 淘汰/失败稿一键返工（保留大纲正文） |
 | POST | `/api/short-stories/{story_id}/submission-status` | Submission Status |
 | GET | `/api/short-stories/{story_id}/submission-package` | Submission Package |
 | GET | `/api/short-stories/auto-created-toutiao` | 头条素材误建短故事清单 |

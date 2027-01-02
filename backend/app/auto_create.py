@@ -4,9 +4,12 @@
 最低分 auto_create_min_score（默认80）；全局费用上限已达时不创建；候选
 原子认领防重复创建。关闭时绝不自动创建。
 
-头条选题按类型分流（Qin 定版）：微头条观点/资讯解读只进头条模块，
-绝不建短故事；短故事素材只落候选不自动生成（人工在选题池转入）；
-长篇题材进长篇。非头条候选按可扩展性>=70 建长篇，否则建短故事生成。
+热点分流（Qin 定版）：新闻热点只写微头条/文章，绝不写短故事，
+也不进长篇。凡热点来源候选（来源含头条/热点、toutiao_type 非空、
+标题带热点类型前缀、evidence.event_title 存在等信号，含存量
+短故事素材/长篇题材）一律 route=toutiao 只留头条模块。短故事选题
+只来自小说市场/题材候选：非热点候选按可扩展性>=70 建长篇，
+否则建短故事生成。
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from .agents import adopt_topic
 from .db import Database
 from .llm import effective_global_cost_limit
 from .production import enqueue_task
+from .toutiao import is_hotspot_candidate
 from .utils import now
 
 
@@ -29,28 +33,14 @@ async def _budget_exhausted(db: Database, settings: dict) -> bool:
     return spent >= limit
 
 
-_TOUTIAO_TITLE_TYPES = {"微头条观点": "micro_opinion",
-                        "资讯解读": "news_analysis",
-                        "短故事素材": "short_story_material",
-                        "长篇题材": "long_novel_topic"}
-
-
 def candidate_route(cand: dict) -> str:
-    """选题分流：toutiao（只留头条）/short_candidate（只落候选）/
-    long（长篇）/short（短故事生成）。"""
-    ttype = cand.get("toutiao_type")
-    if not ttype and cand.get("source") == "头条热点":
-        title = str(cand.get("title") or "")
-        for label, key in _TOUTIAO_TITLE_TYPES.items():
-            if title.startswith(f"【{label}】"):
-                ttype = key
-                break
-    if ttype in ("micro_opinion", "news_analysis"):
+    """选题分流：toutiao（热点只留头条）/long（长篇）/short（短故事）。
+
+    凡热点信号命中一律 toutiao，含存量短故事素材/长篇题材热点；
+    非热点小说市场候选维持可扩展性分流。
+    """
+    if is_hotspot_candidate(cand):
         return "toutiao"
-    if ttype == "short_story_material":
-        return "short_candidate"
-    if ttype == "long_novel_topic":
-        return "long"
     raw = (cand.get("scores") or {}).get("expandability")
     expandability = float(raw) if isinstance(raw, (int, float)) \
         and not isinstance(raw, bool) and math.isfinite(float(raw)) else 0.0
@@ -140,8 +130,18 @@ async def maybe_auto_create(db: Database, candidate_ids: list[str] | None = None
     for cand in partials:
         if len(created) >= max_per_run:
             break
+        if candidate_route(cand) == "toutiao":
+            # 已认领的热点候选（旧分流误认领）不续建：释放认领、
+            # 标记 routed_to=toutiao，误建稿走短故事页迁移/清理
+            await db.col("topic_candidates").update_one(
+                {"_id": cand["_id"]},
+                {"$set": {"routed_to": "toutiao", "updated_at": now()},
+                 "$unset": {"auto_create_claimed_at": "",
+                            "auto_created_kind": "",
+                            "auto_create_error": ""}})
+            continue
         route = cand.get("auto_created_kind") or candidate_route(cand)
-        if route in ("toutiao", "short_candidate"):
+        if route == "toutiao":
             continue
         try:
             created.append(await _create_one(db, cand, route))
@@ -172,7 +172,7 @@ async def maybe_auto_create(db: Database, candidate_ids: list[str] | None = None
         if not _valid_score(cand, min_score):
             continue
         route = candidate_route(cand)
-        if route in ("toutiao", "short_candidate"):
+        if route == "toutiao":
             await db.col("topic_candidates").update_one(
                 {"_id": cand["_id"],
                  "status": {"$in": ["candidate", "shortlisted"]}},

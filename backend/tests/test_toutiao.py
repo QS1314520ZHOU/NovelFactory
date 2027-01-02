@@ -1,4 +1,4 @@
-"""头条创作：热度分/跨平台/过期降权/关注权重/四类选题/发布包/合规/采集mock。"""
+"""头条创作：热度分/跨平台/过期降权/关注权重/两类选题/发布包/合规/采集mock。"""
 from __future__ import annotations
 
 import pytest
@@ -69,12 +69,23 @@ async def test_focus_weight_and_topics(api):
     tech = next(d for d in ov["domains"] if d["domain"] == "科技")
     assert tech["focused"] is True
     res = await tt.generate_topics(db, top_n=2)
-    assert res["created"] == 8  # 2 事件 × 四类
+    assert res["created"] == 4  # 2 事件 × 两类（微头条观点/资讯解读）
     types = {c["toutiao_type"] for c in res["candidates"]}
-    assert types == set(tt.TOPIC_TYPES)
+    assert types == {"micro_opinion", "news_analysis"} == set(tt.TOPIC_TYPES)
+    assert not (types & set(tt.LEGACY_TOPIC_TYPES))  # 热点不生成短素材/长篇题材
     assert all(c["evidence"]["heat_score"] for c in res["candidates"])
     # 重复生成不重复落池
     assert (await tt.generate_topics(db, top_n=2))["created"] == 0
+    # 存量短故事素材/长篇题材热点候选不在 overview 展示为可操作选题
+    from app.utils import new_id, now
+    for ttype, label in tt.LEGACY_TOPIC_TYPES.items():
+        await db.col("topic_candidates").insert_one({
+            "_id": new_id("topic_"), "title": f"【{label}】存量热点",
+            "source": "头条热点", "toutiao_type": ttype,
+            "status": "candidate", "created_at": now(), "updated_at": now()})
+    ov = await tt.overview(db)
+    assert all(c.get("toutiao_type") not in tt.LEGACY_TOPIC_TYPES
+               for c in ov["candidates"])
 
 
 async def test_work_package_and_compliance(api):

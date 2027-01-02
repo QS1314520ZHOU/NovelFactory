@@ -853,8 +853,23 @@ def serialize_story(story: dict, *, detail: bool = False,
         _metrics = {**_metrics, "revenue": _rev, "income": _rev}
         out["submission_metrics"] = _metrics
     out["metrics"] = _metrics
-    out["elimination_diagnosis"] = elimination_diagnosis(story)
+    _assessment = _gate_assessment(story)
+    out["elimination_diagnosis"] = elimination_diagnosis(
+        story, _assessment=_assessment)
     out["elimination_reason"] = "；".join(out["elimination_diagnosis"])
+    if out.get("status") in ("eliminated", "failed"):
+        out["blocking_reasons"] = list(out["elimination_diagnosis"])
+    elif out.get("status") == "ready":
+        out["blocking_reasons"] = list(_assessment["blocking_reasons"])
+    else:
+        out["blocking_reasons"] = []
+    out["blocking_reason"] = "；".join(out["blocking_reasons"])
+    out["gate_passed"] = bool(_assessment["passed"])
+    out["review_total"] = _assessment["review_total"]
+    out["can_rework"] = bool(
+        out.get("status") in ("eliminated", "failed")
+        and (str(story.get("content") or "").strip()
+             or (story.get("actual_words") or 0) > 0))
     if detail:
         out.setdefault("outline", None)
         out.setdefault("setting_card", None)
@@ -1344,17 +1359,30 @@ def compute_trial_reading_node(content: str,
     }
 
 
-# ==================== 存量淘汰稿复核恢复（投稿线调整后） ====================
-# 投稿线 90→88 后，存量 eliminated 稿（如 89.9 分）拉新版状态不变、
-# 也标不了已投稿，等于没过。此处用已落库审查数据（submission_quality /
-# elimination 的分数、关键维度、淘汰原因）按当前投稿线重新判定：
-# 不调用模型、不重跑生成；分数/维度数据缺失或版本对不上时不编造、
-# 不恢复；有硬伤（critical/连续性 major/合规红线/原创/档位/试读等）
-# 即使分数达线仍保持淘汰。
+# ==================== 存量淘汰/失败稿复核恢复与状态自愈 ====================
+# 投稿线 90→88 后存量稿状态残留、以及审查数据散落多处（89.8 分显示
+# 达标仍已淘汰）时，用已落库审查数据按当前投稿线重新判定：不调用
+# 模型、不重跑生成。数据源取并集：submission_quality、elimination、
+# auto_selected.metrics、与 current_version 匹配的 reviews[] 的
+# metrics/submission_quality（版本未知取最新一条）；分数/维度多源
+# 取低保守。合规/critical/连续性/原创/关键维度<80/任一分数<88
+# 仍硬阻断，不恢复。
 _SCORE_REASON_CODES = {"score_below_line", "review_total_below_line"}
 # 档位/试读/关键维度下限可由现存正文与维度分确定性重算，不沿用旧结论；
 # 其余淘汰原因（含未知 code）一律按硬项保留，fail-closed。
 _RECOMPUTED_REASON_CODES = {"tier_mismatch", "trial_node_invalid"}
+# 确定性原因按现正文重算：不再命中则剔除（旧结论可能对应旧稿/旧大纲）
+_DETERMINISTIC_REASON_CODES = {
+    "hook_missing": "开篇钩子", "unlock_missing": "解锁点",
+    "ending_missing": "结尾反转", "water_major": "注水",
+}
+_HARD_FLAG_KEYWORDS = ("critical", "连续性 major", "合规未通过",
+                       "合规红线", "原创性未通过", "原创未通过")
+_DIMENSION_ALIASES = {"hook": "opening_attraction",
+                      "conflict": "conflict_clarity",
+                      "reversal": "reversal_rationality",
+                      "ending": "ending_payoff",
+                      "water": "repetition_water"}
 
 
 def _num_or_none(v) -> float | None:
@@ -1366,176 +1394,655 @@ def _num_or_none(v) -> float | None:
         return None
 
 
-def reevaluate_eliminated_story(
-        story: dict,
-        pass_score: float = SHORT_STORY_PASS_SCORE) -> dict | None:
-    """存量 eliminated 稿按当前投稿线复核（纯函数）。
+def _min_num(*vals) -> float | None:
+    nums = [n for n in (_num_or_none(v) for v in vals) if n is not None]
+    return min(nums) if nums else None  # 多来源不一致取低，保守不放行
 
-    通过返回 {metrics, recovery, risk_flags}（metrics 为更新后的
-    submission_quality），不通过/数据不足返回 None，调用方保持原状。
-    口径与 evaluate_submission_gate 一致：投稿质量分与严格审核总分
-    均>=投稿线、关键维度>=80、无硬项、字数落档、试读节点合规。
+
+def _classify_reason_text(text: str) -> tuple[str, str, str]:
+    """字符串淘汰原因分类：(类别, code, dimension)。
+
+    类别 score/dimension/tier/trial/generic 为可重判类（剔除后按现行
+    线与现正文重算）；deterministic 按现正文重算；hard/unknown 保留
+    阻断（fail-closed，未知原因不放行）。
     """
-    if not story or story.get("status") != "eliminated":
+    t = str(text or "")
+    if re.search(r"投稿质量分|严格审核总分|低于投稿线|未达投稿线|"
+                 r"score_below_line|review_total_below_line|"
+                 r"质量分[^，。；]*未达标", t):
+        return "score", "score_below_line", "score"
+    if "关键维度" in t or "dimension_floor" in t:
+        return "dimension", "dimension_floor", "score"
+    if re.search(r"字数档位|落入「|tier_mismatch|未达.*签约.*字数|"
+                 r"低于签约字数|超过.*字数上限|超档", t):
+        return "tier", "tier_mismatch", "tier"
+    if "试读节点" in t or "trial_node" in t:
+        return "trial", "trial_node_invalid", "unlock"
+    if "开篇钩子" in t or "hook_missing" in t:
+        return "deterministic", "hook_missing", "hook"
+    if "解锁点" in t or "unlock_missing" in t:
+        return "deterministic", "unlock_missing", "unlock"
+    if "结尾反转" in t or "ending_missing" in t:
+        return "deterministic", "ending_missing", "ending"
+    if "注水" in t or "water_major" in t:
+        return "deterministic", "water_major", "water"
+    if "critical" in t.lower() or "致命" in t:
+        return "hard", "critical_issue", "continuity"
+    if "连续性" in t:
+        return "hard", "continuity_major", "continuity"
+    if "合规" in t or "红线" in t:
+        return "hard", "compliance_redline", "compliance"
+    if "原创" in t or "抄袭" in t:
+        return "hard", "originality_failed", "water"
+    if "质量审查未通过" in t:
+        # 通用结论：具体阻断由分数/维度/计数重判，不单独阻断
+        return "generic", "quality_review_failed", "score"
+    return "unknown", "unknown_reason", "score"
+
+
+def _normalize_reason(raw) -> dict | None:
+    """淘汰原因归一化：dict 原样保留 code；字符串按关键词分类。
+
+    dict 缺 code 时按 label 文本分类；结构损坏（非 dict 非字符串）
+    按未知原因保留阻断，fail-closed。
+    """
+    if isinstance(raw, dict):
+        code = str(raw.get("code") or "").strip()
+        label = str(raw.get("label") or "").strip()
+        if code in _SCORE_REASON_CODES:
+            category = "score"
+        elif code.startswith("dimension_floor_"):
+            category = "dimension"
+        elif code in _RECOMPUTED_REASON_CODES:
+            category = "tier" if code == "tier_mismatch" else "trial"
+        elif code in _DETERMINISTIC_REASON_CODES:
+            category = "deterministic"
+        elif code:
+            category = "hard"
+        elif label:
+            category, code, dim = _classify_reason_text(label)
+            return {"code": code, "dimension": raw.get("dimension") or dim,
+                    "label": label, "severity": raw.get("severity") or "major",
+                    "evidence": str(raw.get("evidence") or "")[:160],
+                    "_category": category}
+        else:
+            return {"code": "unknown_reason", "dimension": "score",
+                    "label": "淘汰原因记录不完整，无法确认无硬伤",
+                    "severity": "major", "evidence": "",
+                    "_category": "unknown"}
+        return {"code": code,
+                "dimension": raw.get("dimension") or "score",
+                "label": label or code,
+                "severity": raw.get("severity") or "major",
+                "evidence": str(raw.get("evidence") or "")[:160],
+                "_category": category}
+    text = str(raw or "").strip()
+    if not text:
         return None
-    content = story.get("content") or ""
-    if not str(content).strip():
-        return None  # 无正文无法核字数档位/试读节点，不恢复
-    metrics_src = story.get("submission_quality") \
+    category, code, dim = _classify_reason_text(text)
+    return {"code": code, "dimension": dim, "label": text,
+            "severity": "major", "evidence": text[:160],
+            "_category": category}
+
+
+def _selected_review(story: dict) -> tuple[dict | None, bool]:
+    """选与当前版本匹配的审查记录：(记录, 是否明确匹配当前版本)。
+
+    有明确匹配取最新一条匹配；当前版本未知或记录版本未知时取最新
+    一条（版本未知）；记录版本与当前版本明确不一致时不取。
+    """
+    reviews = [r for r in story.get("reviews") or []
+               if isinstance(r, dict)]
+    if not reviews:
+        return None, False
+    current_ver = story.get("current_version_number")
+    current_ver = int(current_ver) if _num_or_none(current_ver) else None
+    if current_ver:
+        matching = [r for r in reviews
+                    if _num_or_none(r.get("version_number")) == current_ver]
+        if matching:
+            return matching[-1], True
+        unknown = [r for r in reviews
+                   if _num_or_none(r.get("version_number")) is None]
+        if unknown:
+            return unknown[-1], False
+        return None, False
+    return reviews[-1], False
+
+
+def _gate_sources(story: dict) -> dict:
+    """门禁数据源并集：submission_quality / elimination /
+    auto_selected.metrics / 匹配版本 reviews 的 metrics。
+
+    elimination/auto_selected 版本与当前版本不一致且有明确匹配当前
+    版本的审查记录时，旧版本两处数据剔除不用；无匹配记录时保留
+    数据供诊断但标记 stale 阻断恢复（fail-closed）。
+    """
+    sq = story.get("submission_quality") \
         if isinstance(story.get("submission_quality"), dict) else {}
     elim = story.get("elimination") \
         if isinstance(story.get("elimination"), dict) else {}
     auto = story.get("auto_selected") \
         if isinstance(story.get("auto_selected"), dict) else {}
-    # 审查数据须对应当前版本，版本对不上说明数据已过期，不恢复
+    auto_metrics = auto.get("metrics") \
+        if isinstance(auto.get("metrics"), dict) else {}
+    review, explicit_match = _selected_review(story)
     current_ver = story.get("current_version_number")
-    for ver in (elim.get("version_number"), auto.get("version_number")):
-        if ver is not None and current_ver is not None \
-                and int(ver) != int(current_ver):
-            return None
+    current_ver = int(current_ver) if _num_or_none(current_ver) else None
 
-    def _min_num(*vals) -> float | None:
-        nums = [n for n in (_num_or_none(v) for v in vals) if n is not None]
-        return min(nums) if nums else None  # 多来源不一致取低，保守不放行
+    def _stale(doc: dict) -> bool:
+        ver = _num_or_none(doc.get("version_number"))
+        return bool(ver is not None and current_ver is not None
+                    and int(ver) != current_ver)
 
-    score = _min_num(metrics_src.get("score"),
-                     metrics_src.get("submission_score"), elim.get("score"))
-    review_total = _min_num(metrics_src.get("review_total"),
-                            elim.get("review_total"))
-    if score is None or review_total is None:
-        return None  # 分数数据缺失不编造、不恢复
-    dims_src = [d for d in (metrics_src.get("dimensions"),
-                            elim.get("dimensions")) if isinstance(d, dict)]
+    elim_stale, auto_stale = _stale(elim), _stale(auto)
+    stale_block = (elim_stale or auto_stale) and not explicit_match
+    drop_elim = elim_stale and explicit_match
+    drop_auto = auto_stale and explicit_match
+    metrics_dicts: list[dict] = []
+    if sq:
+        metrics_dicts.append(sq)
+    if elim and not drop_elim:
+        metrics_dicts.append(elim)
+    if auto_metrics and not drop_auto:
+        metrics_dicts.append(auto_metrics)
+    review_metrics: list[dict] = []
+    if review:
+        for key in ("metrics", "submission_quality"):
+            if isinstance(review.get(key), dict) and review[key]:
+                review_metrics.append(review[key])
+        metrics_dicts.extend(review_metrics)
+    raw_reasons: list = []
+    for doc in metrics_dicts:
+        for key in ("elimination_reasons", "reasons"):
+            value = doc.get(key)
+            if isinstance(value, list):
+                raw_reasons.extend(value)
+            elif value:
+                raw_reasons.append(value)
+    if auto and not drop_auto:
+        for key in ("elimination_reasons", "reasons"):
+            value = auto.get(key)
+            if isinstance(value, list):
+                raw_reasons.extend(value)
+            elif value:
+                raw_reasons.append(value)
+    return {
+        "sq": sq, "elim": elim, "auto": auto,
+        "auto_metrics": auto_metrics, "review": review,
+        "explicit_match": explicit_match, "metrics_dicts": metrics_dicts,
+        "raw_reasons": raw_reasons, "stale_block": stale_block,
+        "drop_auto": drop_auto, "current_ver": current_ver,
+    }
+
+
+def _deterministic_still_hits(story: dict, content: str) -> set[str]:
+    """确定性原因按现正文重算，返回仍命中的 code 集合。"""
+    hits: set[str] = set()
+    issues = checks.short_story_checks(
+        content, story.get("outline"), int(story.get("target_words") or 0))
+    try:
+        heur = checks.quality_heuristics(content, word_count_min=0,
+                                         word_count_max=0)
+        issues = issues + list(heur.get("issues") or [])
+    except Exception:  # 确定性重算失败不放行旧原因之外的项
+        logger.exception("quality_heuristics 重算失败")
+    type_to_code = {v: k for k, v in _DETERMINISTIC_REASON_CODES.items()}
+    for issue in issues:
+        if isinstance(issue, dict) and issue.get("severity") == "major" \
+                and issue.get("type") in type_to_code:
+            hits.add(type_to_code[issue["type"]])
+    return hits
+
+
+def _gate_assessment(story: dict,
+                     pass_score: float = SHORT_STORY_PASS_SCORE,
+                     content: str | None = None,
+                     require_content: bool = False) -> dict:
+    """投稿门禁并集评估（纯函数）：分数/维度多源取低，硬伤保留，
+    分数类/维度类/档位/试读/确定性原因按现行线与现正文重判。
+
+    content 为 None 时取 story.content；列表序列化正文被剔除时用
+    actual_words 核档位、试读/确定性旧原因保留阻断（无法重算）。
+    require_content=True（恢复判定）时无正文不通过。
+    """
+    story = story or {}
+    src = _gate_sources(story)
+    body = content if content is not None else (story.get("content") or "")
+    body = str(body or "")
+    has_content = bool(body.strip())
+    # 分数多源取低保守
+    score_vals, review_vals = [], []
+    for doc in src["metrics_dicts"]:
+        score_vals.extend([doc.get("score"), doc.get("submission_score")])
+        review_vals.append(doc.get("review_total"))
+    if src["auto"] and not src["drop_auto"]:
+        review_vals.append(src["auto"].get("total"))
+    review = src["review"] or {}
+    score_vals.append(review.get("submission_score"))
+    review_vals.extend([review.get("total_score"),
+                        (review.get("quality") or {}).get("total")
+                        if isinstance(review.get("quality"), dict) else None])
+    score = _min_num(*score_vals)
+    review_total = _min_num(*review_vals)
     dimensions: dict = {}
-    for d in dims_src:
-        for k, v in d.items():
+    for doc in src["metrics_dicts"]:
+        dims = doc.get("dimensions")
+        if isinstance(dims, dict):
+            for k, v in dims.items():
+                n = _num_or_none(v)
+                if n is not None:
+                    dimensions[k] = min(dimensions[k], n) \
+                        if k in dimensions else n
+        for key, alias in _DIMENSION_ALIASES.items():
+            n = _num_or_none(doc.get(alias))
+            if n is not None:
+                dimensions[key] = min(dimensions[key], n) \
+                    if key in dimensions else n
+    if isinstance(review.get("dimensions"), dict):
+        for k, v in review["dimensions"].items():
             n = _num_or_none(v)
             if n is not None:
                 dimensions[k] = min(dimensions[k], n) \
                     if k in dimensions else n
-    if any(k not in dimensions for k in KEY_DIMENSIONS):
-        return None  # 关键维度缺失无法判定下限，不恢复
-    # 淘汰原因取两处并集：分数类与可重算类剔除后重判，硬项原样保留
+    # 淘汰原因归一化去重（同 code 只留一条，unknown 按文案区分）
+    normalized: list[dict] = []
+    seen: set = set()
+    structured_present = False
+    for raw in src["raw_reasons"]:
+        if isinstance(raw, dict):
+            structured_present = True
+        item = _normalize_reason(raw)
+        if not item:
+            continue
+        key = (item["code"], item["label"]) \
+            if item["code"] == "unknown_reason" else (item["code"],)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(item)
     kept: list[dict] = []
-    seen_codes: set = set()
-    for src in (metrics_src.get("elimination_reasons"), elim.get("reasons")):
-        for r in src or []:
-            if not isinstance(r, dict):
-                return None  # 原因结构损坏，无法确认无硬伤，不恢复
-            code = r.get("code")
-            if code in _SCORE_REASON_CODES \
-                    or code in _RECOMPUTED_REASON_CODES \
-                    or str(code or "").startswith("dimension_floor_"):
-                continue
-            if code not in seen_codes:
-                seen_codes.add(code)
-                kept.append(dict(r))
-    # 选优记录/风险标记里的硬伤与淘汰原因互为兜底，任一处有即阻断
-    if (_num_or_none(auto.get("critical_count")) or 0) > 0 \
-            and "critical_issue" not in seen_codes:
+    det_codes = {r["code"] for r in normalized
+                 if r["_category"] == "deterministic"}
+    det_hits = _deterministic_still_hits(story, body) \
+        if det_codes and has_content else set(det_codes)
+    for item in normalized:
+        category = item["_category"]
+        if category in ("score", "dimension", "generic"):
+            continue  # 按现行投稿线/维度分重判，旧结论不沿用
+        if category in ("tier", "trial"):
+            continue  # 下方按现正文/字数重算后决定是否阻断
+        if category == "deterministic" and item["code"] not in det_hits:
+            continue  # 现正文重算不再命中，旧确定性原因剔除
+        kept.append({k: v for k, v in item.items() if k != "_category"})
+    kept_codes = {r["code"] for r in kept}
+    # 计数与分路审查硬信号（与淘汰原因互为兜底，任一处有即阻断）
+    auto = {} if src["drop_auto"] else src["auto"]
+    critical_count = int(_num_or_none(auto.get("critical_count")) or 0)
+    continuity_count = int(
+        _num_or_none(auto.get("continuity_major_count")) or 0)
+    quality_leg = review.get("quality") \
+        if isinstance(review.get("quality"), dict) else {}
+    continuity_count = max(
+        continuity_count,
+        int(_num_or_none(quality_leg.get("continuity_major_count")) or 0))
+    if critical_count > 0 and "critical_issue" not in kept_codes:
         kept.append({"code": "critical_issue", "dimension": "continuity",
                      "label": "存在 critical 问题（选优记录）",
                      "severity": "major", "evidence": ""})
-    if (_num_or_none(auto.get("continuity_major_count")) or 0) > 0 \
-            and "continuity_major" not in seen_codes:
+        kept_codes.add("critical_issue")
+    if continuity_count > 0 and "continuity_major" not in kept_codes:
         kept.append({"code": "continuity_major", "dimension": "continuity",
-                     "label": "存在连续性 major（选优记录，阻断投稿）",
+                     "label": f"存在 {continuity_count} 条连续性 major"
+                              "（阻断投稿）",
                      "severity": "major", "evidence": ""})
-    for flag in story.get("risk_flags") or []:
-        text = str(flag)
-        if any(k in text for k in ("critical", "连续性 major",
-                                   "合规未通过", "原创性未通过")):
-            kept.append({"code": "risk_flag_hard", "dimension": "compliance",
-                         "label": f"风险标记含硬伤：{text}",
-                         "severity": "major", "evidence": text[:160]})
-            break
-    # 字数档位/试读节点按现存正文确定性重算（与投稿包同一口径：
-    # 含章节标题行总字数），旧结论不沿用
-    directory = build_chapter_directory(story, content)
-    publish_words = directory["publish_words"]
-    wt = word_tier(publish_words, story.get("target_tier"),
-                   story.get("target_words"))
-    if wt["tier"] in ("below_signing", "over_limit", "between_tiers") \
-            or (story.get("target_tier") and wt["matches_target"] is False):
-        kept.append({
-            "code": "tier_mismatch", "dimension": "tier",
-            "label": f"字数档位不达标：实际{publish_words}字落入"
-                     f"「{wt['label']}」"
-                     + (f"，目标{TIER_LABELS.get(story.get('target_tier'), '')}"
-                        if story.get("target_tier") else ""),
-            "severity": "major", "evidence": ";".join(wt["warnings"])})
-    if publish_words >= SIGNING_MIN_WORDS and compute_trial_reading_node(
-            directory["copy_text"], story.get("outline")) is None:
-        kept.append({
+        kept_codes.add("continuity_major")
+    for leg, code, label in (
+            ("compliance", "compliance_redline", "合规审查未通过（红线）"),
+            ("originality", "originality_failed",
+             "原创性审查未通过（重复/相似硬伤）")):
+        leg_doc = review.get(leg) if isinstance(review.get(leg), dict) \
+            else {}
+        if (leg_doc.get("passed") is False
+                or auto.get(f"{leg}_passed") is False) \
+                and code not in kept_codes:
+            kept.append({"code": code,
+                         "dimension": "compliance" if leg == "compliance"
+                         else "water",
+                         "label": label, "severity": "major",
+                         "evidence": ""})
+            kept_codes.add(code)
+    # risk_flags 硬伤标记：结构化原因齐全、无硬项、计数为0时视为残留
+    # 不阻断；无结构化原因时仍阻断（fail-closed）
+    hard_flags = [str(f) for f in story.get("risk_flags") or []
+                  if any(k in str(f) for k in _HARD_FLAG_KEYWORDS)]
+    if hard_flags and not (structured_present and not kept
+                           and critical_count == 0
+                           and continuity_count == 0):
+        kept.append({"code": "risk_flag_hard", "dimension": "compliance",
+                     "label": f"风险标记含硬伤：{hard_flags[0]}",
+                     "severity": "major",
+                     "evidence": hard_flags[0][:160]})
+        kept_codes.add("risk_flag_hard")
+    # 字数档位/试读节点按现正文重算；无正文时用 actual_words 核档位，
+    # 试读旧原因无法重算则保留阻断
+    publish_words = None
+    directory = None
+    if has_content:
+        directory = build_chapter_directory(story, body)
+        publish_words = directory["publish_words"]
+    elif story.get("actual_words"):
+        publish_words = int(story["actual_words"])
+    tier_block = None
+    if publish_words is not None:
+        wt = word_tier(publish_words, story.get("target_tier"),
+                       story.get("target_words"))
+        if wt["tier"] in ("below_signing", "over_limit", "between_tiers") \
+                or (story.get("target_tier")
+                    and wt["matches_target"] is False):
+            tier_block = {
+                "code": "tier_mismatch", "dimension": "tier",
+                "label": f"字数档位不达标：实际{publish_words}字落入"
+                         f"「{wt['label']}」"
+                         + (f"，目标{TIER_LABELS.get(story.get('target_tier'), '')}"
+                            if story.get("target_tier") else ""),
+                "severity": "major",
+                "evidence": ";".join(wt["warnings"])}
+    elif any(r["_category"] == "tier" for r in normalized):
+        tier_block = next(
+            {k: v for k, v in r.items() if k != "_category"}
+            for r in normalized if r["_category"] == "tier")
+    if tier_block and "tier_mismatch" not in kept_codes:
+        kept.append(tier_block)
+        kept_codes.add("tier_mismatch")
+    trial_block = None
+    if has_content and publish_words is not None \
+            and publish_words >= SIGNING_MIN_WORDS and \
+            compute_trial_reading_node(directory["copy_text"],
+                                       story.get("outline")) is None:
+        trial_block = {
             "code": "trial_node_invalid", "dimension": "unlock",
             "label": "试读节点不合规：无法在前30%之后、结尾之前取到段落边界",
-            "severity": "major", "evidence": ""})
+            "severity": "major", "evidence": ""}
+    elif not has_content and any(r["_category"] == "trial"
+                                 for r in normalized):
+        trial_block = next(
+            {k: v for k, v in r.items() if k != "_category"}
+            for r in normalized if r["_category"] == "trial")
+    if trial_block and "trial_node_invalid" not in kept_codes:
+        kept.append(trial_block)
+        kept_codes.add("trial_node_invalid")
+    # 阻断原因文案：分数/维度按现行线重判 + 硬项 + 版本/数据缺失
+    blocking: list[str] = []
+
+    def add(text: str):
+        text = str(text or "").strip()
+        if text and text not in blocking:
+            blocking.append(text)
+
+    if score is not None and score < pass_score:
+        add(f"投稿质量分{score:g}低于投稿线{pass_score:g}")
+    if review_total is not None and review_total < pass_score:
+        add(f"严格审核总分{review_total:g}低于投稿线{pass_score:g}")
+    for key in KEY_DIMENSIONS:
+        if key in dimensions and dimensions[key] < KEY_DIMENSION_FLOOR:
+            add(f"关键维度「{DIMENSION_LABELS.get(key, key)}」"
+                f"{dimensions[key]:g}分，低于下限{KEY_DIMENSION_FLOOR:g}分")
+    for item in kept:
+        add(item.get("label") or item.get("code") or "")
+    missing: list[str] = []
+    if score is None or review_total is None:
+        missing.append("审稿分数")
+    if any(k not in dimensions for k in KEY_DIMENSIONS):
+        missing.append("关键维度分")
+    if require_content and not has_content:
+        missing.append("正文")
+    elif not has_content and not story.get("actual_words"):
+        missing.append("正文")
+    if src["stale_block"]:
+        add("审查数据对应旧版本，与当前版本不一致，无法复核恢复，"
+            "请一键返工或重新生成")
+    if missing:
+        add(f"审查数据不完整（缺{'、'.join(missing)}），"
+            "无法确认无硬伤复核恢复，请一键返工或重新生成")
+    gate_passed = not blocking and score is not None \
+        and review_total is not None \
+        and all(k in dimensions for k in KEY_DIMENSIONS) \
+        and not src["stale_block"] and not missing
+    old_pass = None
+    for doc in src["metrics_dicts"]:
+        old_pass = _num_or_none(doc.get("pass_score")) \
+            or _num_or_none(doc.get("submission_line"))
+        if old_pass:
+            break
+    base_metrics = src["sq"] or src["auto_metrics"] or next(
+        (d for d in src["metrics_dicts"] if d is not src["elim"]), {})
+    return {
+        "passed": gate_passed, "score": score,
+        "review_total": review_total, "dimensions": dimensions,
+        "kept_reasons": kept, "normalized_reasons": normalized,
+        "blocking_reasons": blocking, "missing": missing,
+        "stale_block": src["stale_block"],
+        "structured_present": structured_present,
+        "critical_count": critical_count,
+        "continuity_major_count": continuity_count,
+        "hard_flags": hard_flags, "old_pass_score": old_pass,
+        "base_metrics": base_metrics, "sources": src,
+        "publish_words": publish_words, "has_content": has_content,
+    }
+
+
+def reevaluate_eliminated_story(
+        story: dict,
+        pass_score: float = SHORT_STORY_PASS_SCORE,
+        content: str | None = None) -> dict | None:
+    """存量 eliminated/failed 稿按当前投稿线复核（纯函数）。
+
+    通过返回 {metrics, recovery, risk_flags, content, assessment}，
+    不通过/数据不足返回 None，调用方保持原状。content 可传版本正文
+    （story.content 为空时由调用方从 short_story_versions 取）。
+    口径与 evaluate_submission_gate 一致：投稿质量分与严格审核总分
+    均>=投稿线、关键维度>=80、无硬项、字数落档、试读节点合规。
+    """
+    if not story or story.get("status") not in ("eliminated", "failed"):
+        return None
+    body = content if content is not None else (story.get("content") or "")
+    if not str(body or "").strip():
+        return None  # 无正文无法核字数档位/试读节点，不恢复
+    assessment = _gate_assessment(story, pass_score=float(pass_score),
+                                  content=str(body), require_content=True)
+    if not assessment["passed"]:
+        return None
+    score = assessment["score"]
+    review_total = assessment["review_total"]
     gate = evaluate_submission_gate(
         {"score": score, "review_total": review_total,
-         "dimensions": dimensions, "elimination_reasons": kept},
+         "dimensions": assessment["dimensions"],
+         "elimination_reasons": []},
         pass_score=float(pass_score))
-    if not gate["passed"]:
-        return None
-    old_pass = _num_or_none(metrics_src.get("pass_score")) \
-        or _num_or_none(elim.get("pass_score"))
-    metrics = {**metrics_src, "score": score, "submission_score": score,
-               "review_total": review_total,
+    metrics = {**assessment["base_metrics"], "score": score,
+               "submission_score": score, "review_total": review_total,
                "pass_score": float(pass_score),
                "submission_line": float(pass_score),
                "dimension_floor": KEY_DIMENSION_FLOOR,
-               "dimensions": dimensions, "elimination_reasons": [],
-               "passed": True, "passed_submission_line": True,
-               "gate": gate}
+               "dimensions": assessment["dimensions"],
+               "elimination_reasons": [], "passed": True,
+               "passed_submission_line": True, "gate": gate}
+    previous_status = story.get("status")
+    old_pass = assessment["old_pass_score"]
+    elim = assessment["sources"]["elim"]
+    if previous_status == "failed":
+        note = (f"原状态为生成失败"
+                + (f"（{story.get('error')}）" if story.get("error") else "")
+                + f"，按现投稿线{float(pass_score):g}分复核投稿质量分"
+                  f"{score:g}/严格审核总分{review_total:g}达标且无硬伤，"
+                  "恢复可投稿")
+    elif old_pass:
+        note = (f"原投稿线{old_pass:g}分时投稿质量分{score:g}/严格审核"
+                f"总分{review_total:g}被标记淘汰；现投稿线"
+                f"{float(pass_score):g}分复核达标且无硬伤，恢复可投稿")
+    else:
+        note = (f"按现投稿线{float(pass_score):g}分复核达标且无硬伤，"
+                "恢复可投稿")
     recovery = {
         "recovered_at": now(),
-        "reason": "投稿线调整后按已落库审查数据复核恢复（未重新生成、"
+        "reason": "状态不一致自愈：按已落库审查数据复核恢复（未重新生成、"
                   "未调用模型）",
+        "previous_status": previous_status,
+        "previous_error": story.get("error"),
         "previous_pass_score": old_pass,
         "pass_score": float(pass_score),
         "score": score, "review_total": review_total,
-        "version_number": current_ver,
+        "version_number": story.get("current_version_number"),
         "previous_elimination": elim or None,
-        "note": (f"原投稿线{old_pass:g}分时投稿质量分{score:g}/严格审核"
-                 f"总分{review_total:g}被标记淘汰；现投稿线"
-                 f"{float(pass_score):g}分复核达标且无硬伤，恢复可投稿"
-                 if old_pass else
-                 f"按现投稿线{float(pass_score):g}分复核达标且无硬伤，"
-                 "恢复可投稿"),
+        "note": note,
     }
-    # 旧投稿线下的「未达标自动放行」类风险标记已不成立，清除；
-    # 其余标记保留（硬伤标记上面已阻断，不会走到这里）
+    # 旧投稿线未达标标记与已确认残留的硬伤标记清除；其余标记保留
     risk_flags = [f for f in story.get("risk_flags") or []
                   if "未达标自动放行" not in str(f)
-                  and "低于投稿线" not in str(f)]
+                  and "低于投稿线" not in str(f)
+                  and not any(k in str(f) for k in _HARD_FLAG_KEYWORDS)]
     return {"metrics": metrics, "recovery": recovery,
-            "risk_flags": risk_flags}
+            "risk_flags": risk_flags, "content": str(body),
+            "assessment": assessment}
+
+
+async def fetch_version_content(db: Database, story: dict) -> dict | None:
+    """正文只在版本里时取版本文档：按 current_version_id、再按
+    current_version_number、最后取最新版本。"""
+    story_id = story.get("_id")
+    version_id = story.get("current_version_id")
+    if version_id:
+        doc = await db.col("short_story_versions").find_one(
+            {"_id": version_id})
+        if doc and doc.get("story_id") in (None, story_id) \
+                and str(doc.get("content") or "").strip():
+            return doc
+    version_number = _num_or_none(story.get("current_version_number"))
+    if version_number:
+        doc = await db.col("short_story_versions").find_one(
+            {"story_id": story_id,
+             "version_number": int(version_number)})
+        if doc and str(doc.get("content") or "").strip():
+            return doc
+    if version_id or version_number:
+        # 已指定当前版本但该版本无正文：不拿其他版本正文冒充当前稿
+        return None
+    doc = await db.col("short_story_versions").find_one(
+        {"story_id": story_id}, sort=[("version_number", -1)])
+    if doc and str(doc.get("content") or "").strip():
+        return doc
+    return None
 
 
 async def recover_eliminated_story(db: Database, story: dict,
                                    pass_score: float | None = None) -> dict:
-    """单篇存量淘汰稿复核恢复（幂等、条件更新防并发）。
+    """单篇存量稿状态自愈（幂等、条件更新防并发）。
 
-    达标则 eliminated→ready、清 elimination 并留 elimination_recovery
-    痕、重建投稿包；不达标/数据不足原样返回。已恢复的稿 status 已是
-    ready，重复调用直接返回，不重复留痕。
+    eliminated/failed 且门禁全过→ready（留 elimination_recovery 痕，
+    failed 注明原状态与错误）；ready 但 elimination 残留且门禁过→
+    清 elimination。正文为空时从 short_story_versions 取正文复核，
+    恢复时回填 content。不达标/数据不足原样返回（版本正文注入返回
+    文档供诊断展示，不落库）。
     """
-    if not story or story.get("status") != "eliminated":
+    if not story or story.get("status") not in (
+            "eliminated", "failed", "ready"):
+        return story
+    if story.get("status") == "ready" and not story.get("elimination"):
         return story
     if pass_score is None:
         settings = await db.get_settings()
         pass_score = float(settings.get("short_story_pass_score",
                                         SHORT_STORY_PASS_SCORE))
-    verdict = reevaluate_eliminated_story(story, pass_score=pass_score)
+    content = str(story.get("content") or "")
+    version_doc = None
+    if not content.strip():
+        version_doc = await fetch_version_content(db, story)
+        if version_doc:
+            content = str(version_doc.get("content") or "")
+    if story.get("status") == "ready":
+        assessment = _gate_assessment(
+            story, pass_score=float(pass_score),
+            content=content or None, require_content=True)
+        if not assessment["passed"]:
+            return {**story, "content": content} if content else story
+        metrics = {**assessment["base_metrics"],
+                   "score": assessment["score"],
+                   "submission_score": assessment["score"],
+                   "review_total": assessment["review_total"],
+                   "pass_score": float(pass_score),
+                   "submission_line": float(pass_score),
+                   "dimension_floor": KEY_DIMENSION_FLOOR,
+                   "dimensions": assessment["dimensions"],
+                   "elimination_reasons": [], "passed": True,
+                   "passed_submission_line": True}
+        risk_flags = [f for f in story.get("risk_flags") or []
+                      if "未达标自动放行" not in str(f)
+                      and "低于投稿线" not in str(f)
+                      and not any(k in str(f)
+                                  for k in _HARD_FLAG_KEYWORDS)]
+        auto = story.get("auto_selected") \
+            if isinstance(story.get("auto_selected"), dict) else None
+        if auto is not None:
+            auto = {**auto, "metrics": metrics, "risk_flags": risk_flags,
+                    "continuity_major_count":
+                        assessment["continuity_major_count"],
+                    "critical_count": assessment["critical_count"]}
+        updates: dict = {"elimination": None,
+                         "submission_quality": metrics,
+                         "auto_selected": auto, "risk_flags": risk_flags,
+                         "error": None, "updated_at": now()}
+        if content.strip() and not str(story.get("content") or "").strip():
+            updates["content"] = content
+            updates["actual_words"] = count_cjk_words(content)
+        if not story.get("elimination_recovery"):
+            updates["elimination_recovery"] = {
+                "recovered_at": now(),
+                "reason": "状态不一致自愈：已可投稿但淘汰记录残留，"
+                          "门禁复核全过后清除",
+                "previous_status": "ready", "previous_error": None,
+                "previous_pass_score": assessment["old_pass_score"],
+                "pass_score": float(pass_score),
+                "score": assessment["score"],
+                "review_total": assessment["review_total"],
+                "version_number": story.get("current_version_number"),
+                "previous_elimination": story.get("elimination"),
+                "note": "已可投稿状态下淘汰记录残留，复核达标且无硬伤，"
+                        "已清除淘汰记录"}
+        query: dict = {"_id": story["_id"], "status": "ready"}
+        if story.get("updated_at") is not None:
+            query["updated_at"] = story["updated_at"]
+        res = await db.col("short_stories").update_one(
+            query, {"$set": updates})
+        fresh = await db.col("short_stories").find_one(
+            {"_id": story["_id"]})
+        if res.matched_count:
+            await db.log(
+                "short_story",
+                f"短故事《{story.get('title')}》已可投稿但淘汰记录残留，"
+                "门禁复核全过已清除",
+                project_id=story["_id"])
+            return fresh or {**story, **updates}
+        return fresh or story
+    verdict = reevaluate_eliminated_story(
+        story, pass_score=float(pass_score), content=content or None)
     if verdict is None:
+        if content.strip() and not str(story.get("content") or "").strip():
+            return {**story, "content": content}
         return story
     metrics, recovery = verdict["metrics"], verdict["recovery"]
+    assessment = verdict["assessment"]
     auto = story.get("auto_selected") \
         if isinstance(story.get("auto_selected"), dict) else None
     if auto is not None:
         auto = {**auto, "metrics": metrics,
-                "risk_flags": verdict["risk_flags"]}
+                "risk_flags": verdict["risk_flags"],
+                "continuity_major_count":
+                    assessment["continuity_major_count"],
+                "critical_count": assessment["critical_count"]}
     recovered_story = {**story, "status": "ready",
                        "stage": "submission_package",
+                       "content": verdict["content"],
                        "elimination": None,
                        "elimination_recovery": recovery,
                        "submission_quality": metrics,
@@ -1543,6 +2050,7 @@ async def recover_eliminated_story(db: Database, story: dict,
                        "risk_flags": verdict["risk_flags"]}
     updates = {
         "status": "ready", "stage": "submission_package",
+        "content": verdict["content"],
         "elimination": None, "elimination_recovery": recovery,
         "submission_quality": metrics, "auto_selected": auto,
         "risk_flags": verdict["risk_flags"],
@@ -1552,11 +2060,16 @@ async def recover_eliminated_story(db: Database, story: dict,
                      "submission_score": metrics.get("submission_score")},
         "updated_at": now(),
     }
-    if not story.get("actual_words"):
-        updates["actual_words"] = count_cjk_words(story.get("content") or "")
-    # 条件更新：仅当仍是读到的那版 eliminated 稿才恢复；并发下已被
-    # 恢复/重新生成/改梗概回 draft 时 matched=0，不覆盖新状态
-    query: dict = {"_id": story["_id"], "status": "eliminated"}
+    if version_doc:
+        updates["current_version_id"] = version_doc["_id"]
+        if _num_or_none(version_doc.get("version_number")) is not None:
+            updates["current_version_number"] = int(
+                version_doc["version_number"])
+    if not story.get("actual_words") or version_doc:
+        updates["actual_words"] = count_cjk_words(verdict["content"])
+    # 条件更新：仅当仍是读到的那版稿才恢复；并发下已被恢复/重新
+    # 生成/改梗概回 draft 时 matched=0，不覆盖新状态
+    query = {"_id": story["_id"], "status": story.get("status")}
     if story.get("updated_at") is not None:
         query["updated_at"] = story["updated_at"]
     res = await db.col("short_stories").update_one(query, {"$set": updates})
@@ -1564,126 +2077,213 @@ async def recover_eliminated_story(db: Database, story: dict,
     if res.matched_count:
         await db.log(
             "short_story",
-            f"短故事《{story.get('title')}》投稿线调整后复核恢复可投稿："
+            f"短故事《{story.get('title')}》状态自愈恢复可投稿："
             f"{recovery['note']}",
             project_id=story["_id"])
+        return fresh or {**story, **updates}
     return fresh or story
 
 
 def elimination_diagnosis(story: dict,
-                          pass_score: float = SHORT_STORY_PASS_SCORE) -> list[str]:
-    """淘汰原因诊断（纯函数）：达标但淘汰必须说清哪项硬伤。
+                          pass_score: float = SHORT_STORY_PASS_SCORE,
+                          _assessment: dict | None = None) -> list[str]:
+    """淘汰/失败原因诊断（纯函数）：达标但淘汰必须说清哪项硬伤。
 
-    汇总落库淘汰原因 + 按现行投稿线重算（分数/关键维度/档位/试读），
-    数据缺失也明示缺什么；status=eliminated 时保证非空。
+    数据源并集同门禁评估；failed 首条写生成失败与 error，另列分数/
+    硬伤阻断原因，与淘汰区分。eliminated/failed 时保证非空。
     """
-    if not story or story.get("status") != "eliminated":
+    if not story or story.get("status") not in ("eliminated", "failed"):
         return []
-    metrics = story.get("submission_quality") \
-        if isinstance(story.get("submission_quality"), dict) else {}
-    elim = story.get("elimination") \
-        if isinstance(story.get("elimination"), dict) else {}
-    auto = story.get("auto_selected") \
-        if isinstance(story.get("auto_selected"), dict) else {}
+    assessment = _assessment or _gate_assessment(
+        story, pass_score=float(pass_score))
     reasons: list[str] = []
-
-    def add(text: str):
-        text = str(text or "").strip()
-        if text and text not in reasons:
+    if story.get("status") == "failed":
+        error = str(story.get("error") or "").strip()
+        reasons.append(f"生成失败：{error}" if error
+                       else "生成失败（未记录具体错误）")
+    for text in assessment["blocking_reasons"]:
+        if text not in reasons:
             reasons.append(text)
-
-    score = _num_or_none(metrics.get("score")) \
-        or _num_or_none(metrics.get("submission_score")) \
-        or _num_or_none(elim.get("score"))
-    review_total = _num_or_none(metrics.get("review_total")) \
-        or _num_or_none(elim.get("review_total"))
-    if score is not None and score < pass_score:
-        add(f"投稿质量分{score:g}低于投稿线{pass_score:g}")
-    if review_total is not None and review_total < pass_score:
-        add(f"严格审核总分{review_total:g}低于投稿线{pass_score:g}")
-    dims: dict = {}
-    for src in (metrics.get("dimensions"), elim.get("dimensions")):
-        if isinstance(src, dict):
-            for k, v in src.items():
-                n = _num_or_none(v)
-                if n is not None:
-                    dims[k] = min(dims[k], n) if k in dims else n
-    for k in KEY_DIMENSIONS:
-        if k in dims and dims[k] < KEY_DIMENSION_FLOOR:
-            add(f"关键维度「{DIMENSION_LABELS.get(k, k)}」{dims[k]:g}分，"
-                f"低于下限{KEY_DIMENSION_FLOOR:g}分")
-    # 落库硬项原因（分数类已按现行线重算，旧线文案不重复展示）
-    for src in (metrics.get("elimination_reasons"), elim.get("reasons")):
-        for r in src or []:
-            if isinstance(r, dict) and r.get("code") not in _SCORE_REASON_CODES:
-                add(r.get("label") or r.get("code") or "")
-    if (_num_or_none(auto.get("critical_count")) or 0) > 0:
-        add("存在 critical 问题（选优记录）")
-    if (_num_or_none(auto.get("continuity_major_count")) or 0) > 0:
-        add("存在连续性 major（选优记录，阻断投稿）")
-    for flag in story.get("risk_flags") or []:
-        if any(k in str(flag) for k in ("critical", "连续性 major",
-                                        "合规未通过", "原创性未通过")):
-            add(f"风险标记含硬伤：{flag}")
-    content = story.get("content") or ""
-    if not str(content).strip() and story.get("actual_words"):
-        wt = word_tier(int(story["actual_words"]), story.get("target_tier"),
-                       story.get("target_words"))
-        if wt["tier"] in ("below_signing", "over_limit", "between_tiers") \
-                or (story.get("target_tier") and wt["matches_target"] is False):
-            add(f"字数档位不达标：实际{story['actual_words']}字落入"
-                f"「{wt['label']}」")
-    if str(content).strip():
-        directory = build_chapter_directory(story, content)
-        publish_words = directory["publish_words"]
-        wt = word_tier(publish_words, story.get("target_tier"),
-                       story.get("target_words"))
-        if wt["tier"] in ("below_signing", "over_limit", "between_tiers") \
-                or (story.get("target_tier") and wt["matches_target"] is False):
-            add(f"字数档位不达标：实际{publish_words}字落入「{wt['label']}」")
-        if publish_words >= SIGNING_MIN_WORDS and compute_trial_reading_node(
-                directory["copy_text"], story.get("outline")) is None:
-            add("试读节点不合规：无法在前30%之后、结尾之前取到段落边界")
+    if assessment["passed"]:
+        reasons.append(
+            "分数达标且未见硬伤，淘汰状态残留，刷新后将自动复核恢复"
+            if story.get("status") == "eliminated" else
+            "分数达标且未见硬伤，失败状态残留，刷新后将自动复核恢复")
     if not reasons:
-        # 无硬伤却仍淘汰：要么数据不完整无法复核，要么状态残留待恢复
-        missing = []
-        if score is None or review_total is None:
-            missing.append("审稿分数")
-        if any(k not in dims for k in KEY_DIMENSIONS):
-            missing.append("关键维度分")
-        if not str(content).strip() and not story.get("actual_words"):
-            missing.append("正文")
-        current_ver = story.get("current_version_number")
-        stale = any(ver is not None and current_ver is not None
-                    and int(ver) != int(current_ver)
-                    for ver in (elim.get("version_number"),
-                                auto.get("version_number")))
-        if stale:
-            add("审查数据对应旧版本，与当前版本不一致，无法复核恢复，"
-                "请重新生成")
-        elif missing:
-            add(f"审查数据不完整（缺{'、'.join(missing)}），"
-                "无法确认无硬伤复核恢复，请重新生成")
-        else:
-            add("分数达标且未见硬伤，淘汰状态残留，刷新后将自动复核恢复")
+        reasons.append("未达投稿门禁（旧记录未保存具体原因），"
+                       "请一键返工或重新生成")
     return reasons
 
 
 async def recover_eliminated_stories(db: Database,
                                      pass_score: float | None = None) -> int:
-    """启动时一次性扫描全部存量淘汰稿复核恢复，返回恢复篇数。"""
+    """启动扫描存量稿状态自愈：eliminated/failed 门禁全过恢复 ready，
+    ready 淘汰记录残留清除。返回实际修复篇数，重复扫描幂等。"""
     if pass_score is None:
         settings = await db.get_settings()
         pass_score = float(settings.get("short_story_pass_score",
                                         SHORT_STORY_PASS_SCORE))
     recovered = 0
-    async for story in db.col("short_stories").find(
-            {"status": "eliminated"}):
+    query = {"$or": [{"status": {"$in": ["eliminated", "failed"]}},
+                     {"status": "ready",
+                      "elimination": {"$ne": None}}]}
+    async for story in db.col("short_stories").find(query):
         out = await recover_eliminated_story(db, story,
                                              pass_score=pass_score)
-        if out.get("status") == "ready":
-            recovered += 1
+        if out.get("status") == "ready" and (
+                story.get("status") != "ready"
+                or not out.get("elimination")):
+            if story.get("status") != "ready" or story.get("elimination"):
+                recovered += 1
     return recovered
+
+
+# ==================== 一键返工（保留正文/大纲） ====================
+_REWORK_SUGGESTIONS = {
+    "投稿质量": "优先补开篇吸引力、冲突清晰度、反转合理性、结局情绪"
+                "兑现并删重复注水，投稿质量分与严格审核总分均须达投稿线",
+    "连续性": "逐条修复连续性矛盾（人物/时间/道具/因果），不得引入新矛盾",
+    "合规": "删除或改写合规红线内容，复审合规须通过",
+    "原创性": "改写重复/相似段落与情节表达，确保原创性复审通过",
+    "开篇钩子": "开篇300字内抛出核心困境/冲突并带对白或疑问",
+    "解锁点": "把最强解锁点提前到全文前30%以内并写进正文",
+    "结尾反转": "结尾补反转/留白/回环，呼应开篇意象",
+    "注水": "删填充套话与重复心理描写，用事件与对白推进",
+    "字数档位": "调整篇幅落入目标档位，不靠注水凑字",
+    "试读节点": "在前30%之后、结尾之前留出段落边界作试读节点",
+}
+_REASON_ISSUE_TYPES = {
+    "critical_issue": "连续性", "continuity_major": "连续性",
+    "compliance_redline": "合规", "originality_failed": "原创性",
+    "hook_missing": "开篇钩子", "unlock_missing": "解锁点",
+    "ending_missing": "结尾反转", "water_major": "注水",
+    "tier_mismatch": "字数档位", "trial_node_invalid": "试读节点",
+    "risk_flag_hard": "合规",
+}
+
+
+def build_rework_issues(story: dict,
+                        pass_score: float = SHORT_STORY_PASS_SCORE,
+                        content: str | None = None) -> list[dict]:
+    """一键返工 pending_issues：淘汰原因转 issue + 最新审查 issues，
+    去重；至少一条投稿质量 issue 含分数与阻断原因。"""
+    assessment = _gate_assessment(story, pass_score=float(pass_score),
+                                  content=content)
+    score, review_total = assessment["score"], assessment["review_total"]
+    blocking = [b for b in assessment["blocking_reasons"]]
+    if not blocking:
+        blocking = elimination_diagnosis(story, pass_score=pass_score)
+    score_text = (
+        f"投稿质量分 {score:g} / 严格审核总分 {review_total:g}"
+        if score is not None and review_total is not None else
+        "投稿质量分/严格审核总分未完整记录")
+    issues: list[dict] = [{
+        "type": "投稿质量", "category": "short_story", "severity": "major",
+        "evidence_verified": True,
+        "evidence": f"{score_text}，投稿线 {float(pass_score):g}；"
+                    f"阻断原因：{'；'.join(blocking) if blocking else '状态残留'}",
+        "location": "全篇",
+        "suggestion": _REWORK_SUGGESTIONS["投稿质量"]}]
+    seen = {("投稿质量", issues[0]["evidence"][:100])}
+
+    def add(issue: dict):
+        issue_type = str(issue.get("type") or "投稿质量")
+        evidence = str(issue.get("evidence") or issue.get("label") or "")
+        key = (issue_type, evidence[:100])
+        if not evidence or key in seen:
+            return
+        seen.add(key)
+        issues.append({
+            "type": issue_type,
+            "category": issue.get("category") or "short_story",
+            "severity": issue.get("severity") or "major",
+            "evidence_verified": issue.get("evidence_verified", True),
+            "evidence": evidence,
+            "location": issue.get("location") or "全篇",
+            "suggestion": issue.get("suggestion")
+            or _REWORK_SUGGESTIONS.get(issue_type, "按阻断原因逐项修复")})
+
+    for item in assessment["normalized_reasons"]:
+        if item["_category"] == "generic":
+            continue
+        issue_type = _REASON_ISSUE_TYPES.get(item["code"], "投稿质量")
+        evidence = str(item.get("evidence") or "")
+        if not evidence or re.fullmatch(r"[a-z_]+=[\d.]+", evidence):
+            evidence = item.get("label") or evidence
+        add({"type": issue_type, "severity": "major",
+             "evidence": evidence,
+             "suggestion": _REWORK_SUGGESTIONS.get(issue_type)})
+    # 最新审查 issues（最后一轮记录，不限版本）
+    reviews = [r for r in story.get("reviews") or []
+               if isinstance(r, dict)]
+    if reviews:
+        entry = normalize_review_entry(reviews[-1])
+        for issue in entry.get("issues") or []:
+            if isinstance(issue, dict):
+                add(issue)
+    return issues
+
+
+def build_rework_candidate(story: dict, pending_issues: list[dict],
+                           pass_score: float = SHORT_STORY_PASS_SCORE,
+                           content: str | None = None,
+                           version_doc: dict | None = None) -> dict:
+    """当前稿选优候选：返工后选优不丢失原稿（metrics/auto 计数齐全）。"""
+    assessment = _gate_assessment(story, pass_score=float(pass_score),
+                                  content=content)
+    src = assessment["sources"]
+    review = src["review"] or {}
+    quality_leg = review.get("quality") \
+        if isinstance(review.get("quality"), dict) else {}
+    metrics = {**assessment["base_metrics"],
+               "score": assessment["score"],
+               "submission_score": assessment["score"],
+               "review_total": assessment["review_total"],
+               "pass_score": float(pass_score),
+               "submission_line": float(pass_score),
+               "dimension_floor": KEY_DIMENSION_FLOOR,
+               "dimensions": assessment["dimensions"],
+               "elimination_reasons": assessment["kept_reasons"],
+               "passed": assessment["passed"],
+               "passed_submission_line": assessment["passed"]}
+    version_number = _num_or_none(
+        (version_doc or {}).get("version_number")) \
+        or _num_or_none(story.get("current_version_number")) or 1
+    kept_codes = {r["code"] for r in assessment["kept_reasons"]}
+    score = assessment["score"] or 0
+    return {
+        "version_number": int(version_number),
+        "version_id": (version_doc or {}).get("_id")
+        or story.get("current_version_id"),
+        "title": story.get("title"),
+        "total": assessment["review_total"],
+        "scores": quality_leg.get("scores") or {},
+        "critical_count": assessment["critical_count"],
+        "continuity_major_count": assessment["continuity_major_count"],
+        "quality_passed": bool(
+            assessment["review_total"] is not None
+            and assessment["review_total"] >= pass_score
+            and not assessment["critical_count"]
+            and not assessment["continuity_major_count"]),
+        "originality_passed": "originality_failed" not in kept_codes,
+        "compliance_passed": "compliance_redline" not in kept_codes
+        and "risk_flag_hard" not in kept_codes,
+        "submission_passed": assessment["passed"],
+        "metrics": metrics,
+        "selection_score": round(
+            score - 5 * len(assessment["kept_reasons"]), 1),
+        "issues": pending_issues,
+        "originality_issues": [],
+        "violations": [],
+        "round": historical_max_round(story),
+    }
+
+
+def historical_max_round(story: dict) -> int:
+    """历史最大审查轮次（reviews[].round）。"""
+    rounds = [int(_num_or_none(r.get("round")) or 0)
+              for r in story.get("reviews") or [] if isinstance(r, dict)]
+    return max(rounds) if rounds else 0
 
 
 # ==================== Agent 专用提示词（复用现有角色与模型任务类型） ====================
@@ -3103,6 +3703,8 @@ async def produce_short_story(db: Database, task: dict) -> dict:
                 "selection_score": best.get("selection_score"),
                 "metrics": metrics,
                 "critical_count": best.get("critical_count"),
+                "continuity_major_count":
+                    best.get("continuity_major_count"),
                 "rework_rounds": rework_done, "risk_flags": risk_flags,
                 "reason": "返工上限多指标自动选优", "at": now()}
             checkpoint.update({"auto_selected": auto_selected,

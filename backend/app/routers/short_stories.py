@@ -13,13 +13,18 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import short_story as ss
+from .. import toutiao as tt
 from ..attribution import ensure_attribution, model_summary
 from ..db import Database, DuplicateKeyError
 from ..deps import get_db, ok
-from ..utils import new_id, now, page_args, paged, serialize
+from ..utils import (count_cjk_words, new_id, now, page_args, paged,
+                     serialize, shingle_hashes)
 
 router = APIRouter(prefix="/short-stories", tags=["short-stories"])
 ACTIVE_TASK_STATUSES = ["PENDING", "RUNNING", "REVIEWING", "REVISING"]
+# Qin 定版：新闻热点只写微头条/文章，短故事只收小说市场/题材选题
+HOTSPOT_BLOCK_DETAIL = ("新闻热点请到头条模块写微头条/文章，"
+                        "短故事只收小说题材选题")
 
 
 class ShortStoryCreate(BaseModel):
@@ -147,20 +152,23 @@ async def list_short_stories(page: int = 1, page_size: int = 12,
                                              "generation_segments": 0,
                                              "shingle_hashes": 0})
             .sort("updated_at", -1).skip(skip).limit(limit)]
-    # 本页存量淘汰稿惰性复核（需正文核档位，单独取全文）；恢复的
-    # 从 eliminated 筛选总数中扣除，刷新后分页自然修正
+    # 本页存量稿惰性复核（eliminated/failed 门禁全过恢复 ready、
+    # ready 淘汰记录残留清除；需正文/审查数据，单独取全文复核+诊断，
+    # serialize 时再剔 content/reviews 返回）；状态变化的从对应筛选
+    # 总数中扣除，刷新后分页自然修正
     for i, row in enumerate(rows):
-        if row.get("status") == "eliminated":
+        if row.get("status") in ("eliminated", "failed") or (
+                row.get("status") == "ready" and row.get("elimination")):
             full = await db.col("short_stories").find_one({"_id": row["_id"]})
             if full:
                 out = await ss.recover_eliminated_story(db, full)
-                if out.get("status") != "eliminated":
-                    rows[i] = {k: v for k, v in out.items()
-                               if k not in ("content", "reviews",
-                                            "generation_segments",
-                                            "shingle_hashes")}
-                    if status == "eliminated":
-                        total = max(0, total - 1)
+                # 保留 content/reviews 供 serialize 复核诊断（序列化时
+                # 剔除不返回），分段/指纹不进列表响应
+                rows[i] = {k: v for k, v in out.items()
+                           if k not in ("generation_segments",
+                                        "shingle_hashes")}
+                if status and out.get("status") != status:
+                    total = max(0, total - 1)
     items = [ss.serialize_story(s) for s in rows]
     data = paged(items, total, page, page_size)
     data["genres"] = ss.SUGGESTED_GENRES
@@ -182,11 +190,18 @@ async def create_short_story(payload: ShortStoryCreate,
     genre = (payload.genre or "").strip()
     tags = _clean_tags(payload.tags)
     topic_snapshot = None
+    # 硬拦热点：标题带热点类型前缀（手动填也拦）
+    if tt.hotspot_title_type(title):
+        raise HTTPException(status_code=400, detail=HOTSPOT_BLOCK_DETAIL)
     if payload.topic_candidate_id:
         cand = await db.col("topic_candidates").find_one(
             {"_id": payload.topic_candidate_id})
         if not cand:
             raise HTTPException(status_code=404, detail="市场选题候选不存在")
+        # 硬拦热点候选（含存量短故事素材/长篇题材）：只留头条模块
+        if tt.is_hotspot_candidate(cand):
+            raise HTTPException(status_code=400,
+                                detail=HOTSPOT_BLOCK_DETAIL)
         # 从市场候选转入：填充字段，不改候选状态，仅标记已转短故事
         title = title or str(cand.get("title") or "").strip()
         genre = genre or str(cand.get("genre") or "").strip()
@@ -246,14 +261,11 @@ async def create_short_story(payload: ShortStoryCreate,
 
 
 
-_TOUTIAO_TITLE_RE = re.compile(r"^【(微头条观点|资讯解读|短故事素材|长篇题材)】")
-
-
 async def _miscreated_toutiao_stories(db: Database) -> list[dict]:
-    """存量误建短故事：头条选题被自动建成短故事且未投稿。
+    """存量误建短故事：新闻热点被建成短故事且未投稿（含已淘汰/失败稿）。
 
-    识别：来源标记 auto_create/头条快照、候选来源为头条热点、
-    或标题带头条类型前缀。已投稿/已签约绝不进清理清单。
+    识别（任一信号）：标题带热点类型前缀、关联候选为热点候选、
+    topic_snapshot 来源/标题为热点。已投稿/已签约绝不进清单。
     """
     rows = [s async for s in db.col("short_stories").find(
         {"submission_status": {"$in": ["not_submitted", None, ""]},
@@ -264,32 +276,118 @@ async def _miscreated_toutiao_stories(db: Database) -> list[dict]:
     if cand_ids:
         cands = {c["_id"]: c async for c in db.col("topic_candidates").find(
             {"_id": {"$in": cand_ids}})}
+    migrated = {w["migrated_from_story_id"] async for w in
+                db.col("toutiao_works").find(
+                    {"migrated_from_story_id": {"$exists": True}},
+                    {"migrated_from_story_id": 1})}
     out = []
     for s in rows:
         cand = cands.get(s.get("topic_candidate_id")) or {}
         snap = s.get("topic_snapshot") or {}
+        title_type = tt.hotspot_title_type(s.get("title"))
         reason = ""
-        if cand.get("source") == "头条热点" or snap.get("source") == "头条热点":
-            reason = "头条选题自动创建"
-        elif _TOUTIAO_TITLE_RE.match(s.get("title") or ""):
-            reason = "标题带头条选题类型前缀"
-        elif s.get("source") == "auto_create" and cand.get("toutiao_type"):
-            reason = "头条选题自动创建"
+        if tt.is_hotspot_candidate(cand):
+            reason = "新闻热点选题误建短故事"
+        elif tt.is_hotspot_candidate(snap):
+            reason = "新闻热点选题误建短故事"
+        elif title_type:
+            reason = "标题带热点选题类型前缀"
         if not reason:
             continue
+        toutiao_type = (cand.get("toutiao_type") or title_type
+                        or tt.hotspot_title_type(snap.get("title")) or "")
         out.append({
             "id": s["_id"], "title": s.get("title") or "",
             "status": s.get("status") or "",
             "submission_status": s.get("submission_status") or "not_submitted",
-            "toutiao_type": cand.get("toutiao_type") or "",
+            "toutiao_type": toutiao_type,
+            "work_type": "micro" if toutiao_type == "micro_opinion"
+                         else "article",
+            "migrated": s["_id"] in migrated,
             "reason": reason,
             "created_at": serialize(s.get("created_at"))})
     return out
 
 
+async def _migrate_story_to_toutiao(db: Database, story: dict) -> dict:
+    """误建稿迁到头条模块：建 toutiao_works 作品（幂等），原稿归档不删。
+
+    work_type：微头条观点→micro，其余→article；标题去热点前缀，
+    event_title 为去前缀标题；正文用现有正文截断，无正文用梗概；
+    合规 check 通过且有正文→ready，否则 draft（合规未过不给可复制正文）。
+    作品 _id 由原稿 id 确定性生成，重复迁移不重复建。
+    """
+    sid = story["_id"]
+    existing = await db.col("toutiao_works").find_one(
+        {"migrated_from_story_id": sid})
+    if existing:
+        return existing
+    cand = {}
+    if story.get("topic_candidate_id"):
+        cand = await db.col("topic_candidates").find_one(
+            {"_id": story["topic_candidate_id"]}) or {}
+    snap = story.get("topic_snapshot") or {}
+    type_key, clean_title = tt.strip_hotspot_title(story.get("title"))
+    type_key = cand.get("toutiao_type") or type_key \
+        or tt.hotspot_title_type(snap.get("title"))
+    if not clean_title:
+        _, clean_title = tt.strip_hotspot_title(
+            cand.get("title") or snap.get("title") or "热点事件")
+    work_type = "micro" if type_key == "micro_opinion" else "article"
+    body = str(story.get("content") or "").strip()
+    if not body:
+        body = str(story.get("synopsis") or story.get("premise")
+                   or cand.get("premise") or "").strip()
+    body = body[:1500 if work_type == "micro" else 6000]
+    titles = [clean_title[:60]]
+    alt = f"{clean_title}，到底怎么回事？"[:60]
+    if alt not in titles:
+        titles.append(alt)
+    compliance = tt.compliance_check(body + " ".join(titles))
+    domain = cand.get("genre") if cand.get("genre") in tt.DOMAINS \
+        else (story.get("genre") if story.get("genre") in tt.DOMAINS
+              else "综合")
+    evidence = cand.get("evidence") if isinstance(
+        cand.get("evidence"), dict) else {}
+    source_url = evidence.get("source_url") or ""
+    doc = {
+        "_id": f"ttwork_mig_{sid}", "title": clean_title[:80],
+        "domain": domain, "work_type": work_type,
+        "event_title": clean_title[:500],
+        "status": "ready" if compliance["passed"] and body else "draft",
+        "package": {
+            "titles": titles,
+            "body": body if compliance["passed"] else "",
+            "image_tips": ["配图建议：使用自有或已授权图片，避免盗用新闻原图",
+                           "封面大字不超过两行，突出事件关键词"],
+            "source_note": (
+                f"由短故事误建迁移：原短故事《{story.get('title') or ''}》"
+                "已归档（未删除），新闻热点改写微头条/文章；"
+                + (f"热点来源：{source_url}；" if source_url else "")
+                + "发布前核对事实与来源，以官方通报为准。"),
+            "fact_check_note": compliance["note"],
+            "publish_checklist": ["核对事实与来源", "配图版权确认",
+                                  "人工在头条后台发布", "发布后回填数据复盘"],
+        },
+        "compliance": compliance,
+        "migrated_from_story_id": sid,
+        "migrated_from_candidate_id": story.get("topic_candidate_id"),
+        "created_at": now(), "updated_at": now(),
+    }
+    try:
+        await db.col("toutiao_works").insert_one(doc)
+    except DuplicateKeyError:
+        existing = await db.col("toutiao_works").find_one(
+            {"migrated_from_story_id": sid})
+        if existing:
+            return existing
+        raise
+    return doc
+
+
 class CleanupIn(BaseModel):
     story_ids: list[str] = Field(default_factory=list, max_length=200)
-    action: str = "delete"  # delete | archive
+    action: str = "delete"  # delete | archive | migrate_toutiao
     confirm: bool = False
 
 
@@ -303,21 +401,46 @@ async def list_miscreated_toutiao(db: Database = Depends(get_db)):
 @router.post("/auto-created-toutiao/cleanup")
 async def cleanup_miscreated_toutiao(payload: CleanupIn,
                                      db: Database = Depends(get_db)):
-    """批量清理误建短故事：须 confirm 且只处理清单内未投稿稿。
+    """批量处理误建短故事：须 confirm 且只处理清单内未投稿稿。
 
-    生成中的先取消任务再删；归档则置 archived 默认列表不再显示。
+    delete 删除 / archive 归档 / migrate_toutiao 迁到头条模块
+    （建微头条/文章作品，原稿归档不删，候选解除关联并标
+    routed_to=toutiao，幂等不重复建）。生成中的先取消任务；
+    已投稿/已签约一律跳过不迁不删。
     """
     if not payload.confirm:
         raise HTTPException(status_code=400,
                             detail="批量清理须先看清单并确认")
-    if payload.action not in ("delete", "archive"):
-        raise HTTPException(status_code=400, detail="清理方式只能是删除或归档")
+    if payload.action not in ("delete", "archive", "migrate_toutiao"):
+        raise HTTPException(
+            status_code=400,
+            detail="处理方式只能是删除、归档或迁移到头条")
     eligible = {i["id"]: i for i in await _miscreated_toutiao_stories(db)}
-    done, skipped = [], []
+    done, skipped, migrated = [], [], []
     for sid in payload.story_ids:
         if sid not in eligible:
+            # 幂等：已迁移过的（原稿已归档不在清单内）不重复建作品
+            if payload.action == "migrate_toutiao":
+                existing = await db.col("toutiao_works").find_one(
+                    {"migrated_from_story_id": sid})
+                if existing:
+                    done.append(sid)
+                    migrated.append({"story_id": sid,
+                                     "work_id": existing["_id"],
+                                     "work_type": existing.get("work_type")})
+                    continue
             skipped.append(sid)
             continue
+        story = await db.col("short_stories").find_one({"_id": sid})
+        if not story or story.get("submission_status") in (
+                "submitted", "signed"):
+            skipped.append(sid)
+            continue
+        work = None
+        if payload.action == "migrate_toutiao":
+            # 先建头条作品再归档原稿：中途失败原稿还在清单可重试，
+            # 重试靠 migrated_from_story_id 查重不重复建
+            work = await _migrate_story_to_toutiao(db, story)
         # 先墓碑归档（条件写：仍未投稿才动）再取消任务：worker 的
         # fencing 写回随即失效，防删后继续写/复活；竞态下已投稿跳过
         tomb = await db.col("short_stories").update_one(
@@ -342,14 +465,30 @@ async def cleanup_miscreated_toutiao(payload: CleanupIn,
             await db.col("topic_candidates").update_many(
                 {"short_story_id": sid},
                 {"$unset": {"short_story_id": "", "short_story_at": ""},
-                 "$set": {"status": "candidate", "updated_at": now()}})
+                 "$set": {"status": "candidate", "routed_to": "toutiao",
+                          "updated_at": now()}})
+        elif payload.action == "migrate_toutiao":
+            # 候选解除短故事关联并标记只留头条（按 short_story_id 与
+            # 故事记录的候选 id 双路更新，防关联字段不一致漏解）
+            cand_ids = {story.get("topic_candidate_id")} - {None}
+            await db.col("topic_candidates").update_many(
+                {"$or": [{"short_story_id": sid},
+                         {"_id": {"$in": list(cand_ids)},
+                          "short_story_id": {"$exists": False}}]},
+                {"$unset": {"short_story_id": "", "short_story_at": ""},
+                 "$set": {"routed_to": "toutiao", "updated_at": now()}})
+            migrated.append({"story_id": sid, "work_id": work["_id"],
+                             "work_type": work.get("work_type")})
         done.append(sid)
+    action_label = {"delete": "删除", "archive": "归档",
+                    "migrate_toutiao": "迁移到头条"}[payload.action]
     await db.log("short_story",
-                 f"批量清理头条误建短故事 {len(done)} 篇"
-                 f"（{'删除' if payload.action == 'delete' else '归档'}）",
+                 f"批量{action_label}新闻热点误建短故事 {len(done)} 篇",
                  level="WARNING")
-    return ok({"done": done, "skipped": skipped,
-               "action": payload.action}, "清理完成")
+    return ok({"done": done, "skipped": skipped, "migrated": migrated,
+               "action": payload.action},
+              "已迁移到头条模块，原稿已归档"
+              if payload.action == "migrate_toutiao" else "清理完成")
 
 
 @router.get("/{story_id}")
@@ -603,6 +742,172 @@ async def generate_short_story(story_id: str,
     return ok({"task": serialize(task), "created": True,
                "story": ss.serialize_story(story)},
               "短故事生成任务已入队")
+
+
+@router.post("/{story_id}/rework")
+async def rework_short_story(story_id: str,
+                             db: Database = Depends(get_db)):
+    """一键返工：仅 eliminated/failed 且有正文，保留大纲/设定卡/正文，
+    以淘汰原因+最新审查问题为 pending_issues 入队 revising 任务，
+    不清 outline、不从头生成（与 generate 重新生成区分）。"""
+    story = await _get_story(db, story_id)
+    active = await _active_task(db, story_id)
+    if active:
+        return ok({"task": serialize(active), "created": False,
+                   "story": ss.serialize_story(story)},
+                  "已有活跃生成任务，已防重复入队")
+    if story.get("status") not in ("eliminated", "failed"):
+        raise HTTPException(
+            status_code=400,
+            detail="只有已淘汰或生成失败的短故事可以一键返工")
+    _resolve_target(story.get("target_tier"), story.get("target_words"))
+    content = str(story.get("content") or "")
+    version_doc = None
+    if not content.strip():
+        version_doc = await ss.fetch_version_content(db, story)
+        if version_doc:
+            content = str(version_doc.get("content") or "")
+    if not content.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="这篇还没有正文，无法保留正文返工，请先点生成")
+    settings = await db.get_settings()
+    pass_score = float(settings.get("short_story_pass_score",
+                                    ss.SHORT_STORY_PASS_SCORE))
+    pending_issues = ss.build_rework_issues(
+        story, pass_score=pass_score, content=content)
+    candidate = ss.build_rework_candidate(
+        story, pending_issues, pass_score=pass_score, content=content,
+        version_doc=version_doc)
+    if version_doc is None:
+        # 当前稿版本未落库时补落基线版本：返工新版本取下一号，
+        # 选优候选不被同号新稿顶掉，原稿不丢失
+        existing = await db.col("short_story_versions").find_one(
+            {"story_id": story_id,
+             "version_number": candidate["version_number"]})
+        if existing and str(existing.get("content") or "").strip():
+            version_doc = existing
+            candidate["version_id"] = existing["_id"]
+        elif not existing:
+            version_doc = {
+                "_id": new_id("sver_"), "story_id": story_id,
+                "version_number": candidate["version_number"],
+                "title": story.get("title") or "", "content": content,
+                "word_count": count_cjk_words(content),
+                "source": "rework_base", "task_id": None,
+                "created_at": now(),
+                "shingle_hashes": shingle_hashes(content)}
+            try:
+                await db.col("short_story_versions").insert_one(version_doc)
+                candidate["version_id"] = version_doc["_id"]
+            except DuplicateKeyError:
+                version_doc = await db.col(
+                    "short_story_versions").find_one(
+                    {"story_id": story_id,
+                     "version_number": candidate["version_number"]})
+                if version_doc:
+                    candidate["version_id"] = version_doc["_id"]
+    round_no = ss.historical_max_round(story)
+    prev_task = await _latest_task(db, story_id)
+    prev_round = ((prev_task or {}).get("checkpoint") or {}).get("round")
+    if isinstance(prev_round, (int, float)):
+        round_no = max(round_no, int(prev_round))
+    checkpoint = {
+        "stage": "revising",
+        "outline": story.get("outline"),
+        "setting_card": story.get("setting_card"),
+        "current_content": content,
+        "current_title": story.get("title"),
+        "current_version_id": candidate["version_id"],
+        "current_version_number": candidate["version_number"],
+        "pending_issues": pending_issues,
+        "rework_count": 0,
+        "round": round_no,
+        "review_candidates": [candidate],
+        "near_line_polish_done": False,
+        "revision": {},
+        "segments": {},
+    }
+    task_id = new_id("task_")
+    updates = {
+        "status": "queued", "stage": "revising", "error": None,
+        "elimination": None, "ready_at": None,
+        "active_task_id": task_id, "content": content,
+        "progress": {"stage": "revising", "percent": 60,
+                     "message": "一键返工：保留原正文与大纲，按淘汰原因返工",
+                     "segments_done": 0, "segments_total": 5},
+        "updated_at": now(),
+    }
+    if version_doc:
+        updates["current_version_id"] = version_doc["_id"]
+        if isinstance(version_doc.get("version_number"), (int, float)):
+            updates["current_version_number"] = int(
+                version_doc["version_number"])
+    if not story.get("actual_words"):
+        updates["actual_words"] = count_cjk_words(content)
+    # 原子认领故事（CAS 状态+updated_at）：并发 rework/generate 只有
+    # 一个胜出，胜者 active_task_id 预指向将插入的任务
+    claim_q: dict = {"_id": story_id, "status": story.get("status")}
+    if story.get("updated_at") is not None:
+        claim_q["updated_at"] = story["updated_at"]
+    claim = await db.col("short_stories").update_one(
+        claim_q, {"$set": updates})
+    if not claim.matched_count:
+        active = await _active_task(db, story_id)
+        if active:
+            fresh = await _get_story(db, story_id)
+            return ok({"task": serialize(active), "created": False,
+                       "story": ss.serialize_story(fresh)},
+                      "已有活跃生成任务，已防重复入队")
+        raise HTTPException(status_code=409,
+                            detail="短故事状态刚变化，请刷新后重试")
+    task = {
+        "_id": task_id, "project_id": story_id,
+        "task_type": "write_short_story", "status": "PENDING",
+        "priority": 6, "payload": {"story_id": story_id},
+        "checkpoint": checkpoint, "progress": 0, "attempts": 0,
+        "max_attempts": 3, "rework_count": 0,
+        "max_rework": int(settings.get("max_rework_rounds", 3) or 3),
+        "max_rework_explicit": False, "execution_token": None,
+        "paused": False, "cancel_requested": False, "locked_by": None,
+        "lease_expires_at": None, "error": None, "result": None,
+        "cost": 0.0, "tokens": 0,
+        "idempotency_key": f"short-story:{task_id}",
+        "parent_task_id": None, "agent": "orchestrator",
+        "created_at": now(), "updated_at": now(),
+        "started_at": None, "finished_at": None, "resume_count": 0,
+    }
+    try:
+        await db.col("agent_tasks").insert_one(task)
+    except DuplicateKeyError:
+        # 活跃任务唯一索引兜底：回滚认领，返回胜者任务
+        await db.col("short_stories").update_one(
+            {"_id": story_id, "active_task_id": task_id},
+            {"$set": {"active_task_id": None,
+                      "status": story.get("status"),
+                      "stage": story.get("stage"),
+                      "elimination": story.get("elimination"),
+                      "error": story.get("error"),
+                      "ready_at": story.get("ready_at"),
+                      "updated_at": now()}})
+        active = await _active_task(db, story_id)
+        if active:
+            fresh = await _get_story(db, story_id)
+            return ok({"task": serialize(active), "created": False,
+                       "story": ss.serialize_story(fresh)},
+                      "已有活跃生成任务，已防重复入队")
+        raise HTTPException(status_code=409,
+                            detail="返工任务入队冲突，请刷新后重试")
+    await db.col("task_logs").insert_one({
+        "_id": new_id("tlog_"), "task_id": task_id,
+        "project_id": story_id, "from_status": None,
+        "to_status": "PENDING",
+        "reason": "创建任务：短故事一键返工（保留正文与大纲）",
+        "created_at": now()})
+    story = await _get_story(db, story_id)
+    return ok({"task": serialize(task), "created": True,
+               "story": ss.serialize_story(story)},
+              "短故事返工任务已入队（保留原正文与大纲）")
 
 
 @router.post("/{story_id}/submission-status")

@@ -266,7 +266,7 @@ async def test_toutiao_topic_unique_and_stock_dedupe(db):
                          tt.generate_topics(db, top_n=1))
     cands = [c async for c in db.col("topic_candidates").find(
         {"source": "头条热点"})]
-    assert len(cands) == 4
+    assert len(cands) == 2  # 热点只生成微头条观点/资讯解读两类
     assert all(c["evidence"]["source_url"] == "" for c in cands)
     # 存量重复候选去重
     dup = dict(cands[0])
@@ -276,7 +276,7 @@ async def test_toutiao_topic_unique_and_stock_dedupe(db):
     db._nf_toutiao_index_ready = False
     await tt.ensure_indexes(db)
     assert await db.col("topic_candidates").count_documents(
-        {"source": "头条热点"}) == 4
+        {"source": "头条热点"}) == 2
 
 
 async def test_collect_mutex(db):

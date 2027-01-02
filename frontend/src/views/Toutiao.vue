@@ -79,7 +79,7 @@
     <div class="nf-grid-2">
       <div class="nf-card" id="nf-sec-candidates">
         <div class="nf-card-title">热点选题候选</div>
-        <el-table :data="data?.candidates || []" size="small" max-height="360" empty-text="暂无候选，点热点转选题生成四类选题">
+        <el-table :data="data?.candidates || []" size="small" max-height="360" empty-text="暂无候选，点热点转选题生成微头条观点/资讯解读两类选题">
           <el-table-column label="选题" min-width="200" prop="title" show-overflow-tooltip />
           <el-table-column label="分数" width="80" prop="total_score" />
           <el-table-column label="状态" width="90">

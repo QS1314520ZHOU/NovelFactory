@@ -19,12 +19,62 @@ from .netguard import is_valid_http_url, validate_http_url
 from .utils import new_id, now, serialize
 
 DOMAINS = ["社会", "科技", "财经", "娱乐", "体育", "军事", "国际", "综合"]
+# Qin 定版：新闻热点只写微头条/文章，绝不写短故事/长篇；热点选题
+# 只生成微头条观点+资讯解读两类。短故事选题只来自小说市场/题材候选。
 TOPIC_TYPES = {
     "news_analysis": "资讯解读", "micro_opinion": "微头条观点",
+}
+# 存量旧类型（不再生成）：仅用于识别/拦截/迁移已落池的热点候选与误建稿
+LEGACY_TOPIC_TYPES = {
     "short_story_material": "短故事素材", "long_novel_topic": "长篇题材",
 }
-_EXPANDABILITY = {"news_analysis": 55, "micro_opinion": 30,
-                  "short_story_material": 40, "long_novel_topic": 85}
+_EXPANDABILITY = {"news_analysis": 55, "micro_opinion": 30}
+
+# 热点标题前缀（含存量旧类型）→ 类型键
+HOTSPOT_TITLE_TYPES = {label: key for key, label in
+                       {**TOPIC_TYPES, **LEGACY_TOPIC_TYPES}.items()}
+_HOTSPOT_TITLE_RE = re.compile(
+    r"^【(" + "|".join(HOTSPOT_TITLE_TYPES) + r")】\s*")
+
+
+def hotspot_title_type(title) -> str:
+    """标题带热点类型前缀时返回类型键，否则空串。"""
+    m = _HOTSPOT_TITLE_RE.match(str(title or "").strip())
+    return HOTSPOT_TITLE_TYPES[m.group(1)] if m else ""
+
+
+def strip_hotspot_title(title) -> tuple[str, str]:
+    """返回 (类型键, 去前缀标题)；无前缀时类型键为空串。"""
+    text = str(title or "").strip()
+    m = _HOTSPOT_TITLE_RE.match(text)
+    if not m:
+        return "", text
+    return HOTSPOT_TITLE_TYPES[m.group(1)], text[m.end():].strip()
+
+
+def is_hotspot_candidate(cand: dict | None) -> bool:
+    """候选是否为新闻热点（任一可判定信号命中即热点，绝不进短故事/长篇）。
+
+    信号：toutiao_type 非空、头条去重键、来源含头条/热点、标题带热点
+    类型前缀、evidence.event_title 存在。小说市场/题材候选无这些信号。
+    """
+    if not isinstance(cand, dict) or not cand:
+        return False
+    if str(cand.get("toutiao_type") or "").strip():
+        return True
+    if str(cand.get("toutiao_dedupe_key") or "").strip():
+        return True
+    source = str(cand.get("source") or "")
+    if "头条" in source or "热点" in source \
+            or "toutiao" in source.lower():
+        return True
+    if hotspot_title_type(cand.get("title")):
+        return True
+    evidence = cand.get("evidence")
+    if isinstance(evidence, dict) \
+            and str(evidence.get("event_title") or "").strip():
+        return True
+    return False
 SEED_MARKER_ID = "__toutiao_sources_seeded__"
 # 头条领域频道页是 JS 渲染壳（/ch/news_*/ 实测 404/空壳），领域榜改从
 # 热榜接口 InterestCategory 过滤；无该领域条目时如实显示不编造。
@@ -340,8 +390,13 @@ async def overview(db: Database, *, limit: int = 60) -> dict:
                .sort("created_at", 1)]
     works = [w async for w in db.col("toutiao_works").find({})
              .sort("created_at", -1).limit(20)]
+    # 存量短故事素材/长篇题材热点候选不再展示为可操作选题（方向已定版：
+    # 热点只写微头条/文章）；它们仍在库中，auto_create 不碰、
+    # create_short_story 硬拦，误建稿走短故事页迁移到头条。
     candidates = [c async for c in db.col("topic_candidates").find(
-        {"source": "头条热点"}).sort("created_at", -1).limit(40)]
+        {"source": "头条热点"}).sort("created_at", -1).limit(80)
+        if c.get("toutiao_type") not in LEGACY_TOPIC_TYPES
+        and hotspot_title_type(c.get("title")) not in LEGACY_TOPIC_TYPES][:40]
     return {"domains": domains, "entries": serialize(ranked),
             "sources": serialize(sources), "focus_domains": focus,
             "all_domains": DOMAINS, "works": serialize(works),
@@ -351,7 +406,8 @@ async def overview(db: Database, *, limit: int = 60) -> dict:
 
 
 async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
-    """热门事件转四类选题落现有选题池，带热度证据与时间戳，不过期重复落。"""
+    """热门事件转微头条观点+资讯解读两类选题落现有选题池，带热度证据与
+    时间戳，不过期重复落。热点绝不生成短故事素材/长篇题材。"""
     await ensure_indexes(db)
     data = await overview(db, limit=max(top_n * 4, 20))
     seen_titles, events = set(), []
@@ -409,7 +465,7 @@ async def generate_topics(db: Database, *, top_n: int = 5) -> dict:
     if created:
         from .auto_create import maybe_auto_create
         await maybe_auto_create(db, [c["_id"] for c in created])
-    await db.log("toutiao", f"头条热点生成选题候选 {len(created)} 个（四类）")
+    await db.log("toutiao", f"头条热点生成选题候选 {len(created)} 个（微头条观点/资讯解读）")
     return {"created": len(created), "candidates": serialize(created)}
 
 
