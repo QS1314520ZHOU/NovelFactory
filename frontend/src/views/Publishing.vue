@@ -366,8 +366,12 @@
                   <el-tag :type="readiness.level === 'green' ? 'success' : readiness.level === 'yellow' ? 'warning' : 'danger'">
                     {{ readiness.label }}
                   </el-tag>
+                  <el-tag :type="hardIssueCount ? 'danger' : 'success'">
+                    硬伤 {{ hardIssueCount }} 处{{ hardIssueCount ? '（分数不含硬伤扣分）' : '' }}
+                  </el-tag>
                 </div>
                 <p class="readiness-conclusion">{{ precheckConclusion.title }}</p>
+                <p class="scan-meta">{{ scanMetaText }}</p>
                 <p class="readiness-advice">{{ readiness.advice }}</p>
                 <details class="disclaimer">
                   <summary>预检说明</summary>
@@ -376,6 +380,37 @@
               </div>
             </section>
             <el-alert v-else :closable="false" type="error" :title="precheckConclusion.title" />
+
+            <!-- 硬伤清单置顶：英文句/重复事件/人物复活逐条列，不埋检查卡片 -->
+            <section class="precheck-section hard-issues-section"
+              :class="hardIssueCount ? 'has-hard' : 'no-hard'">
+              <div class="section-head compact">
+                <h3>硬伤清单（{{ hardIssueCount }}处）</h3>
+                <span>{{ scanMetaText }}</span>
+              </div>
+              <p v-if="precheck.character_scan?.status === 'not_checked'"
+                class="hard-issue-note is-warn">
+                {{ precheck.character_scan.note }}
+              </p>
+              <p v-if="!hardIssues.length" class="hard-issue-note">
+                已按新门禁扫描全部有正文章节，未见英文整句、重复事件、人物被捕复活等硬伤。
+              </p>
+              <div v-else class="hard-issue-list">
+                <article v-for="(issue, i) in hardIssues" :key="i" class="hard-issue-row">
+                  <span class="chapter-chip">
+                    {{ (issue.chapters?.length ? issue.chapters : [issue.chapter_number])
+                      .map((n: any) => `第${n}章`).join('、') }}
+                  </span>
+                  <el-tag size="small" type="danger">{{ issue.type }}</el-tag>
+                  <div class="hard-issue-body">
+                    <p class="hard-issue-evidence">{{ issue.evidence }}</p>
+                    <p v-if="issue.suggestion" class="hard-issue-suggestion">
+                      处理：{{ issue.suggestion }}
+                    </p>
+                  </div>
+                </article>
+              </div>
+            </section>
 
             <div v-if="readiness" class="metric-grid">
               <div v-for="m in readinessMetrics" :key="m.label" class="metric-card" :class="`is-${m.level}`">
@@ -830,6 +865,20 @@ const precheckConclusion = computed(() => {
   return { level: 'green', title: `硬伤检查通过，文本风险指标绿灯（${r.score}分，${r.label}；非官方评分，不保证过审）` }
 })
 const readiness = computed(() => precheck.value?.signing_readiness || null)
+// 硬伤清单与扫描信息：确认跑的是新规则（扫描时间/章数/规则版本）
+const hardIssues = computed<any[]>(() => precheck.value?.hard_issues || [])
+const hardIssueCount = computed(() =>
+  precheck.value?.hard_issue_count ?? hardIssues.value.length)
+const scanMetaText = computed(() => {
+  const p = precheck.value || {}
+  const scanned = p.scanned_chapter_count ?? p.chapter_count ?? 0
+  const total = p.total_chapter_count ?? scanned
+  const at = p.scanned_at ? new Date(p.scanned_at) : null
+  const when = at && !Number.isNaN(at.getTime())
+    ? at.toLocaleString('zh-CN', { hour12: false }) : '未记录'
+  return `已扫描 ${scanned}/${total} 章（全部有正文，不限状态）`
+    + ` · 扫描时间 ${when} · 规则版本 ${p.gate_version || '未记录'}`
+})
 const readinessLamp = computed(() => readiness.value?.level === 'green' ? '绿灯'
   : readiness.value?.level === 'yellow' ? '黄灯' : '红灯')
 const scoreRing = computed(() => {
@@ -1551,6 +1600,16 @@ onMounted(() => {
 
 /* 修改清单与检查网格 */
 .precheck-section { margin-top:20px; }
+.scan-meta { margin:6px 0 0; color:#7b8497; font-size:12px; line-height:1.6; }
+.hard-issues-section { padding:14px 16px; border:1px solid var(--nf-border); border-left:4px solid #22c55e; border-radius:12px; background:#f7fdf9; }
+.hard-issues-section.has-hard { border-left-color:#ef4444; background:#fff7f7; }
+.hard-issue-note { margin:8px 0 0; font-size:13px; line-height:1.6; color:#3d465c; }
+.hard-issue-note.is-warn { color:#b45309; font-weight:600; }
+.hard-issue-list { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
+.hard-issue-row { display:flex; align-items:flex-start; gap:9px; padding:10px 12px; border:1px solid #fecaca; border-radius:10px; background:#fff; min-width:0; }
+.hard-issue-body { min-width:0; flex:1; }
+.hard-issue-evidence { margin:0; font-size:13px; line-height:1.6; color:#3d465c; overflow-wrap:anywhere; }
+.hard-issue-suggestion { margin:4px 0 0; font-size:12px; line-height:1.6; color:#7b8497; overflow-wrap:anywhere; }
 .fix-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .fix-card { border:1px solid var(--nf-border); border-radius:10px; padding:14px 16px; background:#fff; min-width:0; }
 .fix-head { display:flex; align-items:center; gap:9px; min-width:0; }

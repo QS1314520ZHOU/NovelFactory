@@ -1,10 +1,13 @@
 """真实诊断 P0/P1 确定性门禁回归（第41章英文整句起因）。"""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app import checks, overseas, toutiao
-from app.publishing import publish_precheck
+from app.publishing import (_character_continuity_scan,
+                            precheck_report_markdown, publish_precheck)
 
 pytestmark = pytest.mark.anyio
 
@@ -143,3 +146,130 @@ async def test_publish_precheck_hard_blocks_english(api):
                 if i["key"] == "deterministic_gate")
     assert gate["ok"] is False and "英文混入" in gate["detail"]
     assert report["deterministic_gate_errors"]
+
+
+async def _seed_scan_project(db, pid, *, with_character=True):
+    await db.col("projects").insert_one(
+        {"_id": pid, "name": "全书扫描测试书", "genre": "都市",
+         "description": "测试"})
+    if with_character:
+        await db.col("characters").insert_one(
+            {"_id": f"{pid}_char", "project_id": pid, "name": "赵强",
+             "role": "反派",
+             "current_state": {"condition": "正常", "summary": ""}})
+    chapters = [
+        {"_id": f"{pid}_1", "chapter_number": 1, "title": "仓库夜话",
+         "status": "APPROVED",
+         "content": "夜色压下来，警方当场逮捕赵强，押上警车。"
+                    "林知遥站在仓库门口，看着尾灯消失在巷口。"},
+        {"_id": f"{pid}_2", "chapter_number": 2, "title": "账本去向",
+         "status": "APPROVED",
+         "content": "赵强笑道：“账本藏好了，谁也找不到。”"
+                    "他大步走进办公室，把抽屉一层层拉开。"},
+        {"_id": f"{pid}_3", "chapter_number": 3, "title": "旧账新翻",
+         "status": "REVIEWING",
+         "content": ENGLISH_OPENING + "\n\n她合上旧账本，窗外雨声渐密。"},
+        {"_id": f"{pid}_4", "chapter_number": 4, "title": "未写的一章",
+         "status": "DRAFT", "content": ""},
+    ]
+    for c in chapters:
+        await db.col("chapters").insert_one(
+            {**c, "project_id": pid, "version_count": 1})
+    return chapters
+
+
+async def test_precheck_scans_all_statuses_hard_issues_structured(api):
+    """全书扫描不限状态：APPROVED/REVIEWING 章英文句与被捕复活都扫出。"""
+    db = api["db"]
+    await _seed_scan_project(db, "proj_scan_all")
+    report = await publish_precheck(db, "proj_scan_all")
+    # 全部有正文章节都扫（3 章），无正文的第4章只计入总数
+    assert report["scanned_chapter_count"] == 3
+    assert report["total_chapter_count"] == 4
+    assert report["chapter_count"] == 3
+    assert report["scanned_at"]
+    assert report["gate_version"] == checks.GATE_VERSION
+    types = {(i["chapter_number"], i["type"])
+             for i in report["hard_issues"]}
+    assert (3, "英文混入") in types
+    assert (2, "人物一致性") in types  # 第1章被捕、第2章无交代自由行动
+    for issue in report["hard_issues"]:
+        assert issue["evidence"] and issue["suggestion"]
+        assert issue["severity"] in ("major", "critical")
+    assert report["hard_issue_count"] == len(report["hard_issues"]) >= 2
+    assert report["hard_passed"] is False
+    assert report["conclusion"]["level"] == "red"
+    assert f"硬伤{report['hard_issue_count']}处" in \
+        report["conclusion_title"]
+    assert report["character_scan"]["status"] == "checked"
+    assert report["character_scan"]["character_count"] == 1
+    md = precheck_report_markdown(report, "全书扫描测试书")
+    assert "硬伤清单（" in md and "英文混入" in md
+    assert "人物一致性" in md
+    assert report["gate_version"] in md and report["scanned_at"] in md
+    assert "扫描章节：3/4" in md
+
+
+async def test_precheck_chapter_ids_scoped_but_uses_prior_context(api):
+    """chapter_ids 指定时按指定扫，但前文被捕事实仍作跨章上下文。"""
+    db = api["db"]
+    await _seed_scan_project(db, "proj_scan_scoped")
+    report = await publish_precheck(db, "proj_scan_scoped",
+                                    chapter_ids=["proj_scan_scoped_2"])
+    assert report["scanned_chapter_count"] == 1
+    assert report["total_chapter_count"] == 4
+    assert [(i["chapter_number"], i["type"])
+            for i in report["hard_issues"]] == [(2, "人物一致性")]
+
+
+async def test_precheck_no_characters_marks_continuity_not_checked(api):
+    """无人物档案：人物复活标未检/待复审，不假装通过。"""
+    db = api["db"]
+    await _seed_scan_project(db, "proj_scan_nochar", with_character=False)
+    report = await publish_precheck(db, "proj_scan_nochar")
+    assert report["character_scan"]["status"] == "not_checked"
+    assert "未检" in report["character_scan"]["note"]
+    item = next(i for i in report["items"]
+                if i["key"] == "character_continuity")
+    assert item["ok"] is False and item["level"] == "warning"
+    assert not any(i["type"] == "人物一致性"
+                   for i in report["hard_issues"])
+
+
+def test_continuity_release_and_rearrest_state_machine():
+    """获释后自由行动不报；获释后又被捕再自由行动仍报（最新事件为准）。"""
+    def ch(n, content, summary=""):
+        return {"_id": f"c{n}", "chapter_number": n, "content": content,
+                "summary": summary}
+    chapters = [
+        ch(1, "警方当场逮捕赵强，押上警车。"),
+        ch(2, "赵强获释后走出大门，赵强笑道：“我回来了。”"),
+        ch(3, "赵强走进办公室，拿起账本逐页核对。"),
+        ch(4, "夜里仓库失火，赵强被警方逮捕，押回看守所。"),
+        ch(5, "赵强笑道：“账本藏好了。”他大步走进仓库。"),
+    ]
+    hard, _ = _character_continuity_scan(
+        chapters, {c["_id"] for c in chapters}, ["赵强"])
+    assert [h["chapter_number"] for h in hard] == [5]
+    # 摘要写被捕、正文未写明，也推进羁押状态
+    chapters2 = [ch(1, "夜色沉沉，仓库里只剩风声。",
+                    summary="赵强被警方逮捕羁押"),
+                 ch(2, "赵强走进仓库，拿起账本。")]
+    hard2, _ = _character_continuity_scan(
+        chapters2, {"c1", "c2"}, ["赵强"])
+    assert [h["chapter_number"] for h in hard2] == [2]
+
+
+def test_publishing_vue_hard_issues_pinned_below_readiness():
+    """前端硬伤清单置顶于就绪度卡下方，含扫描时间/章数/规则版本。"""
+    vue = (Path(__file__).resolve().parents[2]
+           / "frontend/src/views/Publishing.vue").read_text(
+               encoding="utf-8")
+    assert "硬伤清单（{{ hardIssueCount }}处）" in vue
+    assert "已按新门禁扫描全部有正文章节" in vue
+    assert "scanMetaText" in vue and "gate_version" in vue
+    assert "scanned_chapter_count" in vue and "scanned_at" in vue
+    assert "分数不含硬伤扣分" in vue
+    # 位置：就绪度大卡之后、指标小卡/全书诊断之前
+    assert vue.index("readiness-hero") < vue.index("硬伤清单（")
+    assert vue.index("硬伤清单（") < vue.index("metric-grid")

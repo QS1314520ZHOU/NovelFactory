@@ -368,6 +368,10 @@ def apply_typo_fixes(text: str, issues: list[dict],
 # ============ 真实诊断 P0/P1 确定性门禁（2027-01-02） ============
 # 能确定性判定的进 major 硬阻断（返工/发布预检）；只能提示语义风险的
 # 记 minor + needs_semantic_review，标待语义复审，不假装已判定。
+# 规则版本：门禁规则/扫描范围变更时递增，预检结果带此版本，
+# 作者据此确认跑的是新规则而非旧结果（2027-01-03 全书扫描 v2：
+# 不限状态全章扫描 + 人物被捕复活跨章接入 + 硬伤清单结构化）。
+GATE_VERSION = "2027-01-03-v2"
 
 def _gate_issue(kind, severity, evidence, location, suggestion, *,
                 needs_semantic_review=False):
@@ -905,7 +909,9 @@ def _custody_event_positions(text: str, name: str) -> list[int]:
     name_re = re.escape(name)
     pats = [
         re.compile(rf"{name_re}[^。！？\n]{{0,24}}"
-                   r"(?:被捕|被逮捕|被拘留|被羁押|入狱|被警方带走|被刑拘|收监)"),
+                   r"(?:被捕|被逮捕|被警方逮捕|被警察逮捕|被公安机关逮捕|"
+                   r"被拘留|被警方拘留|被羁押|被警方羁押|入狱|被警方带走|"
+                   r"被警方控制|被刑拘|收监)"),
         re.compile(rf"(?:逮捕|抓捕|拘留|羁押|刑拘)(?:了)?{name_re}"),
         re.compile(rf"{name_re}[^。！？\n]{{0,16}}被关进"
                    r"(?:看守所|监狱|拘留所)"),
@@ -919,6 +925,41 @@ def _custody_event_positions(text: str, name: str) -> list[int]:
                 continue
             positions.append(m.end())
     return sorted(positions)
+
+
+def custody_release_events(text: str, name: str) -> list[tuple[int, str]]:
+    """正文/摘要内人物被捕与获释事件（位置, custody|release），按位置排序。
+
+    全书扫描逐章推进人物羁押状态用：最新事件决定当前状态，
+    获释后再被捕重新进入羁押（只看「出现过获释」会漏报）。
+    获释须与人名同句邻近，避免他人获释替本人物洗白。
+    """
+    body = text or ""
+    events = [(p, "custody") for p in _custody_event_positions(body, name)]
+    name_re = re.escape(name)
+    release_pats = [
+        re.compile(rf"{name_re}[^。！？\n]{{0,20}}"
+                   r"(?:获释|被释放|释放|取保候审|取保|保释|出狱|刑满|"
+                   r"逃脱|越狱|被放|解除拘留|解除羁押|放出来|放了出来|"
+                   r"重获自由|逃出|潜逃)"),
+        re.compile(rf"(?:释放|放了|放出|放走)(?:了)?[^。！？\n]{{0,8}}"
+                   rf"{name_re}"),
+    ]
+    for pat in release_pats:
+        for m in pat.finditer(body):
+            lo = max((body.rfind(c, 0, m.start()) for c in "。！？\n"),
+                     default=-1) + 1
+            if _MEMORY_CONTEXT.search(body[lo:m.end()]):
+                continue
+            events.append((m.end(), "release"))
+    # 同一事件可能被两条获释模式重复命中：同位置附近同类只留一个
+    events.sort()
+    deduped: list[tuple[int, str]] = []
+    for pos, kind in events:
+        if deduped and deduped[-1][1] == kind and pos - deduped[-1][0] <= 24:
+            continue
+        deduped.append((pos, kind))
+    return deduped
 
 
 def detect_contradictions(text: str, ctx: dict) -> list[dict]:
@@ -960,12 +1001,26 @@ def detect_contradictions(text: str, ctx: dict) -> list[dict]:
         event_positions = _custody_event_positions(text, name)
         injured = bool(re.search(r"昏迷|重伤|瘫痪|失踪", state))
         if custody or event_positions:
+            custody_events = custody_release_events(text, name)
+
             def _free_action(sent: str) -> bool:
                 if _CUSTODY_SCENE.search(sent) or \
                         _RELEASE_MARKERS.search(sent):
                     return False
-                # 获释交代在紧邻前文（同段前 120 字）也算交代
                 idx = (text or "").find(sent)
+                # 本章内与人名绑定的被捕/获释事件：行动前最新事件是
+                # 获释（且其后未再被捕）算有交代，不限距离；
+                # 最新事件是被捕则无交代（获释后又被捕仍算复活）
+                prior = [(pos, kind) for pos, kind in custody_events
+                         if idx >= 0 and pos <= idx]
+                if prior:
+                    if prior[-1][1] == "release":
+                        return False
+                    # 被捕后有获释交代（代词指代等未绑定人名的写法）
+                    # 仍算交代；交代须在最后一次被捕之后
+                    return not _RELEASE_MARKERS.search(
+                        text[prior[-1][0]:idx])
+                # 获释交代在紧邻前文（同段前 120 字）也算交代
                 if idx > 0 and _RELEASE_MARKERS.search(
                         text[max(0, idx - 120):idx]):
                     return False

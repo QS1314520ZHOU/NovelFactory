@@ -373,21 +373,25 @@ async def auto_fix_duplicate_titles(db: Database, project_id: str,
     return fixed
 
 
-def precheck_conclusion(hard_passed: bool, readiness: dict | None) -> dict:
+def precheck_conclusion(hard_passed: bool, readiness: dict | None,
+                        hard_issue_count: int = 0) -> dict:
     """预检总标题：硬伤与签约就绪度分开说，非绿绝不显示「预检通过」。
 
     all_passed 旧口径只看硬错误，签约黄/红灯时界面仍显「预检通过」，
-    误导作者以为没问题（2026-12-31 实证）。总标题以就绪度为准。
+    误导作者以为没问题（2026-12-31 实证）。总标题以就绪度为准；
+    有硬伤必红且标题带硬伤处数，就绪度分数不含门禁扣分，
+    不能只看分数以为没变化（2027-01-03）。
     """
     readiness = readiness or {}
     level = readiness.get("level") or "red"
     score = readiness.get("score", 0)
     label = readiness.get("label") or "未就绪"
     if not hard_passed:
+        hard_note = f"硬伤{hard_issue_count}处，" if hard_issue_count else ""
         return {"level": "red",
-                "title": f"预检未通过：有硬伤不合格项，签约就绪度"
+                "title": f"预检未通过：{hard_note}有硬伤不合格项，签约就绪度"
                          f"{'绿' if level == 'green' else '黄' if level == 'yellow' else '红'}灯"
-                         f"（{score}分，{label}）",
+                         f"（{score}分，{label}；分数不含硬伤扣分）",
                 "all_passed": False}
     if level == "yellow":
         return {"level": "yellow",
@@ -404,11 +408,96 @@ def precheck_conclusion(hard_passed: bool, readiness: dict | None) -> dict:
             "all_passed": True}
 
 
+def _chapter_event_text(chapter: dict) -> str:
+    """章节摘要/关键事件拼成短文本，供被捕/获释状态推进（不拼全文）。"""
+    parts: list[str] = []
+
+    def push(v):
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip())
+        elif isinstance(v, dict):
+            for k in ("event", "summary", "description", "title"):
+                if v.get(k):
+                    parts.append(str(v[k]))
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                push(item)
+
+    push(chapter.get("summary"))
+    push(chapter.get("key_events"))
+    push(chapter.get("events"))
+    return "。".join(parts)
+
+
+def _character_continuity_scan(all_chapters: list[dict],
+                               target_ids: set,
+                               character_names: list[str]) -> tuple[list[dict], list[str]]:
+    """人物被捕复活跨章扫描：按章序逐章推进羁押状态后检自由行动。
+
+    人物名来自 characters 集合；状态不取 current_state（那是全书
+    最新状态，套到早期章会误报/漏报），而是逐章从正文与摘要/关键
+    事件的被捕/获释事件推进，最新事件决定当前状态。每章只对正文
+    出现的人物调用 detect_contradictions，事实只传当前羁押者一条
+    合成事实，避免 O(n²) 全文拼接（83 章可接受）。
+    返回 (硬伤清单条目, 待语义复审行)，只报 target 章。
+    """
+    hard: list[dict] = []
+    review: list[str] = []
+    detained: dict[str, int] = {}  # 人名 -> 被捕章号
+    for chapter in all_chapters:
+        content = chapter.get("content") or ""
+        number = chapter.get("chapter_number")
+        present = [n for n in character_names if n in content]
+        if present and chapter["_id"] in target_ids:
+            ctx = {
+                "characters": [{"name": n, "condition": "正常"}
+                               for n in present],
+                "facts": [f"{n}已被逮捕羁押（第{detained[n]}章）"
+                          for n in present if n in detained],
+            }
+            for issue in checks.detect_contradictions(content, ctx):
+                row = (f"第{number}章{issue['type']}："
+                       f"{issue['evidence']}")
+                if issue.get("severity") in ("major", "critical"):
+                    hard.append({
+                        "chapter_number": number,
+                        "chapter_id": chapter["_id"],
+                        "type": issue["type"], "kind": "character_continuity",
+                        "severity": issue["severity"],
+                        "evidence": issue["evidence"],
+                        "location": issue.get("location") or "",
+                        "suggestion": issue.get("suggestion") or ""})
+                elif issue.get("needs_semantic_review"):
+                    review.append(row)
+        # 本章事件推进状态（正文优先，摘要/关键事件补充正文未写明的）
+        event_text = _chapter_event_text(chapter)
+        for name in character_names:
+            if name not in content and name not in event_text:
+                continue
+            events = checks.custody_release_events(content, name)
+            if not events and event_text:
+                events = checks.custody_release_events(event_text, name)
+            if not events:
+                continue
+            if events[-1][1] == "custody":
+                detained[name] = number
+            else:
+                detained.pop(name, None)
+    return hard, review
+
+
 async def publish_precheck(db: Database, project_id: str,
                            chapter_ids: list[str] | None = None,
                            is_finished: bool | None = None,
                            signing_mode: str = "unknown") -> dict:
-    """发布预检清单：全书扫描，不合格项明确列出不静默放行。"""
+    """发布预检清单：全书扫描，不合格项明确列出不静默放行。
+
+    全书扫描扫全部有正文的章节，不限状态（旧口径只扫
+    ARCHIVED/PUBLISH_PENDING/PUBLISHED，APPROVED 等状态整批漏扫，
+    2027-01-03 修复）；chapter_ids 指定时按指定扫。无缓存：
+    每次调用全量重算，结果带 scanned_at/gate_version 可确认新旧。
+    """
+    scanned_at = iso(now())
     project = await db.col("projects").find_one({"_id": project_id})
     if not project:
         raise ValueError("项目不存在")
@@ -416,8 +505,8 @@ async def publish_precheck(db: Database, project_id: str,
     if chapter_ids:
         targets = [c for c in all_chapters if c["_id"] in set(chapter_ids)]
     else:
-        targets = [c for c in all_chapters if c.get("status") in
-                   ("ARCHIVED", "PUBLISH_PENDING", "PUBLISHED")]
+        targets = [c for c in all_chapters
+                   if (c.get("content") or "").strip()]
     settings = await db.get_settings()
     word_min = int(settings.get("word_count_min", 2000) or 0)
     items: list[dict] = []
@@ -475,8 +564,11 @@ async def publish_precheck(db: Database, project_id: str,
     add("paragraph_format", "段落格式", not format_rows,
         "格式正常" if not format_rows else "；".join(format_rows))
     # 确定性门禁硬阻断：英文整句/首行重复标题/金额尺度/标题金融词扎堆/
-    # 对白过载；语义项单列待复审，不假装确定性判定
+    # 对白过载；语义项单列待复审，不假装确定性判定。
+    # hard_issues 结构化清单（章号/类型/证据/建议）供前端置顶逐条显示，
+    # 不再只埋在检查卡片 detail 拼接串里（2027-01-03）。
     gate_rows, review_rows = [], []
+    hard_issues: list[dict] = []
     for c in targets:
         for issue in checks.chapter_gate_issues(
                 c.get("content") or "", c.get("title") or ""):
@@ -484,6 +576,14 @@ async def publish_precheck(db: Database, project_id: str,
                    f"{issue['evidence']}")
             if issue.get("severity") in ("major", "critical"):
                 gate_rows.append(row)
+                hard_issues.append({
+                    "chapter_number": c["chapter_number"],
+                    "chapter_id": c["_id"], "type": issue["type"],
+                    "kind": "deterministic_gate",
+                    "severity": issue["severity"],
+                    "evidence": issue["evidence"],
+                    "location": issue.get("location") or "",
+                    "suggestion": issue.get("suggestion") or ""})
             elif issue.get("needs_semantic_review"):
                 review_rows.append(row)
     add("deterministic_gate", "确定性门禁（英文/标题/金额/对白）",
@@ -495,9 +595,45 @@ async def publish_precheck(db: Database, project_id: str,
     add("duplicate_event_groups", "重复事件组", not hard_groups,
         "未见重复事件组" if not hard_groups else "；".join(
             g["note"] for g in hard_groups[:10]))
+    for g in hard_groups:
+        hard_issues.append({
+            "chapter_number": g["chapters"][-1], "chapters": g["chapters"],
+            "type": "重复事件组", "kind": "duplicate_event_group",
+            "severity": "major", "evidence": g["note"],
+            "location": "跨章事件",
+            "suggestion": "保留最早一章事件线，后续章改事件推进/冲突对象/"
+                          "结局走向，删同事件重演段落，再重新审查"})
     for g in event_groups:
         if g.get("needs_semantic_review"):
             review_rows.append(g["note"])
+    # 人物被捕复活跨章扫描：人物名取 characters 集合，逐章推进羁押
+    # 状态；无人物档案如实标未检/待复审，不假装通过
+    character_docs = [c async for c in db.col("characters").find(
+        {"project_id": project_id})]
+    character_names = list(dict.fromkeys(
+        str(c.get("name") or "").strip() for c in character_docs
+        if str(c.get("name") or "").strip()))
+    if character_names:
+        continuity_hard, continuity_review = _character_continuity_scan(
+            all_chapters, {c["_id"] for c in targets}, character_names)
+        hard_issues.extend(continuity_hard)
+        review_rows.extend(continuity_review)
+        character_scan = {
+            "status": "checked", "character_count": len(character_names),
+            "note": f"已按 {len(character_names)} 个人物档案逐章推进"
+                    "被捕/获释状态扫描人物复活"}
+        add("character_continuity", "人物一致性（被捕复活等）",
+            not continuity_hard,
+            "未见被捕后无获释交代自由行动" if not continuity_hard else
+            "；".join(f"第{i['chapter_number']}章{i['type']}：{i['evidence']}"
+                      for i in continuity_hard[:20]))
+    else:
+        character_scan = {
+            "status": "not_checked", "character_count": 0,
+            "note": "无人物档案，人物被捕复活未检（待复审），"
+                    "不能据此认为人物一致性通过"}
+        add("character_continuity", "人物一致性（被捕复活等）", False,
+            character_scan["note"], level="warning")
     add("semantic_review_pending", "待语义复审（确定性检查不能判定）",
         not review_rows,
         "无待语义复审项" if not review_rows else "；".join(review_rows[:20]),
@@ -508,6 +644,18 @@ async def publish_precheck(db: Database, project_id: str,
         "未见明显重复情节" if not pairs else "；".join(
             p["note"] for p in pairs[:10]),
         level="error" if hard_pairs else "warning")
+    for p in hard_pairs:
+        hard_issues.append({
+            "chapter_number": p["chapter_b"],
+            "chapters": [p["chapter_a"], p["chapter_b"]],
+            "type": "情节重复", "kind": "plot_repeat",
+            "severity": "major", "evidence": p["note"],
+            "location": "跨章情节",
+            "suggestion": f"保留第{p['chapter_a']}章事件线；"
+                          f"第{p['chapter_b']}章改事件推进：换冲突对象/"
+                          "揭露新信息/改变结局走向，再重新审查"})
+    hard_issues.sort(key=lambda i: (i.get("chapter_number") or 0,
+                                    i.get("type") or ""))
     errors = [i for i in items if not i["ok"] and i["level"] == "error"]
     warnings = [i for i in items if not i["ok"] and i["level"] == "warning"]
     # 存量修复提示：每处具体保留哪章、改哪章、情节怎么改
@@ -571,8 +719,18 @@ async def publish_precheck(db: Database, project_id: str,
     errors = [i for i in items if not i["ok"] and i["level"] == "error"]
     warnings = [i for i in items if not i["ok"] and i["level"] == "warning"]
     hard_passed = not errors
-    conclusion = precheck_conclusion(hard_passed, readiness)
+    conclusion = precheck_conclusion(hard_passed, readiness,
+                                     hard_issue_count=len(hard_issues))
     return {"project_id": project_id, "chapter_count": len(targets),
+            "scanned_chapter_count": len(targets),
+            "total_chapter_count": len(all_chapters),
+            "content_chapter_count": sum(
+                1 for c in all_chapters if (c.get("content") or "").strip()),
+            "scanned_at": scanned_at,
+            "gate_version": checks.GATE_VERSION,
+            "hard_issues": hard_issues,
+            "hard_issue_count": len(hard_issues),
+            "character_scan": character_scan,
             "signing_readiness": readiness,
             # all_passed=硬伤过且就绪度绿灯；只过硬伤看 hard_passed
             "all_passed": conclusion["all_passed"],
@@ -689,11 +847,32 @@ async def signing_checklist(db: Database, project_id: str,
 def precheck_report_markdown(report: dict, project_name: str = "") -> str:
     readiness = report.get("signing_readiness") or {}
     # 旧报告无 conclusion 时按现口径重算，避免「硬伤过=预检通过」误导
+    hard_issues = report.get("hard_issues") or []
     conclusion = report.get("conclusion") or precheck_conclusion(
-        bool(report.get("hard_passed", report.get("all_passed"))), readiness)
+        bool(report.get("hard_passed", report.get("all_passed"))), readiness,
+        hard_issue_count=len(hard_issues))
+    scanned = report.get("scanned_chapter_count",
+                         report.get("chapter_count"))
+    total = report.get("total_chapter_count", scanned)
     lines = [f"# 《{project_name}》存量全书扫描报告", "",
-             f"- 扫描章节：{report.get('chapter_count')} 章",
+             f"- 扫描章节：{scanned}/{total} 章（全部有正文的章节，不限状态）",
+             f"- 扫描时间：{report.get('scanned_at') or '未记录'}",
+             f"- 规则版本：{report.get('gate_version') or '未记录'}",
+             f"- 硬伤清单：{len(hard_issues)} 处",
              f"- 预检结论：{conclusion['title']}", ""]
+    character_scan = report.get("character_scan") or {}
+    if character_scan.get("note"):
+        lines += [f"- 人物复活扫描：{character_scan['note']}", ""]
+    lines += [f"## 硬伤清单（{len(hard_issues)}处）", ""]
+    if not hard_issues:
+        lines.append("- 已按新门禁扫描，未见英文整句、重复事件、"
+                     "人物被捕复活等硬伤")
+    for i in hard_issues:
+        chapters = i.get("chapters") or [i.get("chapter_number")]
+        where = "、".join(f"第{n}章" for n in chapters)
+        lines.append(f"- {where}【{i.get('type')}】{i.get('evidence')}"
+                     f"。处理：{i.get('suggestion')}")
+    lines.append("")
     if readiness:
         lines += ["## 签约就绪度（文本风险指标，非官方评分）", "",
                   f"- 结论：{readiness.get('label')}（{readiness.get('score')}分）",
