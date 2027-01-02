@@ -897,9 +897,28 @@ def build_publish_package(work: dict) -> dict:
     outline = work.get("outline") or {}
     chapters = sorted(work.get("chapters") or [],
                       key=lambda c: c.get("number") or 0)
-    blocked = [c["number"] for c in chapters
-               if (c.get("compliance") or {}).get("blocked")]
-    # 合规阻断章绝不进发布包正文（只在 blocked_chapters 明示）
+    blocked = []
+    blocked_reasons = {}
+    for c in chapters:
+        comp = c.get("compliance") or {}
+        reasons = []
+        if comp.get("blocked") or comp.get("passed") is False:
+            reasons.append("合规未通过")
+        # 发布时重跑英文确定性校对：存量结论不覆盖现正文硬伤
+        proof = english_proof_check(c.get("text") or "")
+        reasons += [i["label"] for i in proof["issues"]
+                    if i.get("severity") == "major"]
+        first = next((ln.strip() for ln in (c.get("text") or "").splitlines()
+                      if ln.strip()), "")
+        if first and first.lower().strip("# ") == \
+                str(c.get("title") or "").strip().lower():
+            reasons.append("正文首行重复章节标题")
+        if proof["dialogue_ratio"] >= 0.85:
+            reasons.append("对白过载")
+        if reasons:
+            blocked.append(c["number"])
+            blocked_reasons[str(c["number"])] = reasons
+    # 阻断章绝不进发布包正文（只在 blocked_chapters 明示）
     publishable = [c for c in chapters if c["number"] not in blocked]
     manuscript = "\n\n".join(
         f"{strip_internal_markers(c['title'])}\n\n"
@@ -925,6 +944,7 @@ def build_publish_package(work: dict) -> dict:
         "total_chapter_count": len(chapters),
         "word_count": sum(c.get("word_count") or 0 for c in publishable),
         "blocked_chapters": blocked,
+        "blocked_reasons": blocked_reasons,
         "checklist": [
             "人工核对书名/简介/关键词与正文一致，不堆砌无关热词",
             "KDP 后台如实披露 AI 生成内容",

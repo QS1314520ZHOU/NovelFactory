@@ -766,7 +766,7 @@ async def apply_typo_correction(db: Database, *, chapter_id: str, project_id: st
         new_text, word_count_min=int(settings.get("word_count_min", 2000)),
         word_count_max=int(settings.get("word_count_max", 6000) or 0),
         word_count_tolerance_ratio=float(settings.get("word_count_tolerance_ratio") or 1.15),
-        protected_terms=protected_terms)
+        protected_terms=protected_terms, title=title)
     old_hard = {(i.get("type"), str(i.get("evidence"))[:60]) for i in det_issues
                 if i.get("severity") in ("critical", "major")}
     new_hard = [i for i in heur["issues"] if i.get("severity") in ("critical", "major")
@@ -1674,7 +1674,7 @@ async def produce_chapter(db: Database, task: dict) -> dict:
                         settings.get("word_count_tolerance_ratio") or 1.15),
                     protected_terms=protected,
                     protagonist_names=_protagonist_names(ctx),
-                    include_reader_checks=True)
+                    include_reader_checks=True, title=title)
                 prev_tail = ctx.get("previous_chapter_tail", "")
                 dup_open = checks.check_duplicate_opening(
                     text, prev_tail,

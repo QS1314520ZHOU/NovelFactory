@@ -439,6 +439,11 @@ async function openChapter(row: any) {
 
 async function copyContent() {
   if (!detail.value?.content) return
+  const blocked = detail.value.publish_blocked_reasons || []
+  if (blocked.length) {
+    ElMessage.error(`确定性门禁未通过，阻断复制发布文本：${blocked.join('；')}`)
+    return
+  }
   const text = detail.value.publish_text || publishText(detail.value.chapter_number, detail.value.title, detail.value.content)
   await copyText(text, '正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
 }

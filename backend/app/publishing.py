@@ -286,6 +286,11 @@ async def _recheck_chapter(db: Database, c: dict) -> list[str]:
     if not await _compliance_ok(db, c, comp):
         errors.append(f"第{n}章合规未通过（平台红线），阻断发布包："
                       "须改稿并复审通过后才能生成发布包")
+    # 确定性门禁复检：审查通过后正文被改/存量硬伤（英文整句等）不放行
+    for issue in checks.chapter_gate_issues(c.get("content") or "",
+                                            c.get("title") or ""):
+        if issue.get("severity") in ("major", "critical"):
+            errors.append(f"第{n}章{issue['type']}：{issue['evidence']}")
     return errors
 
 
@@ -469,6 +474,34 @@ async def publish_precheck(db: Database, project_id: str,
         "首句完整" if not opening_rows else "、".join(opening_rows))
     add("paragraph_format", "段落格式", not format_rows,
         "格式正常" if not format_rows else "；".join(format_rows))
+    # 确定性门禁硬阻断：英文整句/首行重复标题/金额尺度/标题金融词扎堆/
+    # 对白过载；语义项单列待复审，不假装确定性判定
+    gate_rows, review_rows = [], []
+    for c in targets:
+        for issue in checks.chapter_gate_issues(
+                c.get("content") or "", c.get("title") or ""):
+            row = (f"第{c['chapter_number']}章{issue['type']}："
+                   f"{issue['evidence']}")
+            if issue.get("severity") in ("major", "critical"):
+                gate_rows.append(row)
+            elif issue.get("needs_semantic_review"):
+                review_rows.append(row)
+    add("deterministic_gate", "确定性门禁（英文/标题/金额/对白）",
+        not gate_rows,
+        "无英文整句、首行重复标题、金额尺度、标题扎堆、对白过载硬伤"
+        if not gate_rows else "；".join(gate_rows[:20]))
+    event_groups = checks.duplicate_event_groups(all_chapters)
+    hard_groups = [g for g in event_groups if g["hard"]]
+    add("duplicate_event_groups", "重复事件组", not hard_groups,
+        "未见重复事件组" if not hard_groups else "；".join(
+            g["note"] for g in hard_groups[:10]))
+    for g in event_groups:
+        if g.get("needs_semantic_review"):
+            review_rows.append(g["note"])
+    add("semantic_review_pending", "待语义复审（确定性检查不能判定）",
+        not review_rows,
+        "无待语义复审项" if not review_rows else "；".join(review_rows[:20]),
+        level="warning")
     pairs = checks.plot_repeat_pairs(all_chapters)
     hard_pairs = [p for p in pairs if p["similarity"] >= 0.5]
     add("plot_repeat", "情节重复检测", not pairs,
@@ -506,6 +539,15 @@ async def publish_precheck(db: Database, project_id: str,
                       "与段落，再重新审查",
             "published": (by_number.get(pair["chapter_b"]) or {})
             .get("status") == "PUBLISHED"})
+    for g in hard_groups:
+        repairs.append({
+            "kind": "duplicate_event_group",
+            "chapter_number": g["chapters"][-1],
+            "detail": g["note"],
+            "action": "保留最早一章事件线，后续章改事件推进/冲突对象/"
+                      "结局走向，删同事件重演段落，再重新审查",
+            "published": (by_number.get(g["chapters"][-1]) or {})
+            .get("status") == "PUBLISHED"})
     readiness = platform_precheck.signing_readiness(
         all_chapters, duplicate_titles=len(groups),
         plot_repeat_pairs=len(hard_pairs), is_finished=is_finished,
@@ -541,6 +583,9 @@ async def publish_precheck(db: Database, project_id: str,
             "items": items,
             "errors": errors, "warnings": warnings,
             "duplicate_title_groups": groups, "plot_repeat_pairs": pairs,
+            "duplicate_event_groups": event_groups,
+            "deterministic_gate_errors": gate_rows,
+            "semantic_review_pending": review_rows,
             "repair_suggestions": repairs}
 
 
@@ -995,6 +1040,22 @@ async def _prepare_publish_job_inner(db: Database, project_id: str,
     await db.log("publishing", f"生成发布包（{len(chapters)}章），状态待发布，等待人工发布",
                  project_id=project_id, job_id=job_id)
     return await db.col("publishing_jobs").find_one({"_id": job_id})
+
+
+async def package_download_gate_errors(db: Database, job: dict) -> list[str]:
+    """旧发布包下载前复检：规则上线前生成的包带硬伤不得直接下载。"""
+    errors: list[str] = []
+    for cid in job.get("chapter_ids") or []:
+        c = await db.col("chapters").find_one({"_id": cid})
+        if not c:
+            continue
+        for issue in checks.chapter_gate_issues(
+                c.get("content") or "", c.get("title") or ""):
+            if issue.get("severity") in ("major", "critical"):
+                errors.append(
+                    f"第{c.get('chapter_number')}章{issue['type']}："
+                    f"{issue['evidence']}")
+    return errors
 
 
 def zip_package(job: dict) -> Path:

@@ -718,8 +718,17 @@ def build_submission_package(story: dict, content: str | None = None,
     assessment = _gate_assessment(story, pass_score=pass_score,
                                   content=str(body) if body else None)
     compliance_blocked = bool(assessment["compliance_blocked"])
-    gate_passed = bool(assessment["passed"])
+    gate_hard = [i for i in checks.chapter_gate_issues(
+        str(body or ""), str(story.get("title") or ""))
+        if i.get("severity") in ("major", "critical")]
+    deterministic_blocked = bool(gate_hard)
+    gate_passed = bool(assessment["passed"]) and not deterministic_blocked
     blocking_reasons = list(assessment["blocking_reasons"])
+    if deterministic_blocked:
+        blocking_reasons = blocking_reasons + [
+            f"{i['type']}：{i['evidence']}" for i in gate_hard]
+        warnings.append("确定性门禁未通过（英文整句/金额尺度等硬伤）："
+                        "投稿包已阻断，不提供可复制正文，改稿后重新生成")
     if compliance_blocked:
         warnings.append("合规未通过（平台红线）：投稿包已阻断，"
                         "不提供可复制正文；须改稿复审通过后重新生成")
@@ -857,10 +866,12 @@ def build_submission_package(story: dict, content: str | None = None,
         "status": story.get("status"),
         "submission_status": story.get("submission_status") or "not_submitted",
         "compliance_blocked": compliance_blocked,
+        "deterministic_blocked": deterministic_blocked,
         "gate_passed": gate_passed,
         "blocking_reasons": blocking_reasons,
         "blocking_reason": "；".join(blocking_reasons),
-        "copy_text": "" if compliance_blocked else directory["copy_text"],
+        "copy_text": "" if (compliance_blocked or deterministic_blocked)
+        else directory["copy_text"],
         "checklist": checklist,
         "trial_reading_node": trial_node,
         "review_metrics": review_metrics,
@@ -1211,7 +1222,12 @@ def compute_quality_metrics(text: str, outline: list[dict] | None,
             ("开篇钩子", "hook_missing", "hook"),
             ("解锁点", "unlock_missing", "unlock"),
             ("结尾反转", "ending_missing", "ending"),
-            ("注水", "water_major", "water")):
+            ("注水", "water_major", "water"),
+            ("英文混入", "english_mixed", "water"),
+            ("首行重复标题", "title_repeated", "water"),
+            ("金额尺度异常", "amount_scale", "water"),
+            ("标题金融词扎堆", "title_finance_pileup", "water"),
+            ("对白过载", "dialogue_overload", "water")):
         hit = next((i for i in det if i.get("type") == kind
                     and i.get("severity") == "major"), None)
         if hit:
@@ -1451,6 +1467,9 @@ _RECOMPUTED_REASON_CODES = {"tier_mismatch", "trial_node_invalid"}
 _DETERMINISTIC_REASON_CODES = {
     "hook_missing": "开篇钩子", "unlock_missing": "解锁点",
     "ending_missing": "结尾反转", "water_major": "注水",
+    "english_mixed": "英文混入", "title_repeated": "首行重复标题",
+    "amount_scale": "金额尺度异常", "title_finance_pileup": "标题金融词扎堆",
+    "dialogue_overload": "对白过载",
 }
 _HARD_FLAG_KEYWORDS = ("critical", "连续性 major", "合规未通过",
                        "合规红线", "原创性未通过", "原创未通过")
@@ -1680,8 +1699,9 @@ def _deterministic_still_hits(story: dict, content: str) -> set[str]:
     issues = checks.short_story_checks(
         content, story.get("outline"), int(story.get("target_words") or 0))
     try:
-        heur = checks.quality_heuristics(content, word_count_min=0,
-                                         word_count_max=0)
+        heur = checks.quality_heuristics(
+            content, word_count_min=0, word_count_max=0,
+            title=str(story.get("title") or ""))
         issues = issues + list(heur.get("issues") or [])
     except Exception:  # 确定性重算失败不放行旧原因之外的项
         logger.exception("quality_heuristics 重算失败")
@@ -1762,8 +1782,9 @@ def _gate_assessment(story: dict,
     kept: list[dict] = []
     det_codes = {r["code"] for r in normalized
                  if r["_category"] == "deterministic"}
+    # 存量无旧确定性原因也无条件重算：新门禁（英文整句等）对存量稿生效
     det_hits = _deterministic_still_hits(story, body) \
-        if det_codes and has_content else set(det_codes)
+        if has_content else set(det_codes)
     for item in normalized:
         category = item["_category"]
         if category in ("score", "dimension", "generic"):
@@ -1774,6 +1795,12 @@ def _gate_assessment(story: dict,
             continue  # 现正文重算不再命中，旧确定性原因剔除
         kept.append({k: v for k, v in item.items() if k != "_category"})
     kept_codes = {r["code"] for r in kept}
+    for code in sorted(det_hits - kept_codes):
+        kept.append({"code": code, "dimension": "water",
+                     "label": f"{_DETERMINISTIC_REASON_CODES.get(code, code)}"
+                              "确定性检查未通过（存量重算命中）",
+                     "severity": "major", "evidence": ""})
+        kept_codes.add(code)
     # 计数与分路审查硬信号（与淘汰原因互为兜底，任一处有即阻断）
     auto = {} if src["drop_auto"] else src["auto"]
     critical_count = int(_num_or_none(auto.get("critical_count")) or 0)

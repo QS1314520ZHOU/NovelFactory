@@ -8,6 +8,7 @@ import difflib
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from .. import checks
 from ..attribution import ensure_attribution, model_summary
 from ..db import Database
 from ..deps import get_db, ok
@@ -103,7 +104,13 @@ async def get_chapter(chapter_id: str, db: Database = Depends(get_db)):
     data.update(chapter_volume_fields(project_volumes(proj), c.get("chapter_number")))
     data["project_name"] = (proj or {}).get("name", "")
     # 段间空行的可粘贴文本（前端「复制正文」用，粘贴到番茄后台保留段落）
-    data["publish_text"] = format_publish_text(c.get("title", ""), c.get("content", ""), c.get("chapter_number"))
+    gate_hard = [i for i in checks.chapter_gate_issues(
+        c.get("content") or "", c.get("title") or "")
+        if i.get("severity") in ("major", "critical")]
+    data["publish_blocked_reasons"] = [
+        f"{i['type']}：{i['evidence']}" for i in gate_hard]
+    data["publish_text"] = "" if gate_hard else format_publish_text(
+        c.get("title", ""), c.get("content", ""), c.get("chapter_number"))
     data["reviews"] = [await _review_item(db, r, "quality_reviewer", "quality_review")
                        async for r in db.col("reviews").find({"chapter_id": chapter_id}).sort("created_at", 1)]
     data["originality_checks"] = [await _review_item(db, r, "originality_reviewer", "originality_review")

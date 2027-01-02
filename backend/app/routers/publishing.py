@@ -16,7 +16,7 @@ from ..publishing import (NO_AUTO_PUBLISH_NOTE, auto_fix_duplicate_titles,
                           mark_publish_failed, mark_published,
                           prepare_publish_job, publish_precheck,
                           precheck_report_markdown, rename_chapter_title,
-                          signing_checklist, zip_package)
+                          signing_checklist, package_download_gate_errors, zip_package)
 from ..detemplate import (changed_chapters, chapter_polish_publish_text,
                           estimate_detemplate, export_changed_package,
                           latest_detemplate, mark_chapter_replaced,
@@ -340,6 +340,12 @@ async def download_package(job_id: str, db: Database = Depends(get_db)):
     j = await db.col("publishing_jobs").find_one({"_id": job_id})
     if not j:
         raise HTTPException(status_code=404, detail="发布任务不存在")
+    gate_errors = await package_download_gate_errors(db, j)
+    if gate_errors:
+        raise HTTPException(
+            status_code=400,
+            detail="发布包含确定性门禁硬伤，阻断下载，改稿后重新生成："
+                   + "；".join(gate_errors[:10]))
     try:
         zip_path = zip_package(j)
     except ValueError as e:

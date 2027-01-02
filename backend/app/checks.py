@@ -365,16 +365,368 @@ def apply_typo_fixes(text: str, issues: list[dict],
     return new_body, applied, skipped
 
 
+# ============ 真实诊断 P0/P1 确定性门禁（2027-01-02） ============
+# 能确定性判定的进 major 硬阻断（返工/发布预检）；只能提示语义风险的
+# 记 minor + needs_semantic_review，标待语义复审，不假装已判定。
+
+def _gate_issue(kind, severity, evidence, location, suggestion, *,
+                needs_semantic_review=False):
+    issue = {"type": kind, "category": "deterministic_gate",
+             "severity": severity, "evidence": str(evidence)[:140],
+             "location": location, "suggestion": suggestion,
+             "evidence_verified": True, "source": "deterministic"}
+    if needs_semantic_review:
+        issue["needs_semantic_review"] = True
+        issue["review_status"] = "待语义复审"
+    return issue
+
+
+_EN_WORD = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)?")
+_URL_OR_MAIL = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+",
+                          re.I)
+
+
+def check_foreign_language(text: str) -> list[dict]:
+    """英文整句/大段英文混入中文正文（第41章英文整句开头实证）。
+
+    英文专名/品牌/缩略词（CEO、KPI 等少量单词）不报；整句以英文为主
+    （>=7 个英文词且汉字不多于英文词数）或整段大段英文判 major。
+    带中文译注的整句降 minor 待复审（可能是有意的外语对白）。
+    """
+    body = _URL_OR_MAIL.sub(" ", text or "")
+    if not body.strip():
+        return []
+    issues: list[dict] = []
+    total_en = 0
+    for para in split_paragraphs(body):
+        words = _EN_WORD.findall(para)
+        total_en += len(words)
+        cjk = len(re.findall(r"[一-鿿]", para))
+        if len(words) >= 35 and cjk * 2 < len(words):
+            issues.append(_gate_issue(
+                "英文混入", "major", para[:120], "正文段落",
+                "整段以英文为主，疑似模型英文输出混入正文，须译成中文或删除"))
+            continue
+        for sent in re.split(r"(?<=[。！？.!?])\s*|\n+", para):
+            sent = sent.strip()
+            if not sent:
+                continue
+            sw = _EN_WORD.findall(sent)
+            scjk = len(re.findall(r"[一-鿿]", sent))
+            if len(sw) >= 7 and scjk <= len(sw):
+                if re.search(r"译[：:]|中文意思|翻译过来", sent):
+                    issues.append(_gate_issue(
+                        "英文混入", "minor", sent[:120], "正文句子",
+                        "英文整句带中文译注，请复审是否为有意的外语对白",
+                        needs_semantic_review=True))
+                else:
+                    issues.append(_gate_issue(
+                        "英文混入", "major", sent[:120], "正文句子",
+                        "英文整句混入中文正文，须译成中文或删除，不得带英文原句发布"))
+            if len(issues) >= 5:
+                return issues
+    if not issues and total_en >= 40:
+        issues.append(_gate_issue(
+            "英文混入", "minor", f"全章英文词约 {total_en} 个，密度偏高",
+            "全章", "英文词密度偏高，请复审是否为专名/品牌堆叠或英文片段混入",
+            needs_semantic_review=True))
+    return issues[:5]
+
+
+def check_title_repeated_in_body(text: str, title: str = "") -> list[dict]:
+    """正文首行重复章节标题（发布包另加标题，正文再带一遍会双标题）。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    title_norm = normalize_chapter_title(title or "")
+    issues = []
+    for ln in lines[:3]:
+        clean = re.sub(r"^#{1,6}\s*", "", ln).strip(" 《》")
+        if title_norm and len(title_norm) >= 3 and \
+                normalize_chapter_title(clean) == title_norm:
+            issues.append(_gate_issue(
+                "首行重复标题", "major", ln[:80], "正文首行",
+                "正文首行与章节标题重复，发布时会出现双标题，删除正文内的标题行"))
+            break
+    if not issues and len(lines) >= 2:
+        a = normalize_chapter_title(re.sub(r"^#{1,6}\s*", "", lines[0]))
+        b = normalize_chapter_title(re.sub(r"^#{1,6}\s*", "", lines[1]))
+        if a and a == b and 4 <= len(a) <= 40:
+            issues.append(_gate_issue(
+                "首行重复标题", "major", lines[0][:80], "正文首行",
+                "正文开头连续两行相同，疑似标题重复写入正文，删除一行"))
+    return issues
+
+
+_FINANCE_TITLE_TERMS = (
+    "报销", "发票", "账本", "账目", "审计", "预算", "回款", "欠款", "贷款",
+    "利息", "股权", "上市", "融资", "利润", "成本", "税务", "财务", "资金",
+    "账户", "转账", "结算", "对账", "盘点", "库存", "采购", "供应商",
+    "合同款", "货款", "定金", "尾款", "坏账", "流水", "凭证", "折旧",
+    "应收", "应付", "现金流", "资产负债", "利润表", "杀猪盘", "理财",
+    "股票", "基金", "债券", "抵押", "担保", "破产", "清算",
+)
+
+
+def check_title_finance_pileup(title: str) -> list[dict]:
+    """标题金融/财务词扎堆：>=4 个不同财务词判 major，3 个待复审。
+
+    会计题材标题带 1-2 个财务词正常；扎堆成词表式标题是模板化信号。
+    """
+    t = str(title or "")
+    hits = [w for w in _FINANCE_TITLE_TERMS if w in t]
+    # 长词包含短词时去重（如资产负债含负债类不重复计）
+    hits = [w for w in hits
+            if not any(w != o and w in o for o in hits)]
+    if len(hits) >= 4:
+        return [_gate_issue(
+            "标题金融词扎堆", "major",
+            f"标题《{t}》含 {len(hits)} 个财务词：{'、'.join(hits)}",
+            "章节标题", "标题财务词扎堆成词表，改成写本章具体事件/冲突的标题")]
+    if len(hits) == 3:
+        return [_gate_issue(
+            "标题金融词扎堆", "minor",
+            f"标题《{t}》含 3 个财务词：{'、'.join(hits)}",
+            "章节标题", "标题财务词偏多，请复审是否模板化",
+            needs_semantic_review=True)]
+    return []
+
+
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _parse_cn_amount(s: str) -> float | None:
+    """中文金额解析：三千五百/三万五/一亿二千万/三点五万。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if "点" in s:
+        head, _, tail = s.partition("点")
+        base = _parse_cn_amount(head)
+        if base is None or not tail or \
+                any(c not in _CN_DIGITS for c in tail):
+            return None
+        frac = sum(_CN_DIGITS[c] / (10 ** (i + 1))
+                   for i, c in enumerate(tail))
+        # 三点五万：head 不带大单位时整体乘尾随单位在外层处理不了，
+        # 这里只处理纯小数部分已含单位的情形由调用方正则保证
+        return base + frac
+    total, section, number = 0.0, 0.0, 0.0
+    seen = False
+    for c in s:
+        if c in _CN_DIGITS:
+            number = _CN_DIGITS[c]
+            seen = True
+        elif c in _CN_UNITS:
+            section += (number or 1) * _CN_UNITS[c]
+            number = 0
+            seen = True
+        elif c == "万":
+            section = (section + number) * 10000 if (section or number) \
+                else 10000
+            total += section
+            section, number = 0.0, 0.0
+            seen = True
+        elif c == "亿":
+            section = (section + number) * 100000000 if (section or number) \
+                else 100000000
+            total += section
+            section, number = 0.0, 0.0
+            seen = True
+        else:
+            return None
+    return (total + section + number) if seen else None
+
+
+_AMOUNT_LABELS = ("报销金额", "合同金额", "欠款", "赔偿金", "赔偿", "货款",
+                  "定金", "尾款", "总价", "预算", "回款", "贷款", "利息",
+                  "租金", "房租", "月薪", "工资", "售价", "进价", "罚款",
+                  "奖金", "存款", "余额", "亏损", "利润", "成本", "报价",
+                  "餐费", "车费", "费用", "金额", "款项", "债务", "投资")
+_TINY_ITEMS = ("一碗面", "面条", "咖啡", "奶茶", "打车", "出租车", "公交",
+               "地铁票", "早餐", "午饭", "晚饭", "盒饭", "一瓶水", "停车费",
+               "一杯茶", "一碗饭", "包子", "馒头")
+_MONTHLY_ITEMS = ("月薪", "工资", "房租", "租金", "生活费")
+
+
+def _extract_amounts(text: str) -> list[dict]:
+    body = text or ""
+    rows: list[dict] = []
+    spans: list[tuple[int, int]] = []
+
+    def _sentence_bounds(start: int, end: int) -> tuple[int, int]:
+        lo = max(body.rfind(c, 0, start) for c in "。！？\n；") + 1
+        stops = [body.find(c, end) for c in "。！？\n；"]
+        stops = [x for x in stops if x >= 0]
+        return lo, (min(stops) + 1 if stops else len(body))
+
+    def _label_at(idx: int) -> str:
+        lo, hi = _sentence_bounds(idx, idx)
+        window = body[max(lo, idx - 16):min(hi, idx + 24)]
+        for lab in _AMOUNT_LABELS:
+            if lab in window:
+                return lab
+        return ""
+
+    def _add(value, start, end, raw):
+        if value is None or value <= 0:
+            return
+        if any(start < e and s < end for s, e in spans):
+            return
+        spans.append((start, end))
+        lo, hi = _sentence_bounds(start, end)
+        rows.append({"value": float(value), "raw": raw,
+                     "label": _label_at(start),
+                     "context": body[max(lo, start - 30):min(hi, end + 30)],
+                     "start": start})
+
+    # 阿拉伯数字 + 单位
+    for m in re.finditer(
+            r"(\d+(?:\.\d+)?)\s*(万亿|亿|千万|百万|万|千)?\s*"
+            r"(元|块钱|块|美元|人民币)", body):
+        mult = {"万亿": 1e12, "亿": 1e8, "千万": 1e7, "百万": 1e6,
+                "万": 1e4, "千": 1e3, None: 1}.get(m.group(2), 1)
+        _add(float(m.group(1)) * mult, m.start(), m.end(), m.group(0))
+    # 中文数字金额（含三点五万元：小数+大单位单独处理）
+    for m in re.finditer(
+            r"([零一二两三四五六七八九]+点[零一二两三四五六七八九]+)"
+            r"(万亿|亿|万)\s*(元|块钱|块)", body):
+        base = _parse_cn_amount(m.group(1))
+        mult = {"万亿": 1e12, "亿": 1e8, "万": 1e4}[m.group(2)]
+        _add(base * mult if base is not None else None,
+             m.start(), m.end(), m.group(0))
+    for m in re.finditer(
+            r"([零一二两三四五六七八九十百千万亿]{1,14}?)\s*"
+            r"(元|块钱|块)", body):
+        raw_num = m.group(1)
+        if len(raw_num) == 1 and raw_num in "十百千万亿":
+            continue  # 「十元」类量词残片不单独判
+        _add(_parse_cn_amount(raw_num), m.start(), m.end(), m.group(0))
+    rows.sort(key=lambda r: r["start"])
+    return rows
+
+
+def check_amount_scale(text: str) -> list[dict]:
+    """金额尺度异常：畸形单位/小额消费天价/同标签金额差百倍。
+
+    畸形写法与天价小额消费是确定性硬伤 major；同标签金额不一致
+    可能涉及不同对象/分期，标待语义复审（差百倍升 major 仍带复审标）。
+    """
+    body = text or ""
+    issues: list[dict] = []
+    for m in re.finditer(
+            r"[零一二两三四五六七八九十百千万亿\d]+"
+            r"(?:万万元|亿亿元|千千元|百百元|万万块|亿亿块)", body):
+        issues.append(_gate_issue(
+            "金额尺度异常", "major", m.group(0), "正文金额",
+            "金额单位畸形（万万/亿亿叠加），核对正确金额尺度后改写"))
+    amounts = _extract_amounts(body)
+    for row in amounts:
+        ctx = row["context"]
+        if row["value"] >= 10000 and any(w in ctx for w in _TINY_ITEMS):
+            issues.append(_gate_issue(
+                "金额尺度异常", "major",
+                f"「{row['raw']}」出现在小额消费语境：{ctx.strip()[:60]}",
+                "正文金额", "小额消费金额尺度异常（疑似多写万/亿），核对后改写"))
+        elif row["value"] >= 5000000 and \
+                any(w in ctx for w in _MONTHLY_ITEMS):
+            issues.append(_gate_issue(
+                "金额尺度异常", "major",
+                f"「{row['raw']}」出现在月薪/房租语境：{ctx.strip()[:60]}",
+                "正文金额", "月薪/房租金额尺度异常（疑似多写万/亿），核对后改写"))
+    # 括号内复述金额与正文金额不一致：三万元（3000元）
+    for m in re.finditer(r"([^，。；\n]{2,30})[（(]([^）)]{2,20})[）)]", body):
+        outer = _extract_amounts(m.group(1))
+        inner = _extract_amounts(m.group(2))
+        if outer and inner:
+            a, b = outer[-1]["value"], inner[0]["value"]
+            if a and b and max(a, b) / min(a, b) >= 10:
+                issues.append(_gate_issue(
+                    "金额尺度异常", "major", m.group(0)[:80], "正文金额",
+                    "同一金额两种写法尺度不一致，核对正确金额后统一"))
+    by_label: dict[str, list[dict]] = {}
+    for row in amounts:
+        if row["label"]:
+            by_label.setdefault(row["label"], []).append(row)
+    for label, rows in by_label.items():
+        vals = sorted({r["value"] for r in rows if r["value"] >= 100})
+        if len(vals) < 2:
+            continue
+        ratio = vals[-1] / vals[0]
+        joined = " ".join(r["context"] for r in rows)
+        if re.search(r"首付|尾款|定金|分期|预付|余款|订金|押金", joined):
+            continue  # 分期/首尾款金额不同是正常结构
+        if ratio >= 100:
+            issues.append(_gate_issue(
+                "金额尺度异常", "major",
+                f"「{label}」同章出现 {vals[0]:g} 元与 {vals[-1]:g} 元，"
+                f"相差 {ratio:.0f} 倍",
+                "正文金额",
+                "同标签金额尺度相差百倍，疑似万/亿写错；如为不同对象请在"
+                "正文写清区分并复审确认",
+                needs_semantic_review=True))
+        elif ratio >= 10:
+            issues.append(_gate_issue(
+                "金额尺度异常", "minor",
+                f"「{label}」同章出现 {vals[0]:g} 元与 {vals[-1]:g} 元，"
+                f"相差 {ratio:.0f} 倍",
+                "正文金额", "同标签金额不一致，请复审是否为同一笔款项",
+                needs_semantic_review=True))
+    return issues[:6]
+
+
+def check_dialogue_overload(text: str) -> list[dict]:
+    """对白过载：对白占比过高/连续对白段过长，叙述与动作缺席。"""
+    body = (text or "").strip()
+    wc = count_cjk_words(body)
+    if wc < 1000:
+        return []
+    profile = language_profile(body)
+    ratio = profile["dialogue_ratio"]
+    paras = split_paragraphs(body)
+    run = best = 0
+    for p in paras:
+        if p.lstrip().startswith(("“", "「", "『", '"')):
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    if ratio >= 0.75 or (best >= 25 and ratio >= 0.5):
+        return [_gate_issue(
+            "对白过载", "major",
+            f"对白占比约 {ratio:.0%}，最长连续对白 {best} 段",
+            "全章", "对白过载、叙述与动作不足，补场景/动作/信息变化，"
+                    "不要通篇聊天凑字")]
+    if ratio >= 0.65:
+        return [_gate_issue(
+            "对白过载", "minor",
+            f"对白占比约 {ratio:.0%}，最长连续对白 {best} 段",
+            "全章", "对白占比偏高，请复审叙述与动作是否足够",
+            needs_semantic_review=True)]
+    return []
+
+
+def chapter_gate_issues(text: str, title: str = "") -> list[dict]:
+    """单章确定性门禁汇总（生产审查/发布预检/复检共用同一口径）。"""
+    return (check_foreign_language(text)
+            + check_title_repeated_in_body(text, title)
+            + check_title_finance_pileup(title)
+            + check_amount_scale(text)
+            + check_dialogue_overload(text))
+
 def quality_heuristics(text: str, *, word_count_min: int = 2000, word_count_max: int = 0,
                        word_count_tolerance_ratio: float = 1.15,
                        protected_terms=None, protagonist_names=None,
-                       include_reader_checks: bool = False) -> dict:
+                       include_reader_checks: bool = False,
+                       title: str = "") -> dict:
     wc = count_cjk_words(text)
     dup_paras = duplicate_paragraphs(text)
     rep_sents = repeated_sentences(text)
     profile = language_profile(text)
     issues: list[dict] = check_opening_completeness(text) + check_typos(
-        text, protected_terms=protected_terms)
+        text, protected_terms=protected_terms) + chapter_gate_issues(text, title)
     if include_reader_checks:
         issues += reader_experience_checks(text, protagonist_names=protagonist_names)
     if wc < word_count_min:
@@ -534,12 +886,52 @@ def _cn_to_int(s: str) -> int | None:
     return total + section + number
 
 
+_CUSTODY_STATE = re.compile(
+    r"被捕|逮捕|拘留|羁押|入狱|坐牢|看守所|监狱|被囚|关押|刑拘|"
+    r"警方带走|被警方控制|收监")
+_CUSTODY_SCENE = re.compile(
+    r"看守所|审讯|探视|牢房|监狱|拘留所|隔着玻璃|律师会见|提审|"
+    r"关押|羁押|囚室|铁窗|狱中|狱里")
+_RELEASE_MARKERS = re.compile(
+    r"获释|释放|取保|保释|出狱|刑满|逃脱|越狱|被放|无罪释放|"
+    r"解除拘留|解除羁押|放出来|放了出来|重获自由|逃出|潜逃")
+_INJURY_RECOVERY = re.compile(
+    r"醒|苏醒|挣脱|逃|被扶|搀|抬|背|抱|推着|轮椅|康复|痊愈|伤愈|"
+    r"找到|寻回|归来|回来")
+
+
+def _custody_event_positions(text: str, name: str) -> list[int]:
+    """正文内人物被捕/入狱事件位置（回忆语境不算当下羁押）。"""
+    name_re = re.escape(name)
+    pats = [
+        re.compile(rf"{name_re}[^。！？\n]{{0,24}}"
+                   r"(?:被捕|被逮捕|被拘留|被羁押|入狱|被警方带走|被刑拘|收监)"),
+        re.compile(rf"(?:逮捕|抓捕|拘留|羁押|刑拘)(?:了)?{name_re}"),
+        re.compile(rf"{name_re}[^。！？\n]{{0,16}}被关进"
+                   r"(?:看守所|监狱|拘留所)"),
+    ]
+    positions = []
+    for pat in pats:
+        for m in pat.finditer(text or ""):
+            lo = max((text.rfind(c, 0, m.start()) for c in "。！？\n"),
+                     default=-1) + 1
+            if _MEMORY_CONTEXT.search(text[lo:m.end()]):
+                continue
+            positions.append(m.end())
+    return sorted(positions)
+
+
 def detect_contradictions(text: str, ctx: dict) -> list[dict]:
-    """针对人物当前状态、世界观规则做确定性矛盾筛查。"""
+    """针对人物当前状态、世界观规则做确定性矛盾筛查。
+
+    被捕/羁押/入狱人物无释放交代自由行动（被捕后复活）判 major；
+    羁押场景内说话（审讯/探视）与明确获释/逃脱不报；疑似笔法
+    标待语义复审，不假装确定性判定。
+    """
     issues: list[dict] = []
-    characters = {c["name"]: c for c in ctx.get("characters", [])}
-    # 1) 已死亡/昏迷/重伤/被囚禁的人物不应无解释地直接出场行动或说话。
-    #    仅被提及、回忆/梦境/遗像语境不误报；疑似表述降 major。
+    characters = {c["name"]: c for c in ctx.get("characters", [])
+                  if isinstance(c, dict) and c.get("name")}
+    facts = [str(f) for f in (ctx.get("facts") or [])]
     for name, c in characters.items():
         state = f"{c.get('condition', '')} {c.get('state_summary', '')}"
         direct, ambiguous = _direct_action_sentences(text, name)
@@ -553,18 +945,76 @@ def detect_contradictions(text: str, ctx: dict) -> list[dict]:
                 issues.append({"type": "人物一致性", "severity": "major",
                                "evidence": ambiguous[0][:100],
                                "location": f"涉及人物「{name}」的段落",
+                               "needs_semantic_review": True,
+                               "review_status": "待语义复审",
                                "suggestion": f"{name} 已死亡，正文以疑似/仿佛笔法写其行动，请明确标注为回忆/幻象或改写"})
-        elif re.search(r"昏迷|重伤|瘫痪|被囚|关押|失踪", state):
-            if direct and not re.search(r"醒|苏醒|挣脱|逃|被扶|搀|抬|背|抱|推着|轮椅", text):
+            continue
+        # 羁押来源三路：人物状态 / 前文事实 / 本章正文被捕事件
+        custody = bool(_CUSTODY_STATE.search(state))
+        if not custody:
+            custody_facts = [f for f in facts
+                             if name in f and _CUSTODY_STATE.search(f)]
+            released_facts = [f for f in facts
+                              if name in f and _RELEASE_MARKERS.search(f)]
+            custody = bool(custody_facts) and not released_facts
+        event_positions = _custody_event_positions(text, name)
+        injured = bool(re.search(r"昏迷|重伤|瘫痪|失踪", state))
+        if custody or event_positions:
+            def _free_action(sent: str) -> bool:
+                if _CUSTODY_SCENE.search(sent) or \
+                        _RELEASE_MARKERS.search(sent):
+                    return False
+                # 获释交代在紧邻前文（同段前 120 字）也算交代
+                idx = (text or "").find(sent)
+                if idx > 0 and _RELEASE_MARKERS.search(
+                        text[max(0, idx - 120):idx]):
+                    return False
+                # 本章被捕事件之后才算被捕后行动；事件之前的行动正常
+                if event_positions and not custody:
+                    if idx < 0 or idx < event_positions[0]:
+                        return False
+                    if _RELEASE_MARKERS.search(
+                            text[event_positions[0]:idx]):
+                        return False
+                return True
+
+            free = [s for s in direct if _free_action(s)]
+            if free:
+                issues.append({
+                    "type": "人物一致性", "severity": "major",
+                    "category": "continuity",
+                    "evidence": free[0][:100],
+                    "location": f"涉及人物「{name}」的段落",
+                    "evidence_verified": True, "source": "deterministic",
+                    "suggestion": f"{name} 已被捕/羁押，正文无获释/逃脱交代却自由行动或说话（被捕后复活），须补释放交代或改写为羁押场景"})
+            elif ambiguous and any(_free_action(s) for s in ambiguous):
+                issues.append({
+                    "type": "人物一致性", "severity": "minor",
+                    "category": "continuity",
+                    "evidence": ambiguous[0][:100],
+                    "location": f"涉及人物「{name}」的段落",
+                    "needs_semantic_review": True,
+                    "review_status": "待语义复审",
+                    "suggestion": f"{name} 已被捕/羁押，正文疑似写其自由行动，请语义复审确认"})
+        elif injured:
+            # 豁免只认行动句本身/紧邻前文的苏醒康复交代，不再全章一词豁免
+            def _recovered(sent: str) -> bool:
+                if _INJURY_RECOVERY.search(sent):
+                    return True
+                idx = (text or "").find(sent)
+                return idx > 0 and bool(_INJURY_RECOVERY.search(
+                    text[max(0, idx - 120):idx]))
+
+            free = [s for s in direct if not _recovered(s)]
+            if free:
                 issues.append({"type": "人物一致性", "severity": "major",
-                               "evidence": direct[0][:100],
+                               "evidence": free[0][:100],
                                "location": f"涉及人物「{name}」的段落",
                                "suggestion": f"{name} 当前状态为「{c.get('condition')}」，出场行动需交代原因或过渡"})
     # 2) 时间线冲突：正文明确写了早于已记录最新时间锚点的天数，且非倒叙语境。
-    #    写了更晚的天数是时间推进、写同一天是正常，均不报。
     anchor_days = []
-    for f in ctx.get("facts", []) or []:
-        for m in re.finditer(r"第([一二三四五六七八九十百两\d]+)天", str(f)):
+    for f in facts:
+        for m in re.finditer(r"第([一二三四五六七八九十百两\d]+)天", f):
             d = _cn_to_int(m.group(1))
             if d is not None:
                 anchor_days.append(d)
@@ -1107,6 +1557,11 @@ def short_story_checks(text: str, outline: list[dict] | None = None,
         issues.append(_short_issue(
             "对话占比", "minor", "全篇没有人物对话", "全篇",
             "短故事以对白推进冲突，对白独立成段；无对白易显梗概化"))
+    elif profile["dialogue_ratio"] >= 0.75:
+        issues.append(_short_issue(
+            "对白过载", "major",
+            f"对话占比约 {profile['dialogue_ratio']:.0%}，叙述与动作不足",
+            "全篇", "对白过载，补动作、场景与信息变化，避免通篇聊天凑字"))
     elif profile["dialogue_ratio"] > 0.65:
         issues.append(_short_issue(
             "对话占比", "minor",
@@ -1325,3 +1780,110 @@ def plot_repeat_pairs(chapters: list[dict], *, threshold: float = 0.18,
                                 else "，疑似重复情节/段落"))})
     pairs.sort(key=lambda p: -p["similarity"])
     return pairs[:limit]
+
+
+def _event_phrases(chapter: dict) -> list[str]:
+    """章节事件短语：关键事件/摘要拆句归一，供重复事件组判定。"""
+    texts: list[str] = []
+
+    def push(v):
+        if isinstance(v, str) and v.strip():
+            texts.append(v)
+        elif isinstance(v, dict):
+            for k in ("event", "summary", "description", "title", "goal"):
+                if v.get(k):
+                    texts.append(str(v[k]))
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                push(item)
+
+    for field in ("key_events", "events"):
+        push(chapter.get(field))
+    phrases = []
+    for text in texts:
+        for part in re.split(r"[。！？；\n，、]", text):
+            norm = re.sub(r"[\s，。！？、；：「」『』《》\"'“”‘’·—\-_（）()]+",
+                          "", part).lower()
+            if len(norm) >= 8:
+                phrases.append(norm)
+    return phrases
+
+
+def duplicate_event_groups(chapters: list[dict]) -> list[dict]:
+    """重复事件组：同事件短语跨章重演 / 内容高度相似连成组。
+
+    确定性硬组（hard=True，发布预检阻断）：同一关键事件短语在
+    非相邻章或 >=3 章重演；内容相似度 >=0.5 的对；>=3 章相似连通组。
+    中等相似（0.18-0.5）只标待语义复审，不假装判定为重复事件。
+    """
+    rows = sorted([c for c in chapters if isinstance(c, dict)],
+                  key=lambda x: x.get("chapter_number") or 0)
+    groups: list[dict] = []
+    # 1) 同一关键事件短语跨章重演
+    by_phrase: dict[str, list[dict]] = {}
+    for c in rows:
+        for phrase in set(_event_phrases(c)):
+            by_phrase.setdefault(phrase, []).append(c)
+    seen_sets: set[tuple] = set()
+    for phrase, hits in by_phrase.items():
+        if len(hits) < 2:
+            continue
+        nums = tuple(c.get("chapter_number") for c in hits)
+        if nums in seen_sets:
+            continue
+        seen_sets.add(nums)
+        adjacent_only = len(hits) == 2 and \
+            abs((nums[1] or 0) - (nums[0] or 0)) == 1
+        hard = not adjacent_only
+        groups.append({
+            "kind": "same_event_phrase", "hard": hard,
+            "level": "高" if hard else "中",
+            "chapters": list(nums),
+            "needs_semantic_review": not hard,
+            "note": (f"第{'、'.join(str(n) for n in nums)}章关键事件"
+                     f"重复同一事件「{phrase[:30]}」"
+                     + ("，疑似同事件重演" if hard
+                        else "，相邻章可能是承接复述，待语义复审")),
+        })
+    # 2) 内容相似连通组
+    pairs = plot_repeat_pairs(rows, threshold=0.18, limit=100)
+    parent: dict = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    strong_pairs = []
+    for pair in pairs:
+        a, b = pair["chapter_a"], pair["chapter_b"]
+        if pair["similarity"] >= 0.3:
+            parent[find(a)] = find(b)
+            strong_pairs.append(pair)
+    comps: dict = {}
+    for pair in strong_pairs:
+        for n in (pair["chapter_a"], pair["chapter_b"]):
+            comps.setdefault(find(n), set()).add(n)
+    for members in comps.values():
+        nums = tuple(sorted(members))
+        if nums in seen_sets:
+            continue
+        max_sim = max(p["similarity"] for p in strong_pairs
+                      if p["chapter_a"] in members
+                      and p["chapter_b"] in members)
+        hard = max_sim >= 0.5 or len(members) >= 3
+        seen_sets.add(nums)
+        groups.append({
+            "kind": "similar_content_group", "hard": hard,
+            "level": "高" if hard else "中",
+            "chapters": list(nums), "similarity": max_sim,
+            "needs_semantic_review": not hard,
+            "note": (f"第{'、'.join(str(n) for n in nums)}章内容高度"
+                     f"相似成组（最高相似度 {max_sim:.2f}）"
+                     + ("，疑似重复事件组" if hard
+                        else "，待语义复审确认是否为重复事件")),
+        })
+    groups.sort(key=lambda g: (not g["hard"], g["chapters"]))
+    return groups[:20]

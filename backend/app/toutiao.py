@@ -13,6 +13,7 @@ import re
 from datetime import timedelta
 from typing import Any, Awaitable, Callable
 
+from . import checks as _checks
 from .db import Database, DuplicateKeyError
 from .market_auto import (MarketFetchError, classify_fetch_error,
                           fetch_public_html, parse_ranking_html)
@@ -577,9 +578,18 @@ def clean_package(pkg: dict, *, work_type: str = "article",
         paras = paras[1:]
         body = "\n\n".join(paras)
     quality = empty_talk_check(body, facts, work_type=work_type) if body else None
+    # 头条子集门禁：英文整句/金额尺度硬伤阻断复制；标题金融词与
+    # 对白过载是小说口径，财经新闻标题合法，不套用
+    gate_hard = [i for i in (_checks.check_foreign_language(body)
+                             + _checks.check_amount_scale(body))
+                 if i.get("severity") in ("major", "critical")] if body else []
     pkg.update({"titles": titles, "title": titles[0] if titles else "",
                 "copy_title": titles[0] if titles else "",
-                "body": body, "copy_body": body, "quality": quality})
+                "body": "" if gate_hard else body,
+                "copy_body": "" if gate_hard else body,
+                "quality": quality,
+                "gate_blocked_reasons": [
+                    f"{i['type']}：{i['evidence']}" for i in gate_hard]})
     return pkg
 
 
@@ -665,6 +675,10 @@ async def create_work(db: Database, *, title: str, domain: str = "综合",
     compliance = compliance_check(body + " ".join(titles))
     if not compliance["passed"]:
         blocked_reasons += [h["label"] for h in compliance["hits"]]
+    gate_hard = [i for i in (_checks.check_foreign_language(body)
+                             + _checks.check_amount_scale(body))
+                 if i.get("severity") in ("major", "critical")]
+    blocked_reasons += [f"{i['type']}：{i['evidence']}" for i in gate_hard]
     ready = not blocked_reasons and bool(body) and bool(titles)
     package = {
         "title": titles[0] if titles else "",

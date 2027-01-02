@@ -1246,6 +1246,11 @@ async function copyChapter(row: any) {
   let text = ''
   try {
     const ch: any = await get(`/api/chapters/${row.chapter_id}`)
+    const blocked = ch?.publish_blocked_reasons || []
+    if (blocked.length) {
+      ElMessage.error(`确定性门禁未通过，阻断复制发布文本：${blocked.join('；')}`)
+      return
+    }
     text = ch?.publish_text || publishText(ch?.chapter_number, ch?.title, ch?.content)
   } catch (e) {
     /* 拦截器已提示 */

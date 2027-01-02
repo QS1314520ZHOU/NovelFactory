@@ -1959,6 +1959,14 @@ async def chapter_polish_publish_text(db: Database,
     else:
         title, content = latest.get("title"), latest.get("content")
         ver_no = latest.get("version_number")
+    gate_hard = [i for i in checks.chapter_gate_issues(
+        content or "", title or "")
+        if i.get("severity") in ("major", "critical")]
+    if gate_hard:
+        raise ValueError(
+            f"第{chapter.get('chapter_number')}章确定性门禁未通过，"
+            "阻断导出/复制发布文本：" + "；".join(
+                f"{i['type']}：{i['evidence']}" for i in gate_hard))
     return {"chapter_id": chapter_id,
             "chapter_number": chapter.get("chapter_number"),
             "title": title or "", "version_number": ver_no,
@@ -1989,9 +1997,15 @@ async def export_changed_package(db: Database, project_id: str,
             "没有可导出的改动章（可能已全部标记替换）")
     buf = io.BytesIO()
     manifest = []
+    blocked_rows = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for r in rows:
-            text = await chapter_polish_publish_text(db, r["chapter_id"])
+            try:
+                text = await chapter_polish_publish_text(db, r["chapter_id"])
+            except ValueError as e:
+                blocked_rows.append({"chapter_number": r["chapter_number"],
+                                     "reason": str(e)})
+                continue
             safe = re.sub(r'[\\/:*?"<>|\s]+', "_",
                           r["title"] or "untitled")[:30]
             fname = (f"chapters/chapter_{int(r['chapter_number']):04d}"
@@ -2002,9 +2016,16 @@ async def export_changed_package(db: Database, project_id: str,
                 "published", "needs_platform_replace", "replaced",
                 "effect_grade", "effect_grade_label", "effect_delta")},
                 "file": fname})
+        if blocked_rows and not manifest:
+            raise ValueError("可导出章全部被门禁阻断：" + "；".join(
+                b["reason"] for b in blocked_rows[:5]))
         gc = report["grade_counts"]
         lines = [f"# 润色改动章清单 · {report['project_name']}", "",
-                 f"本包共 {len(rows)} 章"
+                 f"本包共 {len(manifest)} 章"
+                 + (f"（{len(blocked_rows)} 章被门禁阻断未导出："
+                    + "、".join(f"第{b['chapter_number']}章"
+                                for b in blocked_rows) + "）"
+                    if blocked_rows else "")
                  + ("（含无变化章）" if include_unchanged
                     else "（仅明显改善章）")
                  + ("（仅未替换）" if only_unreplaced else "")
@@ -2040,6 +2061,7 @@ async def export_changed_package(db: Database, project_id: str,
              "grade_counts": report["grade_counts"],
              "total_changed": report["total_changed"],
              "replaced_count": report["replaced_count"],
+             "blocked_chapters": blocked_rows,
              "chapters": manifest}, ensure_ascii=False, indent=2))
     stamp = now().strftime("%Y%m%d%H%M")
     return buf.getvalue(), f"detemplate-changed-{stamp}.zip"
