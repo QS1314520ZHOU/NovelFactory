@@ -348,9 +348,23 @@ async def test_short_story_generate_checkpoint_atomic_and_revenue(api):
     # revenue 字段兼容（前端发 revenue）
     await db.col("agent_tasks").update_one(
         {"_id": res["task"]["id"]}, {"$set": {"status": "FAILED"}})
+    # 标已签约须门禁全过：补齐达标正文与审查数据再回填
+    _dims = {k: 90.0 for k in ("hook", "unlock", "conflict", "reversal",
+                               "ending", "continuity", "water", "typo",
+                               "compliance", "tier")}
+    _metrics = {"score": 92.0, "submission_score": 92.0,
+                "review_total": 92.0, "pass_score": 88.0,
+                "dimensions": _dims, "elimination_reasons": [],
+                "passed": True, "passed_submission_line": True}
     await db.col("short_stories").update_one(
         {"_id": "story_gen"},
-        {"$set": {"status": "ready", "active_task_id": None}})
+        {"$set": {"status": "ready", "active_task_id": None,
+                  "content": "\n\n".join(
+                      ["她推开门，账本就在桌上，真相一步步逼近。" * 20] * 30),
+                  "actual_words": 10800,
+                  "submission_quality": _metrics,
+                  "reviews": [{"round": 1, "passed": True,
+                               "metrics": _metrics}]}})
     out = data(await client.post(
         base + "/short-stories/story_gen/submission-status",
         json={"submission_status": "signed",

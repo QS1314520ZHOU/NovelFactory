@@ -1020,12 +1020,13 @@ def test_reevaluate_string_reasons_and_risk_flags():
              "evidence": "x"}],
         content=plain_opening + "\n\n" + _text())
     assert ss.reevaluate_eliminated_story(det_hit) is None
-    # risk_flags 硬伤标记：结构化原因齐全无硬项计数0视为残留恢复
+    # risk_flags 合规标记：合规证据任一来源存在即阻断，不因结构化
+    # 原因齐全就当残留清除（合规永不自动放行；旧行为已改）
     residual = _eliminated_doc("str6", score=89.8, review_total=89.8)
     residual["risk_flags"] = ["合规未通过（平台红线）：阻断投稿包"]
-    verdict = ss.reevaluate_eliminated_story(residual)
-    assert verdict is not None
-    assert verdict["risk_flags"] == []
+    assert ss.reevaluate_eliminated_story(residual) is None
+    assert ss.serialize_story(residual)["compliance_blocked"] is True
+    assert ss.build_submission_package(residual)["copy_text"] == ""
     # 无结构化原因时 risk_flags 硬伤仍阻断
     no_structured = _eliminated_doc("str7", score=89.8, review_total=89.8,
                                     reasons=[])
@@ -1313,3 +1314,202 @@ async def test_create_short_story_blocks_hotspot_candidates(api):
                           json={"title": "被逼离婚后反击", "genre": "女性成长",
                                 "premise": "女主靠自己翻盘"})
     assert r.status_code == 200, r.text
+
+
+# ---------- 复核残留缺陷回归：合规并集/回填门禁/热点续产/自愈 fail-closed ----------
+def _ready_doc(sid, **kw):
+    doc = _eliminated_doc(sid, **kw)
+    doc["status"] = "ready"
+    doc["stage"] = "submission_package"
+    doc["elimination"] = None
+    return doc
+
+
+def test_compliance_union_sources_block_package():
+    # 审查合规路未通过（其余来源干净）：投稿包阻断、清单认门禁
+    doc = _ready_doc("comp_review", score=92, review_total=92, reasons=[])
+    doc["submission_quality"]["passed"] = True
+    doc["reviews"] = [{"round": 1, "version_number": 1, "passed": False,
+                       "compliance": {"passed": False},
+                       "metrics": doc["submission_quality"]}]
+    pkg = ss.build_submission_package(doc)
+    assert pkg["compliance_blocked"] is True
+    assert pkg["copy_text"] == ""
+    checks_map = {c["key"]: c["passed"] for c in pkg["checklist"]}
+    assert checks_map["compliance"] is False
+    assert checks_map["ready"] is False
+    assert checks_map["quality_score"] is False
+    detail = ss.serialize_story(doc, detail=True)
+    assert detail["gate_passed"] is False
+    assert detail["compliance_blocked"] is True
+    assert detail["status_label"] != "可投稿"
+    # 选优记录合规未通过
+    doc2 = _ready_doc("comp_auto", score=92, review_total=92, reasons=[])
+    doc2["submission_quality"]["passed"] = True
+    doc2["auto_selected"]["compliance_passed"] = False
+    assert ss.build_submission_package(doc2)["compliance_blocked"] is True
+    assert ss.build_submission_package(doc2)["copy_text"] == ""
+    # 指标记录合规结论未通过
+    doc3 = _ready_doc("comp_metrics", score=92, review_total=92, reasons=[])
+    doc3["submission_quality"]["passed"] = True
+    doc3["submission_quality"]["compliance_passed"] = False
+    assert ss.build_submission_package(doc3)["copy_text"] == ""
+
+
+def test_elimination_string_list_and_merged_hard_priority():
+    # elimination 为字符串含合规：解析并阻断恢复
+    doc = _eliminated_doc("elim_str", score=92, review_total=92, reasons=[])
+    doc["submission_quality"]["passed"] = True
+    doc["elimination"] = "合规未通过，须改稿复审"
+    assert ss.reevaluate_eliminated_story(doc) is None
+    assert "合规" in ss.serialize_story(doc)["blocking_reason"]
+    # elimination 为列表、合并字符串硬伤优先于分数类
+    doc2 = _eliminated_doc("elim_list", score=92, review_total=92,
+                           reasons=[])
+    doc2["submission_quality"]["passed"] = True
+    doc2["elimination"] = ["投稿质量分 92 低于投稿线 90；合规未通过"]
+    assert ss.reevaluate_eliminated_story(doc2) is None
+    # dict 原因 code 分数类但 label 写明合规：按硬伤保留
+    doc3 = _eliminated_doc("elim_dict", score=92, review_total=92, reasons=[
+        {"code": "score_below_line", "dimension": "score",
+         "label": "投稿质量分 92 低于投稿线 90，合规未通过",
+         "severity": "major", "evidence": ""}])
+    assert ss.reevaluate_eliminated_story(doc3) is None
+    # elimination 字符串只有分数类：按现行线重判可恢复
+    doc4 = _eliminated_doc("elim_score", score=89.8, review_total=89.8)
+    doc4["elimination"] = "投稿质量分 89.8 低于投稿线 90"
+    assert ss.reevaluate_eliminated_story(doc4) is not None
+
+
+def test_passed_false_no_reasons_fail_closed():
+    # 审查结论未通过且无任何原因：无法确认无硬伤，不自动恢复
+    doc = _eliminated_doc("passed_false", score=92, review_total=92,
+                          reasons=[])
+    assert doc["submission_quality"]["passed"] is False
+    assert ss.reevaluate_eliminated_story(doc) is None
+    assert "未保存具体原因" in ss.serialize_story(doc)["blocking_reason"]
+
+
+def test_serialize_uses_config_pass_score():
+    doc = _ready_doc("cfg_line", score=89.8, review_total=89.8)
+    detail = ss.serialize_story(doc, pass_score=90)
+    assert detail["pass_score"] == 90
+    assert detail["gate_passed"] is False
+    assert detail["status_label"] == "已生成待复核"
+    assert "90" in detail["blocking_reason"]
+    pkg = ss.build_submission_package(doc, pass_score=90)
+    assert pkg["pass_score"] == 90
+    assert pkg["gate_passed"] is False
+
+
+async def test_submission_status_requires_gate(api):
+    db, client, base = api["db"], api["client"], api["api"]
+    ready_bad = _ready_doc("sub_ready_bad", score=92, review_total=92,
+                           dims={"hook": 72.0})
+    # 失败且门禁未过（关键维度硬伤，不会被自愈恢复）
+    failed = _eliminated_doc("sub_failed", score=92, review_total=92,
+                             dims={"hook": 72.0})
+    failed["status"] = "failed"
+    failed["stage"] = "failed"
+    draft = _ready_doc("sub_draft", score=92, review_total=92, reasons=[])
+    draft["status"] = "draft"
+    draft["stage"] = "tier_decision"
+    ready_ok = _ready_doc("sub_ready_ok", score=92, review_total=92)
+    await db.col("short_stories").insert_many(
+        [ready_bad, failed, draft, ready_ok])
+    for sid in ("sub_ready_bad", "sub_failed", "sub_draft"):
+        for target in ("submitted", "signed"):
+            r = await client.post(
+                base + f"/short-stories/{sid}/submission-status",
+                json={"submission_status": target})
+            assert r.status_code == 400, (sid, target, r.text)
+            assert "不可标已投稿/已签约" in r.json()["detail"]
+            assert "submission_status" not in r.json()["detail"]
+    r = await client.post(
+        base + "/short-stories/sub_ready_ok/submission-status",
+        json={"submission_status": "submitted"})
+    assert r.status_code == 200, r.text
+    assert data(r)["submission_status"] == "submitted"
+
+
+async def test_hotspot_miscreated_no_continue(api):
+    db, client, base = api["db"], api["client"], api["api"]
+    await db.col("topic_candidates").insert_one({
+        "_id": "cand_hot", "title": "某热点事件", "genre": "科技",
+        "premise": "热点梗概", "source": "头条热点",
+        "toutiao_type": "micro_opinion", "status": "candidate",
+        "short_story_id": "story_hot_cand",
+        "created_at": now(), "updated_at": now()})
+    story = _eliminated_doc("story_hot_cand", score=80, review_total=80)
+    story["topic_candidate_id"] = "cand_hot"
+    story["title"] = "看起来像小说的标题"
+    prefix = _eliminated_doc("story_hot_prefix", score=80, review_total=80)
+    prefix["title"] = "【微头条观点】某热点"
+    await db.col("short_stories").insert_many([story, prefix])
+    for sid in ("story_hot_cand", "story_hot_prefix"):
+        for action in ("generate", "rework"):
+            r = await client.post(base + f"/short-stories/{sid}/{action}")
+            assert r.status_code == 400, (sid, action, r.text)
+            assert "迁移到头条" in r.json()["detail"]
+        r = await client.post(base + "/tasks", json={
+            "project_id": sid, "task_type": "write_short_story",
+            "payload": {"story_id": sid}})
+        assert r.status_code == 400, (sid, r.text)
+        assert "迁移到头条" in r.json()["detail"]
+    # 改标题带热点前缀同样拦
+    r = await client.put(base + "/short-stories/story_hot_cand",
+                         json={"title": "【资讯解读】某热点"})
+    assert r.status_code == 400
+    assert "头条模块" in r.json()["detail"]
+    # 列表/详情标记误建且不可返工
+    listed = data(await client.get(base + "/short-stories"))
+    rows = {i["id"]: i for i in listed["items"]}
+    for sid in ("story_hot_cand", "story_hot_prefix"):
+        assert rows[sid]["is_hotspot_miscreated"] is True
+        assert rows[sid]["can_rework"] is False
+    detail = data(await client.get(base + "/short-stories/story_hot_cand"))
+    assert detail["is_hotspot_miscreated"] is True
+    assert detail["can_rework"] is False
+
+
+async def test_cleanup_archive_releases_and_migrate_version_body(api):
+    db, client, base = api["db"], api["client"], api["api"]
+    text = _text()
+    for key in ("mig", "arc"):
+        await db.col("topic_candidates").insert_one({
+            "_id": f"cand_{key}", "title": f"热点{key}", "genre": "科技",
+            "premise": "热点梗概", "source": "头条热点",
+            "toutiao_type": "news_analysis", "status": "candidate",
+            "short_story_id": f"story_{key}",
+            "created_at": now(), "updated_at": now()})
+        await db.col("short_stories").insert_one({
+            "_id": f"story_{key}", "title": f"【资讯解读】热点{key}",
+            "status": "eliminated", "submission_status": "not_submitted",
+            "topic_candidate_id": f"cand_{key}", "content": "",
+            "synopsis": "梗概不应冒充正文", "premise": "梗概不应冒充正文",
+            "genre": "科技", "current_version_id": f"sver_{key}",
+            "current_version_number": 1,
+            "created_at": now(), "updated_at": now()})
+    await db.col("short_story_versions").insert_one({
+        "_id": "sver_mig", "story_id": "story_mig", "version_number": 1,
+        "title": "热点mig", "content": text, "source": "revision",
+        "created_at": now()})
+    r = await client.post(base + "/short-stories/auto-created-toutiao/cleanup",
+                          json={"story_ids": ["story_mig"],
+                                "action": "migrate_toutiao",
+                                "confirm": True})
+    assert data(r)["done"] == ["story_mig"]
+    work = await db.col("toutiao_works").find_one(
+        {"migrated_from_story_id": "story_mig"})
+    assert work["package"]["body"] == text[:6000]
+    cand = await db.col("topic_candidates").find_one({"_id": "cand_mig"})
+    assert "short_story_id" not in cand
+    assert cand["routed_to"] == "toutiao"
+    # 归档同样解候选关联
+    r = await client.post(base + "/short-stories/auto-created-toutiao/cleanup",
+                          json={"story_ids": ["story_arc"],
+                                "action": "archive", "confirm": True})
+    assert data(r)["done"] == ["story_arc"]
+    cand = await db.col("topic_candidates").find_one({"_id": "cand_arc"})
+    assert "short_story_id" not in cand
+    assert cand["routed_to"] == "toutiao"

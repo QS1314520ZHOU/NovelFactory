@@ -10,6 +10,7 @@ from ..attribution import attribution_from_usage, model_summary
 from ..db import Database, TASK_STATES
 from ..deps import get_db, ok
 from .. import short_story as short_story_mod
+from .. import toutiao as tt
 from ..production import cancel_split_children, enqueue_task, validate_task_payload
 from ..utils import now, page_args, paged, serialize, status_cn
 
@@ -72,8 +73,20 @@ async def create_task(payload: TaskCreate, db: Database = Depends(get_db)):
         raise HTTPException(status_code=400, detail="该任务类型需要指定项目/短故事")
     if payload.task_type == "write_short_story":
         story_id = (payload.payload or {}).get("story_id") or payload.project_id
-        if not await db.col("short_stories").find_one({"_id": story_id}):
+        story = await db.col("short_stories").find_one({"_id": story_id})
+        if not story:
             raise HTTPException(status_code=404, detail="短故事不存在")
+        # 存量热点误建稿不许经任务接口直建续产，请迁移到头条模块
+        hotspot = short_story_mod.is_hotspot_miscreated(story)
+        if not hotspot and story.get("topic_candidate_id"):
+            cand = await db.col("topic_candidates").find_one(
+                {"_id": story["topic_candidate_id"]})
+            hotspot = tt.is_hotspot_candidate(cand)
+        if hotspot:
+            raise HTTPException(
+                status_code=400,
+                detail="这篇是新闻热点误建的短故事，不能再生成续产；"
+                       "请迁移到头条模块写微头条/文章")
         payload.project_id = story_id
         payload.payload = {**(payload.payload or {}), "story_id": story_id}
     elif not await db.col("projects").find_one({"_id": payload.project_id}):

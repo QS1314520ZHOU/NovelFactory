@@ -88,8 +88,8 @@
             </el-tag>
             <div v-if="qualityScoreOf(row) != null || reviewTotalOf(row) != null" class="text-muted ss-score-line">
               <span v-if="qualityScoreOf(row) != null">投稿质量 {{ qualityScoreOf(row) }} / 投稿线 {{ passScoreOf(row) }}</span>
-              <el-tag size="small" :type="gatePassed(row) ? 'success' : 'danger'">
-                {{ gatePassed(row) ? '达标' : '未达标' }}
+              <el-tag size="small" :type="gatePassed(row) === true ? 'success' : gatePassed(row) === false ? 'danger' : 'info'">
+                {{ gatePassed(row) === true ? '达标' : gatePassed(row) === false ? '未达标' : '待复核' }}
               </el-tag>
             </div>
             <div v-if="reviewTotalOf(row) != null" class="text-muted ss-score-line">
@@ -120,25 +120,37 @@
             <div class="ss-ops">
               <el-button size="small" type="primary" text @click="openDetail(row)">详情</el-button>
               <el-button
-                v-if="canRework(row)"
+                v-if="isHotspotMiscreated(row)"
                 size="small"
                 type="warning"
                 text
-                :loading="reworkingId === idOf(row)"
-                @click="rework(row)"
+                title="新闻热点误建短故事，请迁移到头条模块写微头条/文章，不再续产"
+                @click="openCleanup"
               >
-                一键返工
+                迁移到头条
               </el-button>
-              <el-button
-                size="small"
-                :type="canRework(row) ? '' : 'success'"
-                text
-                :disabled="isActive(row.status) || reworkingId === idOf(row)"
-                :loading="generatingId === idOf(row)"
-                @click="generate(row)"
-              >
-                {{ row.status === 'ready' || row.actual_words ? '重新生成' : '生成' }}
-              </el-button>
+              <template v-else>
+                <el-button
+                  v-if="canRework(row)"
+                  size="small"
+                  type="warning"
+                  text
+                  :loading="reworkingId === idOf(row)"
+                  @click="rework(row)"
+                >
+                  一键返工
+                </el-button>
+                <el-button
+                  size="small"
+                  :type="canRework(row) ? '' : 'success'"
+                  text
+                  :disabled="isActive(row.status) || reworkingId === idOf(row)"
+                  :loading="generatingId === idOf(row)"
+                  @click="generate(row)"
+                >
+                  {{ row.status === 'ready' || row.actual_words ? '重新生成' : '生成' }}
+                </el-button>
+              </template>
               <el-button size="small" text @click="openEdit(row)">编辑</el-button>
               <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
             </div>
@@ -266,24 +278,41 @@
             <el-tag size="small" :type="tierBadge(detail).type">{{ tierBadge(detail).text }}</el-tag>
             <span class="spacer-flex" />
             <el-button
-              v-if="canRework(detail)"
+              v-if="isHotspotMiscreated(detail)"
               size="small"
               type="warning"
-              :loading="reworkingId === idOf(detail)"
-              @click="rework(detail)"
+              title="新闻热点误建短故事，请迁移到头条模块写微头条/文章，不再续产"
+              @click="openCleanup"
             >
-              一键返工
+              迁移到头条
             </el-button>
+            <template v-else>
+              <el-button
+                v-if="canRework(detail)"
+                size="small"
+                type="warning"
+                :loading="reworkingId === idOf(detail)"
+                @click="rework(detail)"
+              >
+                一键返工
+              </el-button>
+              <el-button
+                size="small"
+                :type="canRework(detail) ? '' : 'success'"
+                :disabled="isActive(detail.status) || reworkingId === idOf(detail)"
+                :loading="generatingId === idOf(detail)"
+                @click="generate(detail)"
+              >
+                {{ detail.status === 'ready' || contentOf(detail) ? '重新生成' : '开始生成' }}
+              </el-button>
+            </template>
             <el-button
               size="small"
-              :type="canRework(detail) ? '' : 'success'"
-              :disabled="isActive(detail.status) || reworkingId === idOf(detail)"
-              :loading="generatingId === idOf(detail)"
-              @click="generate(detail)"
+              type="primary"
+              :disabled="!contentOf(detail)"
+              :title="complianceBlocked ? '合规未通过，投稿包已阻断，不能复制正文' : ''"
+              @click="copyBody"
             >
-              {{ detail.status === 'ready' || contentOf(detail) ? '重新生成' : '开始生成' }}
-            </el-button>
-            <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
               复制正文
             </el-button>
             <el-button size="small" @click="openEdit(detail)">编辑</el-button>
@@ -354,8 +383,8 @@
                 <template v-if="qualityInfo.score != null">
                   <b>{{ qualityInfo.score }}</b> 分
                 </template>
-                <el-tag size="small" :type="qualityInfo.gatePassed ? 'success' : 'danger'" style="margin-left: 6px">
-                  {{ qualityInfo.gatePassed ? '达标' : '未达标' }}
+                <el-tag size="small" :type="qualityInfo.gatePassed === true ? 'success' : qualityInfo.gatePassed === false ? 'danger' : 'info'" style="margin-left: 6px">
+                  {{ qualityInfo.gatePassed === true ? '达标' : qualityInfo.gatePassed === false ? '未达标' : '待复核' }}
                 </el-tag>
                 <span class="text-muted"> · 投稿线 {{ qualityInfo.passScore }} 分</span>
                 <span v-if="qualityInfo.grade" class="text-muted">（{{ qualityInfo.grade }}）</span>
@@ -413,7 +442,13 @@
                 </span>
                 <ModelBadge :attribution="currentVersionAttribution" :source="detail" show-missing />
                 <span class="spacer-flex" />
-                <el-button size="small" type="primary" :disabled="!contentOf(detail)" @click="copyBody">
+                <el-button
+                  size="small"
+                  type="primary"
+                  :disabled="!contentOf(detail)"
+                  :title="complianceBlocked ? '合规未通过，投稿包已阻断，不能复制正文' : ''"
+                  @click="copyBody"
+                >
                   复制正文（含章节标题、段间空行）
                 </el-button>
               </div>
@@ -460,12 +495,14 @@
                 <div v-for="(r, i) in reviewsList" :key="i" class="ss-review">
                   <div class="toolbar ss-actions">
                     <b>第 {{ r.round ?? reviewsList.length - i }} 轮审查</b>
-                    <el-tag v-if="r.score != null" size="small" :type="r.score >= r.passScore ? 'success' : r.score >= 70 ? 'warning' : 'danger'">
-                      严格审核总分 {{ r.score }} 分 · {{ r.score >= r.passScore ? '达标' : '未达标' }}
+                    <el-tag v-if="r.score != null" size="small" type="info">
+                      严格审核总分 {{ r.score }} 分
                     </el-tag>
-                    <el-tag v-if="r.submissionScore != null" size="small" :type="r.submissionScore >= r.passScore ? 'success' : 'danger'">
+                    <el-tag v-if="r.submissionScore != null" size="small" type="info">
                       投稿质量分 {{ r.submissionScore }} 分
                     </el-tag>
+                    <el-tag v-if="r.passed === true" size="small" type="success">本轮门禁通过</el-tag>
+                    <el-tag v-else-if="r.passed === false" size="small" type="danger">本轮门禁未通过</el-tag>
                     <span class="text-muted">投稿线 {{ r.passScore }} 分</span>
                     <StatusTag v-if="r.passed != null" :value="r.passed" />
                     <span class="text-muted">{{ fmtTime(r.created_at) }}</span>
@@ -538,7 +575,7 @@
                       <el-button size="small" text type="primary" :disabled="!row.content" @click="previewVersion = row">
                         预览
                       </el-button>
-                      <el-button size="small" text :disabled="!row.content" @click="copyPlain(normalizeParagraphs(row.content), '该版本正文已复制（段间空行）')">
+                      <el-button size="small" text :disabled="!row.content" @click="copyVersionBody(row)">
                         复制
                       </el-button>
                     </template>
@@ -571,6 +608,14 @@
               />
 
               <template v-if="pkg">
+                <el-alert
+                  v-if="pkg.compliance_blocked"
+                  type="error"
+                  :closable="false"
+                  show-icon
+                  style="margin-bottom: 8px"
+                  title="合规未通过，投稿包已阻断，不能复制正文；须改稿复审通过后重新生成"
+                />
                 <el-alert
                   v-for="(w, i) in packageWarnings"
                   :key="i"
@@ -676,12 +721,21 @@
 
                 <div class="nf-card-title mt-12">
                   <span>投稿正文</span>
-                  <el-button size="small" type="primary" :disabled="!pkg.copy_text" @click="copyBody">
+                  <el-button
+                    size="small"
+                    type="primary"
+                    :disabled="!pkg.copy_text"
+                    :title="pkg.compliance_blocked ? '合规未通过，投稿包已阻断，不能复制正文' : ''"
+                    @click="copyBody"
+                  >
                     复制正文（含章节标题、段间空行）
                   </el-button>
                 </div>
                 <div v-if="pkg.copy_text" class="nf-prose">{{ pkg.copy_text }}</div>
-                <EmptyHint v-else text="暂无可复制正文，生成完成后自动产出" />
+                <EmptyHint
+                  v-else
+                  :text="pkg.compliance_blocked ? '合规未通过，投稿包已阻断，不提供可复制正文' : '暂无可复制正文，生成完成后自动产出'"
+                />
               </template>
               <EmptyHint v-else-if="!packageLoading" text="投稿包尚未生成，正文就绪后点击「刷新投稿包」" />
 
@@ -1012,7 +1066,8 @@ async function loadCandidates() {
   candidatesLoading.value = true
   try {
     const data: any = await get('/api/topics', { page: 1, page_size: 50 }, { silent: true })
-    candidates.value = itemsOf(data)
+    // 新闻热点候选只进头条模块，不出现在短故事新建下拉里
+    candidates.value = itemsOf(data).filter((c: any) => !isHotspotCandidate(c))
   } catch (e) {
     candidates.value = [] // 候选拉取失败不阻断新建，可手填候选ID
   } finally {
@@ -1148,13 +1203,40 @@ const detailWordsAlert = computed(() => {
   return `${warning}（实际 ${fmtNum(d.actual_words)} 字，目标${labelOf(WORD_TIER_LABELS, d.target_tier)}档 ${fmtNum(TIERS[String(d.target_tier)]?.min)}–${fmtNum(TIERS[String(d.target_tier)]?.max)} 字）；6,000 字只是签约申请条件、不保证签约，活动须 2027-01-31 前完成签约`
 })
 
-/** 短故事投稿线（Qin 定版 88 分，86–88 贴线多润色一轮；与长篇 85 分区分）；优先读后端 submission_quality.pass_score */
+/** 短故事投稿线（Qin 定版 88 分，86–88 贴线多润色一轮；与长篇 85 分区分）。
+ * 只读后端现行配置投稿线，不读存量稿里旧投稿线，避免旧线误判达标。 */
 const DEFAULT_PASS_SCORE = 88
 function passScoreOf(row: any): number {
-  const raw = row?.submission_quality
-  const v = raw && typeof raw === 'object' ? raw.pass_score : null
+  const v = row?.pass_score ?? row?.submission_package?.pass_score
   return v != null && !isNaN(Number(v)) ? Number(v) : DEFAULT_PASS_SCORE
 }
+
+/** 新闻热点候选识别（与后端同口径）：只进头条，不进短故事/长篇 */
+function isHotspotCandidate(c: any): boolean {
+  if (!c || typeof c !== 'object') return false
+  if (String(c.toutiao_type || '').trim()) return true
+  if (String(c.toutiao_dedupe_key || '').trim()) return true
+  if (c.routed_to === 'toutiao') return true
+  const source = String(c.source || '')
+  if (source.includes('头条') || source.includes('热点') || source.toLowerCase().includes('toutiao')) return true
+  if (/^【(资讯解读|微头条观点|短故事素材|长篇题材)】/.test(String(c.title || '').trim())) return true
+  return !!(c.evidence && String(c.evidence.event_title || '').trim())
+}
+
+/** 存量热点误建短故事：不再显示生成/一键返工，提示迁移到头条 */
+function isHotspotMiscreated(row: any): boolean {
+  if (!row) return false
+  if (typeof row.is_hotspot_miscreated === 'boolean') return row.is_hotspot_miscreated
+  if (/^【(资讯解读|微头条观点|短故事素材|长篇题材)】/.test(String(row.title || '').trim())) return true
+  return isHotspotCandidate(row.topic_snapshot)
+}
+
+/** 合规是否阻断（投稿包/详情任一来源）：阻断时禁止复制正文 */
+const complianceBlocked = computed(() =>
+  !!(pkg.value?.compliance_blocked
+    || detail.value?.compliance_blocked
+    || detail.value?.submission_package?.compliance_blocked),
+)
 
 /** 投稿质量分归一：submission_quality 可为数字或对象，缺失不白屏 */
 function qualityScoreOf(row: any): number | null {
@@ -1179,13 +1261,15 @@ function reviewTotalOf(row: any): number | null {
 }
 
 /**
- * 是否真正达标：只认后端 gate_passed（投稿质量分过线但严格审核/硬伤未过仍是未达标）。
- * 旧数据未带该字段时才兜底按质量分推导，且淘汰/失败永不算达标。
+ * 是否真正达标：只认后端门禁结论（单分数过线不算达标）。
+ * 后端未带门禁结论时返回 null 显示「待复核」，不按单分数标达标。
  */
-function gatePassed(row: any): boolean {
+function gatePassed(row: any): boolean | null {
   if (typeof row?.gate_passed === 'boolean') return row.gate_passed
-  const score = qualityScoreOf(row)
-  return score != null && score >= passScoreOf(row) && !isEliminated(row) && row?.status !== 'failed'
+  if (typeof row?.submission_package?.gate_passed === 'boolean') {
+    return row.submission_package.gate_passed
+  }
+  return null
 }
 
 /** 阻断（未达标/淘汰）原因人话：优先后端 blocking_reason(s)，旧数据兜底淘汰原因 */
@@ -1213,7 +1297,7 @@ function failureReasonOf(row: any): string {
  * 旧数据未带该字段时以已有正文字数兜底，后端明确为假则不显示。
  */
 function canRework(row: any): boolean {
-  if (!row || isActive(row.status)) return false
+  if (!row || isActive(row.status) || isHotspotMiscreated(row)) return false
   if (row.status !== 'eliminated' && row.status !== 'failed' && !isEliminated(row)) return false
   if (typeof row.can_rework === 'boolean') return row.can_rework
   return Number(row.actual_words) > 0
@@ -1349,7 +1433,7 @@ const reviewsList = computed(() => {
           ...(r?.problems || r?.findings || []),
         ]
     const dimsRaw = r?.dimensions || metrics?.dimensions || {}
-    const passScore = num(r?.pass_score ?? metrics?.pass_score) ?? qualityInfo.value.passScore
+    const passScore = qualityInfo.value.passScore
     const score = num(r?.total_score ?? r?.score ?? r?.overall_score ?? r?.quality?.total ?? metrics?.review_total)
     const submissionScore = num(r?.submission_score ?? metrics?.submission_score ?? metrics?.score)
     const passed = r?.passed ?? r?.is_passed ?? null
@@ -1699,11 +1783,25 @@ async function copyPlain(text: any, okMsg = '已复制') {
   await copyText(text, okMsg)
 }
 
+async function copyVersionBody(row: any) {
+  if (complianceBlocked.value) {
+    return ElMessage.warning('合规未通过，投稿包已阻断，不能复制正文；须改稿复审通过后重新生成')
+  }
+  await copyPlain(normalizeParagraphs(row?.content), '该版本正文已复制（段间空行）')
+}
+
 async function copyBody() {
-  // 正文复制优先用后端投稿包 copy_text（段间空行、中文引号已规范化）
+  // 合规阻断时禁止复制：只复制投稿包给出的可复制正文，
+  // 投稿包为空时绝不回退复制详情正文绕过合规阻断
+  if (complianceBlocked.value) {
+    return ElMessage.warning('合规未通过，投稿包已阻断，不能复制正文；须改稿复审通过后重新生成')
+  }
   if (!pkg.value?.copy_text) await loadPackage(true)
-  const text = pkg.value?.copy_text || normalizeParagraphs(contentOf(detail.value))
-  if (!text) return ElMessage.warning('暂无正文可复制')
+  if (pkg.value?.compliance_blocked) {
+    return ElMessage.warning('合规未通过，投稿包已阻断，不能复制正文；须改稿复审通过后重新生成')
+  }
+  const text = pkg.value?.copy_text || ''
+  if (!text) return ElMessage.warning('暂无可复制正文，请先生成完成并刷新投稿包')
   await copyPlain(text, '正文已复制，段落之间带空行，粘贴到番茄后台可保留段落')
 }
 

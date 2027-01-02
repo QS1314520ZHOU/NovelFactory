@@ -83,7 +83,17 @@
         <el-table-column label="操作" width="130" fixed="right">
           <template #default="{ row }">
             <el-button
-              v-if="row.status === 'candidate' || row.status === 'shortlisted' || row.status === 'adopted'"
+              v-if="isHotspotCandidate(row)"
+              size="small"
+              type="warning"
+              text
+              disabled
+              title="新闻热点请到头条模块写微头条/文章，不能采用建长篇/短故事"
+            >
+              热点请去头条
+            </el-button>
+            <el-button
+              v-else-if="row.status === 'candidate' || row.status === 'shortlisted' || row.status === 'adopted'"
               size="small"
               type="success"
               text
@@ -199,6 +209,18 @@ const adoptVisible = ref(false)
 const adopting = ref(false)
 const adoptTarget = ref<any>(null)
 const adoptProjectId = ref('')
+
+/** 新闻热点候选识别（与后端同口径）：只进头条，不采用建长篇/短故事 */
+function isHotspotCandidate(c: any): boolean {
+  if (!c || typeof c !== 'object') return false
+  if (String(c.toutiao_type || '').trim()) return true
+  if (String(c.toutiao_dedupe_key || '').trim()) return true
+  if (c.routed_to === 'toutiao') return true
+  const source = String(c.source || '')
+  if (source.includes('头条') || source.includes('热点') || source.toLowerCase().includes('toutiao')) return true
+  if (/^【(资讯解读|微头条观点|短故事素材|长篇题材)】/.test(String(c.title || '').trim())) return true
+  return !!(c.evidence && String(c.evidence.event_title || '').trim())
+}
 
 function reload() {
   page.value = 1
